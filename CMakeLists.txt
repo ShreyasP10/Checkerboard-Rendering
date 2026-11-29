@@ -185,6 +185,14 @@ if(CBR_DXC)
         COMMENT "Compiling cbr_reconstruct.hlsl to DXIL"
         VERBATIM)
     list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct.dxil)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_1x.dxil
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
+        COMMAND ${CBR_DXC} -T cs_6_0 -E CSMain -D CBR_SINGLE_SAMPLE=1 ${CBR_SHADER_DIR}/cbr_reconstruct.hlsl -Fo ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_1x.dxil
+        DEPENDS ${CBR_SHADER_DIR}/cbr_reconstruct.hlsl
+        COMMENT "Compiling cbr_reconstruct.hlsl (1x MSAA Off) to DXIL"
+        VERBATIM)
+    list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_1x.dxil)
 else()
     message(STATUS "dxc not found: DXIL shaders will not be built.")
 endif()

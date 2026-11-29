@@ -16,8 +16,13 @@
 // Resource Bindings
 // =============================================================================
 
+#ifdef CBR_SINGLE_SAMPLE
+Texture2D<float4>   g_QuarterColor1x   : register(t0);
+Texture2D<float>    g_QuarterDepth1x   : register(t1);
+#else
 Texture2DMS<float4> g_QuarterColorMSAA : register(t0);
 Texture2DMS<float>  g_QuarterDepthMSAA : register(t1);
+#endif
 Texture2D<float4>   g_HistoryColor     : register(t2);
 Texture2D<float>    g_HistoryDepth     : register(t3);
 Texture2D<float2>   g_Velocity         : register(t4);
@@ -155,10 +160,10 @@ CbrSample MapPixelToSample(int2 p, uint frameParity) {
     // Strategy B branch (P-05 / H-01): hardware sample locations (u_StrategyB / u_SamplingStrategyB / strategyB)
     bool strategyB = (g_ShiftDirection == 0);
     int qx;
-    if (frameParity == 0u || g_ShiftDirection == 0) {
+    if (frameParity == 0u || strategyB) {
         qx = p.x >> 1;
     } else if (g_ShiftDirection > 0) {
-        qx = max(p.x - yBit, 0) >> 1;
+        qx = (p.x < yBit) ? -1 : ((p.x - yBit) >> 1);
     } else {
         qx = (p.x + 1 - yBit) >> 1;
     }
@@ -175,11 +180,19 @@ CbrSample MapPixelToSample(int2 p, uint frameParity) {
 }
 
 float3 FetchColor(CbrSample s) {
+#ifdef CBR_SINGLE_SAMPLE
+    return g_QuarterColor1x.Load(int3(s.quarter, 0)).rgb;
+#else
     return g_QuarterColorMSAA.Load(s.quarter, s.sampleIdx).rgb;
+#endif
 }
 
 float FetchDepth(CbrSample s) {
+#ifdef CBR_SINGLE_SAMPLE
+    return g_QuarterDepth1x.Load(int3(s.quarter, 0)).r;
+#else
     return g_QuarterDepthMSAA.Load(s.quarter, s.sampleIdx).r;
+#endif
 }
 
 // MIRRORS include/cbr/depth_convention.h
@@ -347,15 +360,14 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
             }
         }
     }
-    // JitterCompensation (Item M-08): 0.0 when velocity buffer is unjittered or Strategy A viewport shift is active;
-    // set to 1.0 only if velocity vectors encode the projection jitter delta (verify via RenderDoc).
-    // JitterCompensation (Item H-02): Compensates for the 1-pixel horizontal shift when sampling history from the previous frame.
-    // Static geometry has velocity=0, but content shifted by u_JitterDelta; do not zero jitter compensation on static scenes.
-    float2 historyUV = uv - velocity - (g_JitterDelta * g_JitterCompensation);
+    // JitterCompensation (C-01 / H-01): Zero-velocity dampener and pre-clamp screen bounds test.
+    float jitterDampener = (dot(velocity, velocity) < 1e-9f) ? 0.0f : 1.0f;
+    float2 rawHistoryUV = uv - velocity - (g_JitterDelta * (g_JitterCompensation * jitterDampener));
+    bool offScreen = rawHistoryUV.x < 0.0f || rawHistoryUV.x > 1.0f || rawHistoryUV.y < 0.0f || rawHistoryUV.y > 1.0f;
     float2 minUV = 0.5f * g_InvTargetResolution;
     float2 maxUV = float2(1.0f, 1.0f) - minUV;
-    historyUV = clamp(historyUV, minUV, maxUV);
-    bool historyUVBad = velocityBad || isinf(historyUV.x) || isnan(historyUV.x)
+    float2 historyUV = clamp(rawHistoryUV, minUV, maxUV);
+    bool historyUVBad = velocityBad || offScreen || isinf(historyUV.x) || isnan(historyUV.x)
         || isinf(historyUV.y) || isnan(historyUV.y);
 
     // -------------------------------------------------------------------------
@@ -366,7 +378,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
     float previousDepth = currentDepth;
     float depthDelta = 0.0f;
 
-    if (historyUVBad || g_FrameIndex == 0u || historyUV.x < 0.0f || historyUV.x > 1.0f || historyUV.y < 0.0f || historyUV.y > 1.0f) {
+    if (historyUVBad || g_FrameIndex == 0u) {
         isDisoccluded = true; // First frame, bad velocity/UV, or sample moved outside screen space
     } else {
         // Exact integer texel load: matches GLSL texelFetch(u_HistoryDepth, historyCoord, 0).r without UV rounding (Item M-02)
@@ -396,7 +408,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
     // Variance clipping is bypassed on strictly static geometry with sub-tolerance depth variance.
     // -------------------------------------------------------------------------
     bool isStatic = dot(velocity, velocity) < 1e-9f && depthDelta < (0.05f * g_DepthTolerance);
-    if (!isDisoccluded && g_EnableColorClamping != 0u && !isStatic) {
+    if (!isDisoccluded && g_EnableColorClamping != 0u) {
         float3 colorMin = float3(1e6f, 1e6f, 1e6f);
         float3 colorMax = float3(-1e6f, -1e6f, -1e6f);
         float3 m1 = float3(0.0f, 0.0f, 0.0f);
@@ -444,7 +456,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
             float3 rawStdDev = sqrt(max(float3(0.0f, 0.0f, 0.0f), (m2 / n) - (mean * mean)));
             // Enforce floor to avoid shadow collapse in SDR while dynamically scaling with mean in HDR (Section 5.7)
             float3 stdDev = max(rawStdDev, max(float3(0.005f, 0.005f, 0.005f), abs(mean) * 0.01f));
-            const float gamma = 1.25f; // kVarianceClipGamma (include/cbr/limits.h)
+            const float gamma = isStatic ? 2.0f : 1.25f; // kVarianceClipGamma (H-04)
             float3 varianceMin = max(colorMin, mean - gamma * stdDev);
             float3 varianceMax = min(colorMax, mean + gamma * stdDev);
             varianceMax = max(varianceMin, varianceMax); // Ensure varianceMin <= varianceMax to prevent clamp inversion

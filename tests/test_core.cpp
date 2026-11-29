@@ -100,7 +100,7 @@ static void TestConfigHardening(const fs::path& dir) {
 
     // Defaults of a fresh config
     const CBRConfig fresh{};
-    CHECK(fresh.jitterCompensation == 1.0f); // default 1.0 history reprojection compensation (Item H-02)
+    CHECK(fresh.jitterCompensation == 0.0f); // default 0.0: whole-pixel jitter absorbed by MapPixelToSample (C-01)
     CHECK(fresh.jitterDirection == 1);
     CHECK(fresh.projectionJitterSign == 1);
     CHECK(fresh.samplingStrategy == SamplingStrategy::StrategyA);
@@ -503,9 +503,17 @@ static void TestPushConstantBuilder() {
 
     ConfigManager::Get().Modify([](CBRConfig& c) {
         c.colorSpace = ColorSpace::ICtCp;
+        c.samplingStrategy = SamplingStrategy::StrategyB;
     });
-    const ReconstructionPushConstants pc3 = BuildReconstructionPushConstants(0);
+    JitterManager::Get().Update(1);
+    const ReconstructionPushConstants pc3 = BuildReconstructionPushConstants(1);
     CHECK(pc3.colorSpace == 2u);
+    CHECK(pc3.shiftDirection == 0);
+    CHECK(pc3.jitterDelta[0] == 0.0f && pc3.jitterDelta[1] == 0.0f);
+
+    ConfigManager::Get().Modify([](CBRConfig& c) {
+        c.samplingStrategy = SamplingStrategy::StrategyA;
+    });
 }
 
 static void TestRenderTargets() {
@@ -517,6 +525,22 @@ static void TestRenderTargets() {
     CHECK(r.GetDimensions().fullWidth == good.fullWidth);
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 2; });
     r.Initialize(3840, 2160);
+    // C-04/C-05/C-06 format legality checks:
+    CHECK(!RenderTargetManager::IsDepthCopyFormatCompatible(130u, 126u));
+    CHECK(RenderTargetManager::IsDepthCopyFormatCompatible(130u, 130u));
+    CHECK(!RenderTargetManager::IsColorCopyFormatCompatible(103u, 97u));
+    VulkanImageMetadata velMeta{};
+    velMeta.width = 1920u;
+    velMeta.height = 1080u;
+    velMeta.samples = 1u;
+    velMeta.format = 83u; // VK_FORMAT_R16G16_SFLOAT
+    CHECK(r.CanCopyToVelocity(velMeta));
+    VulkanImageMetadata hdr122{};
+    hdr122.width = 3840u;
+    hdr122.height = 2160u;
+    hdr122.samples = 1u;
+    hdr122.format = 122u; // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+    CHECK(r.ShouldBlitReconstructionToSceneColor(reinterpret_cast<void*>(0x1234), false, 3840u, 2160u, hdr122));
     // 4K: quarter colour 33,177,600 + quarter depth 16,588,800 + history colour A/B 132,710,400
     //    + history depth A/B 66,355,200 (Item M-06: unused output targets omitted) = 248,832,000 bytes (237.30 MiB, 248.83 MB)
     CHECK(r.GetTotalAllocatedVramBytes() == 248832000u);
@@ -581,7 +605,7 @@ static void TestRenderTargets() {
     CHECK(RenderTargetManager::IsDepthCopyFormatCompatible(100, 100));
     CHECK(!RenderTargetManager::IsDepthCopyFormatCompatible(126, 100)); // depth -> color copy disallowed
     CHECK(RenderTargetManager::IsDepthCopyFormatCompatible(126, 126));  // D32_SFLOAT -> D32_SFLOAT allowed
-    CHECK(RenderTargetManager::IsDepthCopyFormatCompatible(130, 126));  // D32_SFLOAT_S8_UINT -> D32_SFLOAT allowed
+    CHECK(!RenderTargetManager::IsDepthCopyFormatCompatible(130, 126)); // D32_SFLOAT_S8_UINT -> D32_SFLOAT disallowed (VUID-01548, C-04)
     CHECK(!RenderTargetManager::IsDepthCopyFormatCompatible(124, 126)); // D16_UNORM -> D32_SFLOAT disallowed (16bpp vs 32bpp)
 
     r.Initialize(3840, 2160);
@@ -595,7 +619,7 @@ static void TestRenderTargets() {
     const VulkanImageMetadata tooSmallColor{ 960, 540, 97, 2, 0x11 };
     const VulkanImageMetadata validVel{ 1920, 1080, 97, 1, 0x11 };
     CHECK(RenderTargetManager::IsColorCopyFormatCompatible(97, 97));
-    CHECK(RenderTargetManager::IsColorCopyFormatCompatible(103, 97));  // 64bpp R32G32_SFLOAT -> RGBA16F
+    CHECK(!RenderTargetManager::IsColorCopyFormatCompatible(103, 97)); // R32G32_SFLOAT -> RGBA16F raw copy disallowed (C-05)
     CHECK(!RenderTargetManager::IsColorCopyFormatCompatible(37, 97));  // 32bpp RGBA8 -> 64bpp RGBA16F disallowed
     CHECK(r.CanCopyToQuarterColor(validColor));
     CHECK(!r.CanCopyToQuarterColor(color32bpp));
@@ -618,7 +642,7 @@ static void TestRenderTargets() {
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 1; });
     r.Initialize(3840, 2160);
     CHECK(r.CanCopyToQuarterColor(singleSampleColor));
-    CHECK(!r.CanCopyToQuarterColor(b10g11r11SingleSample)); // Format 122 rejected because 32bpp is incompatible with 64bpp quarterColor (C-03)
+    CHECK(r.CanCopyToQuarterColor(b10g11r11SingleSample)); // Format 122 allowed via 1x BlitToImage conversion (C-06)
     CHECK(!r.CanCopyToQuarterColor(validColor)); // 2x rejected in 1x mode
     CHECK(r.CanCopyToQuarterDepth(singleSampleDepth));
     CHECK(!r.CanCopyToQuarterDepth(validDepth)); // 2x rejected in 1x mode
@@ -628,7 +652,7 @@ static void TestRenderTargets() {
     CHECK(r.CanCopyToVelocity(validVel));
     CHECK(!r.CanCopyToVelocity(validColor)); // 2x samples != 1x velocity buffer
     const VulkanImageMetadata vel32bpp{ 1920, 1080, 37, 1, 0x11 };
-    CHECK(!r.CanCopyToVelocity(vel32bpp)); // 32bpp velocity buffer rejected (C-02)
+    CHECK(r.CanCopyToVelocity(vel32bpp)); // 1x color velocity buffer converted via BlitToImage to R16G16_SFLOAT (C-05/C-06)
 
     const int fakeImg = 1;
     // Item H-07: Verify VK_IMAGE_USAGE_TRANSFER_DST_BIT validation

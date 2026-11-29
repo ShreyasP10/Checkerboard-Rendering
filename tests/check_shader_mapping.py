@@ -31,7 +31,7 @@ def cpp_map_pixel_to_sample(x: int, y: int, frame_parity: int, shift_dir: int = 
     if (frame_parity & 1) == 0 or shift_dir == 0:
         qx = x >> 1
     elif shift_dir > 0:
-        qx = (x - y_bit if x > y_bit else 0) >> 1
+        qx = -1 if x < y_bit else ((x - y_bit) >> 1)
     else:
         qx = (x + 1 - y_bit) >> 1
     if target_w > 0:
@@ -55,7 +55,7 @@ def glsl_map_pixel_to_sample(x: int, y: int, frame_parity: int, shift_dir: int, 
     if frame_parity == 0 or shift_dir == 0:
         qx = x >> 1
     elif shift_dir > 0:
-        qx = max(x - y_bit, 0) >> 1
+        qx = -1 if x < y_bit else ((x - y_bit) >> 1)
     else:
         qx = (x + 1 - y_bit) >> 1
     q_max_x = (target_w // 2) - 1
@@ -106,14 +106,14 @@ def test_mapping_equivalence():
                     )
                     tested += 1
 
-    # Explicit boundary case (Item M-06): (x=0, y=1, frameParity=1, shiftDir=1) -> x - yBit = -1 must clamp to 0
+    # Explicit boundary case (H-08): (x=0, y=1, frameParity=1, shiftDir=1) -> qx = -1 must mark active=False and clamp quarterX to 0
     neg_edge_cpp = cpp_map_pixel_to_sample(0, 1, 1, 1, target_w)
     neg_edge_glsl = glsl_map_pixel_to_sample(0, 1, 1, 1, target_w, target_h)
     neg_edge_hlsl = hlsl_map_pixel_to_sample(0, 1, 1, 1, target_w, target_h)
-    assert neg_edge_cpp["quarterX"] == 0 and neg_edge_glsl["unclamped_qx"] == 0 and neg_edge_glsl["quarterX"] == 0, (
-        f"Expected negative shift clamp to 0 for (0,1,parity=1,shift=1), got {neg_edge_cpp} / {neg_edge_glsl}"
+    assert neg_edge_cpp["quarterX"] == 0 and neg_edge_glsl["unclamped_qx"] == -1 and neg_edge_glsl["quarterX"] == 0, (
+        f"Expected negative shift qx=-1 and clamp to 0 for (0,1,parity=1,shift=1), got {neg_edge_cpp} / {neg_edge_glsl}"
     )
-    assert neg_edge_hlsl["quarterX"] == 0 and neg_edge_cpp["sample"] == 0 and neg_edge_cpp["active"] is True
+    assert neg_edge_hlsl["quarterX"] == 0 and neg_edge_cpp["sample"] == 0 and neg_edge_cpp["active"] is False and neg_edge_glsl["active"] is False
 
     # Explicit right-edge boundary case (Item M-17 & Section 6): (x = target_w - 1, y = 0, frameParity = 1, shiftDir = -1)
     # qx = (3839 + 1 - 0) >> 1 = 1920 > q_max_x (1919) -> must fail-open to active = False and clamp quarterX to 1919
@@ -182,8 +182,8 @@ def test_source_code_consistency():
     # Regex extraction of MapPixelToSample qx branch expressions across GLSL and HLSL (Item M-06)
     map_fn_re = re.compile(r"CbrSample\s+MapPixelToSample\s*\([^)]*\)\s*\{(?P<body>.*?)\n\}", re.DOTALL)
     qx_branch_re = re.compile(
-        r"if\s*\(\s*(?:frameParity\s*==\s*0u\s*\|\|\s*(?:pc\.u_ShiftDirection|g_ShiftDirection)\s*==\s*0)\s*\)\s*\{\s*qx\s*=\s*p\.x\s*>>\s*1\s*;\s*\}\s*"
-        r"else\s+if\s*\(\s*(?:pc\.u_ShiftDirection|g_ShiftDirection)\s*>\s*0\s*\)\s*\{\s*qx\s*=\s*max\(\s*p\.x\s*-\s*yBit\s*,\s*0\s*\)\s*>>\s*1\s*;\s*\}\s*"
+        r"if\s*\(\s*(?:frameParity\s*==\s*0u\s*\|\|\s*(?:(?:pc\.u_ShiftDirection|g_ShiftDirection)\s*==\s*0|strategyB))\s*\)\s*\{\s*qx\s*=\s*p\.x\s*>>\s*1\s*;\s*\}\s*"
+        r"else\s+if\s*\(\s*(?:pc\.u_ShiftDirection|g_ShiftDirection)\s*>\s*0\s*\)\s*\{\s*qx\s*=\s*\(\s*p\.x\s*<\s*yBit\s*\)\s*\?\s*-1\s*:\s*\(\s*\(\s*p\.x\s*-\s*yBit\s*\)\s*>>\s*1\s*\)\s*;\s*\}\s*"
         r"else\s*\{\s*qx\s*=\s*\(\s*p\.x\s*\+\s*1\s*-\s*yBit\s*\)\s*>>\s*1\s*;\s*\}",
         re.DOTALL,
     )
@@ -197,6 +197,13 @@ def test_source_code_consistency():
         assert qx_branch_re.search(fn_match.group("body")) is not None, (
             f"MapPixelToSample qx branch expressions drifted in {label}"
         )
+
+    simple_path = os.path.join(repo_root, "shaders", "cbr_resolve_simple.comp")
+    assert os.path.isfile(simple_path), f"Missing {simple_path}"
+    with open(simple_path, "r", encoding="utf-8") as f:
+        simple_src = f.read()
+    assert "FetchMapped" in simple_src, "FetchMapped missing from cbr_resolve_simple.comp"
+    assert qx_branch_re.search(simple_src) is not None, "FetchMapped qx branch drifted in cbr_resolve_simple.comp"
 
     # Check parity check formula ((x ^ y) & 1) == frameParity in all
     assert "(p.x) ^ uint(p.y)) & 1u) == frameParity" in comp_src

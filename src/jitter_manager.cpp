@@ -82,6 +82,18 @@ void JitterManager::Update(uint32_t frameIndex) {
     }
 
     // 2-phase checkerboard jitter sequence:
+    // Strategy B (VK_EXT_sample_locations) uses a stationary grid with hardware sample positions,
+    // so viewport/projection jitter must be zeroed.
+    if (config.samplingStrategy == SamplingStrategy::StrategyB) {
+        m_cachedProjectionOffsetVk[0] = { 0.0f, 0.0f };
+        m_cachedProjectionOffsetDx[0] = { 0.0f, 0.0f };
+        m_cachedProjectionOffsetVk[1] = { 0.0f, 0.0f };
+        m_cachedProjectionOffsetDx[1] = { 0.0f, 0.0f };
+        m_currentJitter.x = 0.0f;
+        m_currentJitter.y = 0.0f;
+        return;
+    }
+
     // Even frames are unjittered (samples land on pixel centres).
     // Odd frames are shifted horizontally by exactly one full-resolution pixel (shiftDirection * pixelWidth),
     // giving 100% 4-quadrant geometric coverage across two frames with standard 2x MSAA sample locations.

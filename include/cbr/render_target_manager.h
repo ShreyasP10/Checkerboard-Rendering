@@ -113,6 +113,14 @@ public:
     [[nodiscard]] bool CanCopyToQuarterColor(const VulkanImageMetadata& srcMeta) const;
     [[nodiscard]] bool CanCopyToQuarterDepth(const VulkanImageMetadata& srcMeta) const;
     [[nodiscard]] bool CanCopyToVelocity(const VulkanImageMetadata& srcMeta) const;
+    void SetPreferredVulkanDepthFormat(uint32_t format) {
+        if (format == 126u || format == 130u) {
+            m_preferredVulkanDepthFormat.store(format, std::memory_order_release);
+        }
+    }
+    [[nodiscard]] uint32_t GetPreferredVulkanDepthFormat() const {
+        return m_preferredVulkanDepthFormat.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool ShouldBlitReconstructionToSceneColor(const void* gameColorImage,
                                                             bool isSwapchainBackbuffer,
                                                             uint32_t passWidth,
@@ -153,6 +161,7 @@ private:
     std::atomic<uint32_t>     m_historyPingPong{ 0 };
     std::atomic<bool>         m_forceHistoryReset{ false };
     std::atomic<size_t>       m_totalAllocatedVramBytes{ 0 };
+    std::atomic<uint32_t>     m_preferredVulkanDepthFormat{ 126u }; // 126 = D32_SFLOAT, 130 = D32_SFLOAT_S8_UINT
     std::atomic<bool>         m_initialized{ false };
 };
 

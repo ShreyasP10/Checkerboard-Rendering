@@ -96,11 +96,11 @@ constexpr CheckerboardSample MapPixelToSample(int32_t x, int32_t y, uint32_t fra
     // Strategy B branch (P-05 / H-01): hardware sample locations (u_StrategyB / u_SamplingStrategyB / strategyB)
     const bool strategyB = (shiftDir == 0);
     int32_t qx = 0;
-    if ((frameParity & 1u) == 0u || shiftDir == 0) {
+    if ((frameParity & 1u) == 0u || strategyB) {
         qx = x >> 1;
     } else if (shiftDir > 0) {
-        // +1 px shift: the bottom-right sample of the neighbouring render pixel lands here
-        qx = (x > yBit ? x - yBit : 0) >> 1;
+        // +1 px shift: the bottom-right sample of the neighbouring render pixel lands here (H-08: preserve -1 for left-edge)
+        qx = (x < yBit) ? -1 : ((x - yBit) >> 1);
     } else {
         // -1 px shift
         qx = (x + 1 - yBit) >> 1;

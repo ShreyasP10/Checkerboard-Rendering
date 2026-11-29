@@ -88,7 +88,8 @@ public:
                             uint32_t dstWidth, uint32_t dstHeight,
                             uint32_t targetDstLayout = 1000001002 /* VK_IMAGE_LAYOUT_PRESENT_SRC_KHR */,
                             uint32_t srcOldLayout = 1 /* VK_IMAGE_LAYOUT_GENERAL */,
-                            uint32_t dstOldLayout = 2 /* VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL */);
+                            uint32_t dstOldLayout = 2 /* VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL */,
+                            uint32_t filter = 1 /* VK_FILTER_LINEAR */);
 
     // Helper function to copy an image region (e.g. game attachments to mod intermediate buffers, Item C-01)
     static void CopyImageRegion(void* vkCommandBuffer, void* srcImage, void* dstImage,

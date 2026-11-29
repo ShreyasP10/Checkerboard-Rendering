@@ -97,10 +97,6 @@ PFN_vkCmdSetViewport                        g_Original_vkCmdSetViewport = nullpt
 PFN_vkCmdSetScissor                         g_Original_vkCmdSetScissor = nullptr;
 PFN_vkCmdBeginRenderPass                    g_Original_vkCmdBeginRenderPass = nullptr;
 PFN_vkCmdEndRenderPass                      g_Original_vkCmdEndRenderPass = nullptr;
-PFN_vkCmdBeginRendering                     g_Original_vkCmdBeginRendering = nullptr;
-PFN_vkCmdBeginRendering                     g_Original_vkCmdBeginRenderingKHR = nullptr;
-PFN_vkCmdEndRendering                       g_Original_vkCmdEndRendering = nullptr;
-PFN_vkCmdEndRendering                       g_Original_vkCmdEndRenderingKHR = nullptr;
 PFN_vkCmdDraw                               g_Original_vkCmdDraw = nullptr;
 PFN_vkCmdDrawIndexed                        g_Original_vkCmdDrawIndexed = nullptr;
 PFN_vkCmdSetSampleLocationsEXT              g_Original_vkCmdSetSampleLocationsEXT = nullptr;
@@ -693,6 +689,7 @@ struct PassSlot {
     std::atomic<uint32_t> velocityFinalLayout{ 2 };
     std::atomic<bool>     colorIsSwapchain{ false };
     std::atomic<bool>     rpCandidateGeometryPass{ true };
+    std::atomic<bool>     isCandidateActive{ false }; // Per-command-buffer candidate flag (H-03)
     std::atomic<bool>     hasSavedViewport{ false }; // pendingFullViewport deferred rewrite for candidate pass (P-03)
     std::atomic<bool>     hasSavedScissor{ false };
     MinimalVkViewport     savedViewport{};
@@ -764,12 +761,9 @@ inline bool CanDownscaleCommandBuffer(void* commandBuffer) {
 }
 
 inline void IncrementDrawCount(void* cmdBuffer) {
-    // Fast path: skip pass slot lookup on non-candidate passes to minimize per-draw overhead (Item M-14)
-    if (!CBREngine::Get().IsCandidatePassActive(cmdBuffer)) {
-        return;
-    }
+    // Per-command-buffer candidate check (H-03): safe for multi-threaded recording and static viewports
     PassSlot* slot = FindPassSlot(cmdBuffer);
-    if (slot) {
+    if (slot && slot->isCandidateActive.load(std::memory_order_relaxed)) {
         slot->drawCount.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -1079,15 +1073,15 @@ inline void RecordTrackedRenderPass(void* rpHandle, const std::vector<TrackedRen
     bool hasDepth = false;
     bool hasMsaa2x = false;
     bool hasVelocityFmt = false;
-    bool depthFinalLayoutReadOnly = false;
+    bool depthFinalLayoutValid = false;
     uint32_t colorCount = 0;
     for (const auto& att : rp.attachments) {
         if (RenderTargetManager::IsVulkanDepthFormat(att.format)) {
             hasDepth = true;
-            // Depth read-only layout (Item H-03): SHADER_READ_ONLY_OPTIMAL (5),
-            // DEPTH_STENCIL_READ_ONLY_OPTIMAL (4), or DEPTH_READ_ONLY_OPTIMAL (1000241000)
-            if (att.finalLayout == 5u || att.finalLayout == 4u || att.finalLayout == 1000241000u) {
-                depthFinalLayoutReadOnly = true;
+            // Accepted depth final layouts (H-02): DEPTH_STENCIL_ATTACHMENT_OPTIMAL (3),
+            // DEPTH_STENCIL_READ_ONLY_OPTIMAL (4), SHADER_READ_ONLY_OPTIMAL (5), or DEPTH_READ_ONLY_OPTIMAL (1000241000)
+            if (att.finalLayout == 3u || att.finalLayout == 4u || att.finalLayout == 5u || att.finalLayout == 1000241000u) {
+                depthFinalLayoutValid = true;
             }
         } else {
             ++colorCount;
@@ -1109,8 +1103,16 @@ inline void RecordTrackedRenderPass(void* rpHandle, const std::vector<TrackedRen
     if (config.forcedSceneRenderPassHandle != 0) {
         rp.isCandidateGeometryPass = (reinterpret_cast<uint64_t>(rpHandle) == config.forcedSceneRenderPassHandle);
     } else {
-        rp.isCandidateGeometryPass = hasHdrColor && hasDepth && depthFinalLayoutReadOnly &&
+        rp.isCandidateGeometryPass = hasHdrColor && hasDepth && depthFinalLayoutValid &&
                                      (targetSamples == 1u || hasMsaa2x || hasVelocityFmt || colorCount >= 2u);
+    }
+    if (rp.isCandidateGeometryPass) {
+        for (const auto& att : rp.attachments) {
+            if (att.format == 126 || att.format == 130) {
+                RenderTargetManager::Get().SetPreferredVulkanDepthFormat(static_cast<uint32_t>(att.format));
+                break;
+            }
+        }
     }
     std::lock_guard<std::mutex> lock(g_attachmentMutex);
     g_renderPasses[rpHandle] = std::move(rp);
@@ -1504,6 +1506,7 @@ void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBeg
                 slot->velocityFinalLayout.store(resolved.velocityFinalLayout, std::memory_order_release);
                 slot->colorIsSwapchain.store(resolved.colorIsSwapchain, std::memory_order_release);
                 slot->rpCandidateGeometryPass.store(!resolved.rpTracked || resolved.rpCandidateGeometryPass, std::memory_order_release);
+                slot->isCandidateActive.store(passCandidate, std::memory_order_release);
             }
         }
     }
@@ -1524,6 +1527,11 @@ void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBeg
             if (config.samplingStrategy == SamplingStrategy::StrategyA &&
                 config.jitterDirection != 0 && PatternScanner::GetCameraProjectionMatrix() == nullptr) {
                 redirected.x += JitterManager::Get().GetQuarterViewportShiftX(currentFrame);
+            } else if (config.samplingStrategy == SamplingStrategy::StrategyB && g_Original_vkCmdSetSampleLocationsEXT) {
+                MinimalVkSampleLocationsInfoEXT sampleInfo{};
+                MinimalVkSampleLocationEXT sampleLocs[2]{};
+                ConfigureCheckerboardSampleLocations(currentFrame, sampleInfo, sampleLocs);
+                g_Original_vkCmdSetSampleLocationsEXT(commandBuffer, &sampleInfo);
             }
             if (g_Original_vkCmdSetViewport) {
                 g_Original_vkCmdSetViewport(commandBuffer, 0u, 1u, &redirected);
@@ -1640,6 +1648,7 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                 slot->sceneVelocityImage.store(nullptr, std::memory_order_relaxed);
                 slot->colorIsSwapchain.store(false, std::memory_order_relaxed);
                 slot->rpCandidateGeometryPass.store(true, std::memory_order_relaxed);
+                slot->isCandidateActive.store(false, std::memory_order_relaxed);
                 slot->cmdBuffer.store(nullptr, std::memory_order_release);
             }
 
@@ -1687,8 +1696,8 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                     if (gameColorImage) {
                         const VulkanImageMetadata colorMeta = LookupImageMetadata(gameColorImage);
                         if (rtm.CanCopyToQuarterColor(colorMeta)) {
-                            if (colorMeta.format == 122u /* B10G11R11 */ && dims.msaaSamples == 1u) {
-                                // Format 122 requires vkCmdBlitImage for 32-bit -> 64-bit format conversion (Item 7)
+                            if (dims.msaaSamples == 1u && colorMeta.format != 0u && colorMeta.format != 97u) {
+                                // 1x APU mode: hardware blit converts B10G11R11 / R32G32B32A32 -> R16G16B16A16_SFLOAT (C-06).
                                 ReconstructionPass::BlitToImage(
                                     commandBuffer,
                                     gameColorImage, res.quarterColor.image,
@@ -1696,7 +1705,8 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                                     dims.quarterWidth, dims.quarterHeight,
                                     5 /* SHADER_READ_ONLY_OPTIMAL */,
                                     colorFinalLayout,
-                                    rtm.GetVulkanImageLayout(res.quarterColor.image)
+                                    rtm.GetVulkanImageLayout(res.quarterColor.image),
+                                    0 /* VK_FILTER_NEAREST */
                                 );
                             } else {
                                 ReconstructionPass::CopyImageRegion(
@@ -1751,18 +1761,32 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                     if (gameVelocityImage) {
                         const VulkanImageMetadata velMeta = LookupImageMetadata(gameVelocityImage);
                         if (rtm.CanCopyToVelocity(velMeta)) {
-                            ReconstructionPass::CopyImageRegion(
-                                commandBuffer,
-                                gameVelocityImage, res.velocity.image,
-                                0, 0, 0, 0,
-                                dims.quarterWidth, dims.quarterHeight,
-                                velocityAspect,
-                                velocityFinalLayout,
-                                rtm.GetVulkanImageLayout(res.velocity.image),
-                                velocityFinalLayout,
-                                5 /* SHADER_READ_ONLY_OPTIMAL */,
-                                res.velocity.aspectMask
-                            );
+                            if (velMeta.format != 0u && velMeta.format != 83u) {
+                                // Hardware blit converts R32G32_SFLOAT / RGBA16F -> R16G16_SFLOAT without raw bit corruption (C-05).
+                                ReconstructionPass::BlitToImage(
+                                    commandBuffer,
+                                    gameVelocityImage, res.velocity.image,
+                                    dims.quarterWidth, dims.quarterHeight,
+                                    dims.quarterWidth, dims.quarterHeight,
+                                    5 /* SHADER_READ_ONLY_OPTIMAL */,
+                                    velocityFinalLayout,
+                                    rtm.GetVulkanImageLayout(res.velocity.image),
+                                    0 /* VK_FILTER_NEAREST */
+                                );
+                            } else {
+                                ReconstructionPass::CopyImageRegion(
+                                    commandBuffer,
+                                    gameVelocityImage, res.velocity.image,
+                                    0, 0, 0, 0,
+                                    dims.quarterWidth, dims.quarterHeight,
+                                    velocityAspect,
+                                    velocityFinalLayout,
+                                    rtm.GetVulkanImageLayout(res.velocity.image),
+                                    velocityFinalLayout,
+                                    5 /* SHADER_READ_ONLY_OPTIMAL */,
+                                    res.velocity.aspectMask
+                                );
+                            }
                         } else {
                             static std::atomic<bool> s_warnedVelCopy{ false };
                             if (!s_warnedVelCopy.exchange(true)) {
@@ -2123,10 +2147,6 @@ void HookManager::UninstallVulkanHooks() {
         g_Original_vkCmdSetScissor = nullptr;
         g_Original_vkCmdBeginRenderPass = nullptr;
         g_Original_vkCmdEndRenderPass = nullptr;
-        g_Original_vkCmdBeginRendering = nullptr;
-        g_Original_vkCmdBeginRenderingKHR = nullptr;
-        g_Original_vkCmdEndRendering = nullptr;
-        g_Original_vkCmdEndRenderingKHR = nullptr;
         g_Original_vkCmdDraw = nullptr;
         g_Original_vkCmdDrawIndexed = nullptr;
         g_Original_vkCmdSetSampleLocationsEXT = nullptr;

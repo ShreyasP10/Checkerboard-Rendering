@@ -32,12 +32,16 @@ constexpr uint32_t kVkImageType2D                         = 1;
 // VK_IMAGE_VIEW_TYPE_2D = 1
 constexpr uint32_t kVkImageViewType2D                     = 1;
 
+// VK_FORMAT_R16G16_SFLOAT = 83
+constexpr uint32_t kVkFormatR16G16Sfloat                   = 83;
 // VK_FORMAT_R16G16B16A16_SFLOAT = 97
 constexpr uint32_t kVkFormatR16G16B16A16Sfloat            = 97;
 // VK_FORMAT_R32_SFLOAT = 100
 constexpr uint32_t kVkFormatR32Sfloat                     = 100;
 // VK_FORMAT_D32_SFLOAT = 126
 constexpr uint32_t kVkFormatD32Sfloat                     = 126;
+// VK_FORMAT_D32_SFLOAT_S8_UINT = 130
+constexpr uint32_t kVkFormatD32SfloatS8Uint               = 130;
 
 constexpr uint32_t kVkImageTilingOptimal                  = 0;
 constexpr uint32_t kVkSharingModeExclusive                = 0;
@@ -457,12 +461,17 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
             return false;
         }
 
-        pfnBindImageMemory(vkDevice, image, memory, 0);
+        if (pfnBindImageMemory(vkDevice, image, memory, 0) != 0) {
+            pfnFreeMemory(vkDevice, memory, nullptr);
+            pfnDestroyImage(vkDevice, image, nullptr);
+            return false;
+        }
 
         // Support true depth aspect mask if a native depth format is requested
         constexpr uint32_t kVkFormatD16Unorm = 124;
         constexpr uint32_t kVkFormatD24UnormS8Uint = 129;
-        if (format == kVkFormatD16Unorm || format == kVkFormatD32Sfloat || format == kVkFormatD24UnormS8Uint) {
+        if (format == kVkFormatD16Unorm || format == kVkFormatD32Sfloat ||
+            format == kVkFormatD24UnormS8Uint || format == kVkFormatD32SfloatS8Uint) {
             aspectMask = kVkImageAspectDepthBit;
         }
 
@@ -510,19 +519,23 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
     // 1. Create Quarter-Res 2x MSAA / 1x ASO Color, Depth, and Velocity targets
     // Binding 0 & 1 in cbr_reconstruct.comp sample these as sampler2DMS (2x MSAA) or sampler2D (1x ASO)
     const uint32_t quarterSampleBit = (dims.msaaSamples == 1u) ? kVkSampleCount1Bit : kVkSampleCount2Bit;
+    const uint32_t depthFormat = m_preferredVulkanDepthFormat.load(std::memory_order_acquire);
     if (!createTexture(dims.quarterWidth, dims.quarterHeight, kVkFormatR16G16B16A16Sfloat,
                        msaaInputUsage, kVkImageAspectColorBit, m_vkResources.quarterColor, quarterSampleBit)) {
         CBR_LOG_ERROR("Failed to allocate device-local QuarterColor buffer (%ux samples)", dims.msaaSamples);
+        DestroyVulkanResources();
         return false;
     }
-    if (!createTexture(dims.quarterWidth, dims.quarterHeight, kVkFormatD32Sfloat,
+    if (!createTexture(dims.quarterWidth, dims.quarterHeight, depthFormat,
                        msaaDepthUsage, kVkImageAspectDepthBit, m_vkResources.quarterDepth, quarterSampleBit)) {
-        CBR_LOG_ERROR("Failed to allocate device-local QuarterDepth buffer (%ux samples)", dims.msaaSamples);
+        CBR_LOG_ERROR("Failed to allocate device-local QuarterDepth buffer (fmt=%u, %ux samples)", depthFormat, dims.msaaSamples);
+        DestroyVulkanResources();
         return false;
     }
-    if (!createTexture(dims.quarterWidth, dims.quarterHeight, kVkFormatR16G16B16A16Sfloat,
+    if (!createTexture(dims.quarterWidth, dims.quarterHeight, kVkFormatR16G16Sfloat,
                        colorUsage, kVkImageAspectColorBit, m_vkResources.velocity)) {
-        CBR_LOG_ERROR("Failed to allocate device-local Velocity buffer");
+        CBR_LOG_ERROR("Failed to allocate device-local Velocity buffer (R16G16_SFLOAT)");
+        DestroyVulkanResources();
         return false;
     }
 
@@ -531,6 +544,7 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
         if (!createTexture(dims.fullWidth, dims.fullHeight, kVkFormatR16G16B16A16Sfloat,
                            colorUsage, kVkImageAspectColorBit, m_vkResources.historyColor[i])) {
             CBR_LOG_ERROR("Failed to allocate device-local HistoryColor buffer [%d]", i);
+            DestroyVulkanResources();
             return false;
         }
     }
@@ -540,6 +554,7 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
         if (!createTexture(dims.fullWidth, dims.fullHeight, kVkFormatR32Sfloat,
                            depthUsage, kVkImageAspectColorBit, m_vkResources.historyDepth[i])) {
             CBR_LOG_ERROR("Failed to allocate device-local HistoryDepth buffer [%d]", i);
+            DestroyVulkanResources();
             return false;
         }
     }
@@ -562,13 +577,21 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
     samplerInfo.maxLod = 1.0f;
 
     void* linearSampler = nullptr;
-    pfnCreateSampler(vkDevice, &samplerInfo, nullptr, &linearSampler);
+    if (pfnCreateSampler(vkDevice, &samplerInfo, nullptr, &linearSampler) != 0 || !linearSampler) {
+        CBR_LOG_ERROR("CreateVulkanResources: failed to create linear sampler.");
+        DestroyVulkanResources();
+        return false;
+    }
     m_vkResources.linearSampler = linearSampler;
 
     samplerInfo.magFilter = kVkFilterNearest;
     samplerInfo.minFilter = kVkFilterNearest;
     void* pointSampler = nullptr;
-    pfnCreateSampler(vkDevice, &samplerInfo, nullptr, &pointSampler);
+    if (pfnCreateSampler(vkDevice, &samplerInfo, nullptr, &pointSampler) != 0 || !pointSampler) {
+        CBR_LOG_ERROR("CreateVulkanResources: failed to create point sampler.");
+        DestroyVulkanResources();
+        return false;
+    }
     m_vkResources.pointSampler = pointSampler;
 
     m_totalAllocatedVramBytes.store(totalDriverVram);
@@ -581,7 +604,7 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
 }
 
 void RenderTargetManager::DestroyVulkanResources() {
-    if (!m_vkDevice || !m_vkResourcesCreated.load()) {
+    if (!m_vkDevice) {
         return;
     }
 
@@ -983,24 +1006,12 @@ bool RenderTargetManager::IsVulkanDepthFormat(int32_t format) {
 bool RenderTargetManager::IsDepthCopyFormatCompatible(uint32_t srcFormat, uint32_t dstFormat) {
     if (srcFormat == 0u || dstFormat == 0u) return false;
     if (srcFormat == dstFormat) return true;
-    const bool srcIsDepth = IsVulkanDepthFormat(static_cast<int32_t>(srcFormat));
-    const bool dstIsDepth = IsVulkanDepthFormat(static_cast<int32_t>(dstFormat));
-    // Direct vkCmdCopyImage cannot cross depth/color aspect classes (e.g. D24/D32 -> R32_SFLOAT).
-    if (srcIsDepth != dstIsDepth) {
+    // Vulkan VUID-vkCmdCopyImage-srcImage-01548: depth/stencil image copies require identical formats.
+    if (IsVulkanDepthFormat(static_cast<int32_t>(srcFormat)) ||
+        IsVulkanDepthFormat(static_cast<int32_t>(dstFormat))) {
         return false;
     }
-    if (srcIsDepth && dstIsDepth) {
-        // Allow size-compatible 32-bit depth formats (D32_SFLOAT = 126 and D32_SFLOAT_S8_UINT = 130)
-        auto is32BitDepth = [](uint32_t f) {
-            return f == 126u /* D32_SFLOAT */ || f == 130u /* D32_SFLOAT_S8_UINT */;
-        };
-        return is32BitDepth(srcFormat) && is32BitDepth(dstFormat);
-    }
-    // Allow 32-bit color <-> R32_SFLOAT (100) only when neither is a depth/stencil format.
-    auto is32BitSingleComponentColor = [](uint32_t f) {
-        return f == 98u /* R32_UINT */ || f == 99u /* R32_SINT */ || f == 100u /* R32_SFLOAT */;
-    };
-    return is32BitSingleComponentColor(srcFormat) && is32BitSingleComponentColor(dstFormat);
+    return false;
 }
 
 bool RenderTargetManager::IsColorCopyFormatCompatible(uint32_t srcFormat, uint32_t dstFormat) {
@@ -1009,13 +1020,8 @@ bool RenderTargetManager::IsColorCopyFormatCompatible(uint32_t srcFormat, uint32
         IsVulkanDepthFormat(static_cast<int32_t>(dstFormat))) {
         return false;
     }
-    if (srcFormat == dstFormat) return true;
-    // vkCmdCopyImage permits size-compatible color format copies (64-bit class for RGBA16F = 97)
-    auto is64BitColor = [](uint32_t f) {
-        return (f >= 91u && f <= 97u) /* R16G16B16A16_* */ ||
-               (f >= 101u && f <= 103u) /* R32G32_* */;
-    };
-    return is64BitColor(srcFormat) && is64BitColor(dstFormat);
+    // vkCmdCopyImage performs raw bitwise transfer without numeric conversion; require exact format match (C-05).
+    return srcFormat == dstFormat;
 }
 
 bool RenderTargetManager::ValidateImageTransfer(const VulkanImageMetadata& srcMeta,
@@ -1033,18 +1039,12 @@ bool RenderTargetManager::ValidateImageTransfer(const VulkanImageMetadata& srcMe
     const bool dstIsDepth = (dstMeta.format != 0u) && IsVulkanDepthFormat(static_cast<int32_t>(dstMeta.format));
 
     if (isBlit) {
-        // vkCmdBlitImage: dstImage must have VK_SAMPLE_COUNT_1_BIT and non-depth format (VUID-vkCmdBlitImage-dstImage-00233)
-        if (dstMeta.samples > kVkSampleCount1Bit) {
+        // vkCmdBlitImage converts color formats in hardware, but forbids multisampled or depth images (C-06).
+        if (srcMeta.samples > kVkSampleCount1Bit || dstMeta.samples > kVkSampleCount1Bit) {
             return false;
         }
-        if (dstIsDepth) {
+        if (srcIsDepth || dstIsDepth) {
             return false;
-        }
-        // Source and destination color formats must be size-compatible
-        if (srcMeta.format != 0u && dstMeta.format != 0u) {
-            if (!IsColorCopyFormatCompatible(srcMeta.format, dstMeta.format)) {
-                return false;
-            }
         }
         return true;
     } else {
@@ -1086,7 +1086,8 @@ bool RenderTargetManager::CanCopyToQuarterColor(const VulkanImageMetadata& srcMe
     dstMeta.format = kVkFormatR16G16B16A16Sfloat;
     dstMeta.usage = kVkImageUsageTransferDstBit;
 
-    return ValidateImageTransfer(srcMeta, dstMeta, false /* isBlit */);
+    const bool useBlit = (dims.msaaSamples == 1u && srcMeta.format != 0u && srcMeta.format != kVkFormatR16G16B16A16Sfloat);
+    return ValidateImageTransfer(srcMeta, dstMeta, useBlit);
 }
 
 bool RenderTargetManager::CanCopyToQuarterDepth(const VulkanImageMetadata& srcMeta) const {
@@ -1094,11 +1095,15 @@ bool RenderTargetManager::CanCopyToQuarterDepth(const VulkanImageMetadata& srcMe
     const TargetDimensions dims = GetDimensions();
     if (dims.quarterWidth == 0u || dims.quarterHeight == 0u) return false;
 
+    const uint32_t allocatedDepthFmt = (m_vkResources.quarterDepth.format != 0u)
+        ? m_vkResources.quarterDepth.format
+        : m_preferredVulkanDepthFormat.load(std::memory_order_acquire);
+
     VulkanImageMetadata dstMeta{};
     dstMeta.width = dims.quarterWidth;
     dstMeta.height = dims.quarterHeight;
     dstMeta.samples = dims.msaaSamples;
-    dstMeta.format = kVkFormatD32Sfloat;
+    dstMeta.format = allocatedDepthFmt;
     dstMeta.usage = kVkImageUsageTransferDstBit;
 
     return ValidateImageTransfer(srcMeta, dstMeta, false /* isBlit */);
@@ -1113,10 +1118,11 @@ bool RenderTargetManager::CanCopyToVelocity(const VulkanImageMetadata& srcMeta) 
     dstMeta.width = dims.quarterWidth;
     dstMeta.height = dims.quarterHeight;
     dstMeta.samples = kVkSampleCount1Bit;
-    dstMeta.format = kVkFormatR16G16B16A16Sfloat;
+    dstMeta.format = kVkFormatR16G16Sfloat;
     dstMeta.usage = kVkImageUsageTransferDstBit;
 
-    return ValidateImageTransfer(srcMeta, dstMeta, false /* isBlit */);
+    const bool useBlit = (srcMeta.samples <= kVkSampleCount1Bit && srcMeta.format != 0u && srcMeta.format != kVkFormatR16G16Sfloat);
+    return ValidateImageTransfer(srcMeta, dstMeta, useBlit);
 }
 
 bool RenderTargetManager::ShouldBlitReconstructionToSceneColor(const void* gameColorImage,
