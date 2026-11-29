@@ -43,7 +43,8 @@ Pre-built binaries and complete packages are published via CI on [GitHub Release
 
 | Package / Asset | Description | Direct Download |
 |---|---|---|
-| **`rdr2-cbr-v0.1.0-alpha.zip`** | **Complete Package** (`rdr2-cbr.asi`, `cbr.ini`, `shaders/`, `README_INSTALL.txt`) | [⬇️ **Download ZIP**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases/download/v0.1.0-alpha/rdr2-cbr-v0.1.0-alpha.zip) |
+| **`rdr2-cbr-v0.1.0-alpha.zip`** | **Tagged Release Package** (`rdr2-cbr.asi`, `cbr.ini`, `shaders/`, `README_INSTALL.txt`) | [⬇️ **Download ZIP**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases/download/v0.1.0-alpha/rdr2-cbr-v0.1.0-alpha.zip) |
+| **`rdr2-cbr-release.zip`** | **Latest CI Build Artifact** (compiled from `main` via `.github/workflows/build.yml`) | [⚙️ **GitHub Actions**](https://github.com/ShreyasP10/Checkerboard-Rendering/actions/workflows/build.yml) |
 | **`rdr2-cbr.asi`** | Native Windows x64 ASI Mod Plugin binary | [⬇️ **Download .asi**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases/download/v0.1.0-alpha/rdr2-cbr.asi) |
 | **`cbr.ini`** | Default runtime configuration file | [⬇️ **Download .ini**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases/download/v0.1.0-alpha/cbr.ini) |
 | **Release Page** | Changelogs, checksums (`SHA256SUMS.txt`), and all tagged builds | [🔗 **View GitHub Releases**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) |
