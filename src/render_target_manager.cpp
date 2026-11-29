@@ -1046,6 +1046,13 @@ bool RenderTargetManager::ValidateImageTransfer(const VulkanImageMetadata& srcMe
         if (srcIsDepth || dstIsDepth) {
             return false;
         }
+        // Source extent must cover the blit region [0..dstWidth, 0..dstHeight] (F-02 / VUID-vkCmdBlitImage-srcOffset-00244).
+        if (srcMeta.width > 0u && dstMeta.width > 0u && srcMeta.width < dstMeta.width) {
+            return false;
+        }
+        if (srcMeta.height > 0u && dstMeta.height > 0u && srcMeta.height < dstMeta.height) {
+            return false;
+        }
         return true;
     } else {
         // vkCmdCopyImage:

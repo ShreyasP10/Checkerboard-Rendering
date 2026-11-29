@@ -161,7 +161,7 @@ private:
     std::atomic<uint32_t>     m_historyPingPong{ 0 };
     std::atomic<bool>         m_forceHistoryReset{ false };
     std::atomic<size_t>       m_totalAllocatedVramBytes{ 0 };
-    std::atomic<uint32_t>     m_preferredVulkanDepthFormat{ 126u }; // 126 = D32_SFLOAT, 130 = D32_SFLOAT_S8_UINT
+    std::atomic<uint32_t>     m_preferredVulkanDepthFormat{ 130u }; // Default 130 = D32_SFLOAT_S8_UINT (RDR2); 126 = D32_SFLOAT (F-01)
     std::atomic<bool>         m_initialized{ false };
 };
 

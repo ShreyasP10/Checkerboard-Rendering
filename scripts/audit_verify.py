@@ -122,8 +122,9 @@ def verify_format_table():
     transfers = [
         (97, 97, True,  True,  "Matching HDR scene color (8 Bpp -> 8 Bpp)"),
         (126, 126, True, False, "Matching scene depth (4 Bpp -> 4 Bpp, depth blit illegal)"),
-        (83, 97, False, True,  "C-02 Hazard: 4 Bpp RG16F into 8 Bpp RGBA16F (copy illegal, blit valid)"),
-        (83, 83, True,  True,  "C-02 Resolved: 4 Bpp RG16F into 4 Bpp RG16F velocity"),
+        (130, 126, False, False, "C-04 Hazard: D32_SFLOAT_S8_UINT into D32_SFLOAT (copy & blit illegal)"),
+        (83, 97, False, True,  "C-02/C-05 Hazard: 4 Bpp RG16F into 8 Bpp RGBA16F (copy illegal, blit valid)"),
+        (83, 83, True,  True,  "C-02/C-05 Resolved: 4 Bpp RG16F into 4 Bpp RG16F velocity"),
         (97, 44, False, True,  "HDR scene color to swapchain (blit allowed, copy disallowed)"),
         (126, 97, False, False, "Depth to color transfer (cross-aspect illegal)"),
     ]
@@ -132,8 +133,8 @@ def verify_format_table():
         src = formats[src_fmt]
         dst = formats[dst_fmt]
 
-        # Validation rules mirroring RenderTargetManager::ValidateImageTransfer
-        copy_valid = (src[0] == dst[0]) and (src[1] == dst[1])
+        # Validation rules mirroring RenderTargetManager::ValidateImageTransfer (C-04/C-05/C-06)
+        copy_valid = (src_fmt == dst_fmt)
         blit_valid = not src[1] and not dst[1]
 
         assert copy_valid == exp_copy, f"Copy mismatch on {desc}"

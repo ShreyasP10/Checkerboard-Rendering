@@ -31,8 +31,8 @@ A community-driven native ASI graphics modification implementing **Checkerboard 
 </p>
 
 > **🚀 Project Status: Active Graphics Interception & Pipeline Execution Phase**  
-> The mod implements active **MinHook** detours across the **Vulkan** pipeline (`vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkAcquireNextImageKHR`, `vkAcquireNextImage2KHR`, `vkCreateFramebuffer`, `vkCreateImageView`, `vkCreateRenderPass`/`2`, `vkEnumeratePhysicalDevices`, `vkCreateSampler`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdSetSampleLocationsEXT`), capturing rendered geometry into quarter-res 2× MSAA buffers via `ValidateImageTransfer` legality gates, managing ping-pong history descriptor sets (`historyColorViewA`/`B`) + `binding = 7` camera UBO with pre-dispatch layout barriers, executing `cbr_reconstruct.spv` mid-frame on `vkCmdEndRenderPass`, and blitting the reconstructed output into the intermediate full-res scene color target without overwriting UI/HUD overlays (gated by `slot->rpCandidateGeometryPass && !slot->colorIsSwapchain && !slot->reconstructionDoneThisFrame`). It also includes mutual-exclusive Strategy A / Strategy B sampling, selective `-1.0` `MipLodBias` on anisotropic mipmapped samplers, multi-region `VirtualQuery` AVX2 AOB scanning, optional camera-only depth unprojection fallback & 5-tap RCAS sharpening (`SharpeningStrength = 0.0` default), two-tier anti-cheat safety (offline CLI arguments + 300-frame periodic module scans), loader-lock-safe preloaded `dbghelp.dll` minidumps (with heap-corruption SEH protection), and `F11` / `Insert` telemetry OSD controls.  
-> *Note on backend status:* Vulkan (`PreferredApi = Vulkan`) is the primary active backend, verified across 3-frame Lavapipe CI tests; DirectX 12 (`hooks_dx12.cpp`, `render_target_manager.cpp`, `reconstruction_pass.cpp`) implements official MSVC VMT detours, committed resources, descriptor heaps, root signature, compute PSO, and barrier submission, held in a fail-open safety state (`dx12InputsCaptured = false`) pending live in-engine RenderDoc capture of RDR2's DX12 attachments. Pre-built binaries are available on [GitHub Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases).
+> The mod implements active **MinHook** detours across the **Vulkan** pipeline (`vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkAcquireNextImageKHR`, `vkAcquireNextImage2KHR`, `vkCreateFramebuffer`, `vkCreateImageView`, `vkCreateRenderPass`/`2`, `vkEnumeratePhysicalDevices`, `vkCreateSampler`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdResolveImage`, `vkCmdSetSampleLocationsEXT`), capturing rendered geometry into quarter-res 2× MSAA (or 1× single-sample APU `MsaaSamples = 1` via `cbr_reconstruct_1x.spv`) buffers via `ValidateImageTransfer` legality gates, managing ping-pong history descriptor sets (`historyColorViewA`/`B`) + `binding = 7` camera UBO with pre-dispatch layout barriers, executing `cbr_reconstruct.spv` / `cbr_reconstruct_1x.spv` mid-frame on `vkCmdEndRenderPass`, and blitting the reconstructed output into the intermediate full-res scene color target without overwriting UI/HUD overlays (gated by `rpCandidateGeometryPass && !colorIsSwapchain && !CBREngine::Get().HasDispatchedThisFrame()`). It also includes mutual-exclusive Strategy A / Strategy B sampling, selective `-1.0` `MipLodBias` on anisotropic mipmapped repeating samplers (`addressModeU/V == REPEAT`), multi-region `VirtualQuery` AVX2 AOB scanning, optional camera-only depth unprojection fallback & 5-tap RCAS sharpening (`SharpeningStrength = 0.0` default), two-tier anti-cheat safety (offline CLI arguments + 300-frame periodic module scans), loader-lock-safe preloaded `dbghelp.dll` minidumps (with heap-corruption SEH protection), and `F11` / `Insert` telemetry OSD controls.  
+> *Note on backend status:* Vulkan (`PreferredApi = Vulkan`) is the primary active backend, verified across 3-frame Lavapipe CI tests; DirectX 12 (`hooks_dx12.cpp`, `render_target_manager.cpp`, `reconstruction_pass.cpp`) implements official MSVC VMT detours, committed resources, descriptor heaps, root signature, compute PSO, and barrier submission, held in a true fail-open pass-through state (`kDx12AttachmentCaptureReady = false`) pending live in-engine RenderDoc capture of RDR2's DX12 attachments. Pre-built binaries are available on [GitHub Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) and CI artifacts (`rdr2-cbr-release.zip`).
 
 ---
 
@@ -271,11 +271,11 @@ $$\text{Phase}(x, y) = (x + y) \pmod 2$$
 
 $$\mathbf{UV}_{\text{prev}} = \mathbf{UV}_{\text{curr}} - \mathbf{V}(x, y) - (\text{JitterCompensation} \cdot \Delta \mathbf{J})$$
 
-Depth values are converted to view-space linear depth (`depth_convention.h`, supporting RDR2 **Reversed-Z** with infinite far plane and **Standard** depth) and tested for disocclusion:
+Depth values are converted to view-space linear depth (`depth_convention.h`, supporting RDR2 **Reversed-Z** with infinite far plane and **Standard** depth) and tested for disocclusion (using closest-cardinal depth to preserve alpha-to-coverage foliage/hair/moss):
 
 $$\Delta Z = \frac{|Z_{\text{curr}} - Z_{\text{prev}}|}{\max(Z_{\text{curr}}, 10^{-5})} > \text{DepthTolerance}$$
 
-Valid history samples undergo unconditional 3×3 neighborhood variance clipping (`kVarianceClipGamma = 1.25` in YCoCg, RGB, or HDR10 ICtCp space) before temporal blending (`HistoryWeight = 0.90`), followed optionally by a 5-tap RCAS contrast-adaptive sharpening pass (`SharpeningStrength`, default `0.0`). When velocity is zeroed/unbound and camera matrices are supplied (`binding = 7` / `register(b1)`), a camera-only depth unprojection fallback computes rigid motion via `u_CurrViewProjInv` and `u_PrevViewProj`. When disoccluded (or when non-finite NaN/Inf inputs are detected), the shader rejects history and blends a spatial cross-bilateral filter over the four cardinal active samples:
+Valid history samples undergo Karis inverse-luma HDR-weighted 3×3 neighborhood variance clipping (`gamma = 1.25` on moving geometry, `gamma = 2.0` on static geometry in YCoCg, RGB, or HDR10 ICtCp space) before temporal blending (`HistoryWeight = 0.90`), followed optionally by a 5-tap RCAS contrast-adaptive sharpening pass (`SharpeningStrength`, default `0.0`). When velocity is zeroed/unbound and camera matrices are supplied (`binding = 7` / `register(b1)`), a camera-only depth unprojection fallback computes rigid motion via `u_CurrViewProjInv` and `u_PrevViewProj`. When disoccluded (or when non-finite NaN/Inf inputs are detected), the shader rejects history and blends a spatial cross-bilateral filter with directional tangent/gradient weights over the four cardinal active samples:
 
 $$C_{\text{spatial}} = \frac{\sum_{k=1}^4 w_k C_k}{\sum_{k=1}^4 w_k}, \quad w_k = \exp\left(-\frac{\|p_k - p\|^2}{2\sigma_d^2}\right) \cdot \exp\left(-\frac{|Z_k - Z|^2}{2\sigma_z^2}\right)$$
 
@@ -286,7 +286,7 @@ $$C_{\text{spatial}} = \frac{\sum_{k=1}^4 w_k C_k}{\sum_{k=1}^4 w_k}, \quad w_k 
 | Component | Minimum Specification | Recommended (Target Discrete) | Recommended (Target APU / Integrated) | Role in CBR Pipeline |
 |---|---|---|---|---|
 | **GPU** | GTX 1060 (6 GB) / RX 580 (8 GB) / Vega 7 (Vulkan 1.3 / DX12) | **NVIDIA GeForce GTX 1070 Ti (8 GB GDDR5)** | **AMD Radeon Vega 7 (Ryzen 5 4600G/5600H/5700U APU)** | Wave32 (Pascal) / Wave64 (Vega) compute shader execution, 2× MSAA rasterization |
-| **GPU VRAM** | 1 GB (1080p CBR) / 6 GB (4K CBR) | **8 GB GDDR5** (`237.30 MiB` / `248.83 MB` CBR buffers at 4K) | **512 MB – 2 GB Shared UMA DDR4** (`59.33 MiB` / `62.21 MB` CBR buffers at 1080p) | Stores quarter-res 2× MSAA and ping-pong history targets (Item M-06: unused output targets eliminated) |
+| **GPU VRAM** | 1 GB (1080p CBR) / 6 GB (4K CBR) | **8 GB GDDR5** (`237.30 MiB` / `248.83 MB` CBR buffers at 4K) | **512 MB – 2 GB Shared UMA DDR4** (`23.73 MiB` @ 720p `1×` / `53.39 MiB` @ 1080p `1×` / `59.33 MiB` @ 1080p `2×`) | Stores quarter-res 2× MSAA (or 1× APU) and ping-pong history targets (Item M-06: unused output targets eliminated) |
 | **CPU** | Quad-Core (i5-8400 / Ryzen 2600; scalar AOB fallback) | **6-Core / 12-Thread (AVX2 capable)** | **AMD Ryzen 5 4600G / 5600H (6C / 12T, AVX2)** | Frame pacing, intercept dispatch & AVX2 SIMD AOB scanning |
 | **RAM** | 8 GB Dual-Channel | **16 GB DDR4 Dual-Channel** | **16 GB Dual-Channel DDR4-3200+** | Essential on APUs for shared GPU/CPU memory bandwidth |
 | **OS** | Windows 10 (64-bit, 19041+) | **Windows 10 / Windows 11 (64-bit)** | **Windows 10 / Windows 11 (64-bit)** | Native `vulkan-1.dll` (1.3) and DirectX 12 runtime |
@@ -343,7 +343,7 @@ Find the folder containing `RDR2.exe`:
 3. Place `dinput8.dll` directly next to `RDR2.exe`. Remove ASI loaders before launching **Red Dead Online**.
 
 #### 3.3 Deploy CBR Plugin, Config & Shaders
-Copy `rdr2-cbr.asi`, `cbr.ini`, and the `shaders/` folder (containing `cbr_reconstruct.spv`) into your RDR2 root directory:
+Copy `rdr2-cbr.asi`, `cbr.ini`, and the `shaders/` folder (containing `cbr_reconstruct.spv` and `cbr_reconstruct_1x.spv`) into your RDR2 root directory:
 
 ```text
 Red Dead Redemption 2/
@@ -352,7 +352,8 @@ Red Dead Redemption 2/
 ├── rdr2-cbr.asi                 <-- Checkerboard Rendering Mod Plugin
 ├── cbr.ini                      <-- Mod configuration settings
 └── shaders/
-    └── cbr_reconstruct.spv      <-- Compiled SPIR-V reconstruction shader
+    ├── cbr_reconstruct.spv      <-- Compiled SPIR-V reconstruction shader (2× MSAA)
+    └── cbr_reconstruct_1x.spv   <-- Compiled SPIR-V reconstruction shader (1× APU mode)
 ```
 
 ---
@@ -366,6 +367,7 @@ Edit `cbr.ini` for your monitor and GPU (e.g., `3840x2160` for GTX 1070 Ti 4K, o
 Enabled = true
 TargetWidth = 3840           ; Output width (e.g., 3840 for 4K, 2560 for 1440p, 1920 for 1080p)
 TargetHeight = 2160          ; Output height (e.g., 2160 for 4K, 1440 for 1440p, 1080 for 1080p)
+MsaaSamples = 2              ; 2 = 2x MSAA (discrete GPUs), 1 = 1x Single-Sample APU mode (Vega 7)
 PreferredApi = Vulkan        ; "Vulkan" (primary active backend), "D3D12", or "Auto"
 SamplingStrategy = StrategyA ; "StrategyA" (0.5px viewport/projection jitter) or "StrategyB" (VK_EXT_sample_locations)
 MipLodBias = -1.0            ; Applied selectively to anisotropic mipmapped scene samplers (maxLod > 1.0 && anisotropy)
@@ -389,6 +391,9 @@ JitterScale = 1.0            ; DEPRECATED: parsed for compatibility but fixed to
 JitterDirection = 1          ; Odd-frame horizontal shift direction (+1 or -1)
 ProjectionJitterSign = 1     ; Independent sign for projection offsets (+1 or -1)
 JitterCompensation = 0.0     ; History reprojection jitter delta multiplier (-1.0 to 1.0, default 0.0)
+CameraMatrixVerified = false ; Opt-in gate for ViewProj camera motion fallback
+EnableProjectionJitterWrite = false ; Opt-in gate for projection matrix memory writes
+ForcedSceneRenderPassHandle = 0     ; 0 = automatic heuristic; nonzero = pin VkRenderPass handle
 
 [Debug]
 ShowOverlay = false          ; Toggle runtime HUD telemetry state (F11 / Insert in-game)
@@ -410,11 +415,13 @@ LogLevel = Info              ; Debug, Info, Warning, Error
 2. **Advanced Graphics API:**
    - **Unlock Advanced Settings:** **Unlocked**
    - **Graphics API:** **Vulkan** (primary active backend; restart RDR2 if switching from DX12).
-   - **Async Compute:** **On** (if supported; disable if testing stability baselines).
+   - **Async Compute:** **Off** (`<asyncComputeEnabled value="false" />` in `system.xml` to prevent cross-queue hazards on shared attachments).
 3. **Anti-Aliasing & Resolution Scaling (Critical!):**
-   - **Resolution Scale:** **Off / 1.0×** (*Must stay 1.0× so quarter-res parity maps 1:1 to output pixels*).
-   - **TAA:** **Medium** or **High** (ensures motion vector buffers remain active for temporal reprojection).
-   - **MSAA:** **2×** (**Required!** In-game MSAA must be set to **2×** so that the scene geometry color and depth attachments render with 2× MSAA / `VK_SAMPLE_COUNT_2_BIT`. `CanCopyToQuarterColor` and `CanCopyToQuarterDepth` enforce 2× MSAA matching `quarterColor` and `quarterDepth`. If MSAA is set to Off (1×), the C-01 safety gate safely fails open and preserves the native image without black-screening, but CBR compute reconstruction will not trigger).
+   - **Resolution Scale & FSR 2.0:** **Off / 1.0×** (*Must stay 1.0× with FSR 2.0 Off so quarter-res parity maps 1:1 to output pixels*).
+   - **TAA:** **Medium** (ensures foliage/hair resolve cleanly and motion vector buffers remain active without `High` TAA blur).
+   - **MSAA:**
+     - **Discrete GPUs (`MsaaSamples = 2`):** Set in-game **MSAA = 2×** so scene color/depth attachments match `VK_SAMPLE_COUNT_2_BIT`.
+     - **APUs / Vega 7 (`MsaaSamples = 1`):** Set in-game **MSAA = Off** (uses `cbr_reconstruct_1x.spv` with zero MSAA bandwidth tax).
    - **FXAA:** **Off** (recommended Off to prevent post-filtering blurring).
 4. **Quality Baseline (4K on 8 GB Pascal GPUs):**
    - Lower **Volumetrics**, **Water**, and **Reflections** to **Medium**; keep **Anisotropic Filtering** at **16×** and reduce **Texture Quality** from **Ultra** to **High** if approaching the 8 GB VRAM ceiling (`237.30 MiB` used by CBR buffers at 4K). On **AMD Vega 7 (512 MB UMA)** laptops, use **1080p** (`59.33 MiB` CBR buffers) and Low/Medium RDR2 presets (`docs/AMD_VEGA_OPTIMIZATION.md`).
@@ -476,6 +483,7 @@ Authoritative defaults live in [`cbr.ini`](cbr.ini) (`ConfigManager` enforces a 
 Enabled = true
 TargetWidth = 3840
 TargetHeight = 2160
+MsaaSamples = 2
 PreferredApi = Vulkan
 SamplingStrategy = StrategyA
 MipLodBias = -1.0
@@ -517,11 +525,14 @@ The portable C++ test suite (`cbr_tests`, `cbr_engine_tests`), headless Vulkan c
 # Validate GLSL compute shaders & HLSL compute shader into shaders/spv/
 mkdir -p shaders/spv
 glslangValidator -V shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct.spv
+glslangValidator -V -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_1x.spv
 glslangValidator -V shaders/cbr_reconstruct_quad.comp -o shaders/spv/cbr_reconstruct_quad.spv
 glslangValidator -V shaders/cbr_resolve_simple.comp -o shaders/spv/cbr_resolve_simple.spv
 glslangValidator -D -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_hlsl.spv
+glslangValidator -D -DCBR_SINGLE_SAMPLE=1 -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_1x_hlsl.spv
 # When Microsoft DXC is installed:
 dxc -T cs_6_0 -E CSMain shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct.dxil
+dxc -T cs_6_0 -E CSMain -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct_1x.dxil
 
 # Configure & run unit tests + headless Vulkan compute test (requires Vulkan ICD / mesa-vulkan-drivers)
 cmake -S . -B build-tests -DCBR_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
@@ -530,6 +541,7 @@ ctest --test-dir build-tests --output-on-failure -V
 
 # Verify 4-quadrant MSAA coverage equivalence across all 55,296 parity/shift/resolution cases + Strategy B hardware
 python3 tests/check_shader_mapping.py
+python3 scripts/audit_verify.py
 ```
 
 ```bash
@@ -554,7 +566,7 @@ done
   * **HDR10 `ICtCp` Clamping:** Added perceptual BT.2100 `ColorSpace::ICtCp` (`u_ColorSpace = 2`) across config and GLSL/Quad/HLSL compute shaders.
   * **Interactive HUD Control API (`UIOverlay`):** Added live tuning setters (`SetHistoryWeight`, `SetDepthTolerance`, `SetMipLodBias`, `SetDebugView`, `SetColorSpace`, etc.) and pluggable `HudRenderCallback`.
 * **Code Hardening, Depth & Mapping (`94c4819`, `3d741b4`, `d20eb79`, `80382d5`):**
-  * Centralized limits into [`include/cbr/limits.h`](include/cbr/limits.h), hardened depth range sanitization (`depth_convention.h`), resolved the 19-finding concurrency/shader/ABI audit, and synchronized all 57 tracked files into [`CODEBASE.md`](CODEBASE.md).
+  * Centralized limits into [`include/cbr/limits.h`](include/cbr/limits.h), hardened depth range sanitization (`depth_convention.h`), added 1× Single-Sample APU mode (`cbr_reconstruct_1x.spv` + `cbr_reconstruct_1x.dxil`), enforced exact Vulkan `D32_SFLOAT_S8_UINT` depth matching, `R16G16_SFLOAT` velocity targets, `vkCmdResolveImage` interception, `HasDispatchedThisFrame()` UI/HUD protection, resolved all **C-01–C-06** / **H-01–H-08** / **F-01–F-05** audit findings, and synchronized all 90 tracked files into [`CODEBASE.md`](CODEBASE.md).
 
 ### `v0.1.0-alpha`
 * Implemented Vulkan MinHook detours (`vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdSetSampleLocationsEXT`), `StrategyA` vs. `StrategyB` mutual exclusivity, `cbr_reconstruct_quad.comp`, unconditional `gamma = 1.25` variance clipping, `MipLodBias = -1.0`, and automated GitHub Actions Release packaging (`rdr2-cbr-release.zip` + `SHA256SUMS.txt`).

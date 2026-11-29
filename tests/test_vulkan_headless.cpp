@@ -601,6 +601,7 @@ int main() {
     auto& jitter = cbr::JitterManager::Get();
 
     rtm.Initialize(kTargetW, kTargetH);
+    rtm.SetPreferredVulkanDepthFormat(126u); // Headless test uses VK_FORMAT_D32_SFLOAT (F-01)
     jitter.Initialize(kTargetW, kTargetH);
 
     if (!rtm.CreateVulkanResources(device, physDev)) {
