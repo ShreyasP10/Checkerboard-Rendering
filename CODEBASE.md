@@ -13811,6 +13811,10 @@ static void TestRenderTargets() {
     CHECK(!RenderTargetManager::IsDepthCopyFormatCompatible(124, 126)); // D16_UNORM -> D32_SFLOAT disallowed (16bpp vs 32bpp)
 
     r.Initialize(3840, 2160);
+    // Default preferred depth format is 130 (D32_SFLOAT_S8_UINT for RDR2); verify 130 passes, then switch to 126 for D32_SFLOAT tests.
+    const VulkanImageMetadata validDepthS8{ 3840, 2160, 130, 2, 0x21 };
+    CHECK(r.CanCopyToQuarterDepth(validDepthS8));
+    r.SetPreferredVulkanDepthFormat(126u);
     const VulkanImageMetadata validColor{ 3840, 2160, 97, 2, 0x11 }; // 0x10 COLOR_ATTACHMENT | 0x01 TRANSFER_SRC
     const VulkanImageMetadata color32bpp{ 3840, 2160, 37, 2, 0x11 };
     const VulkanImageMetadata singleSampleColor{ 3840, 2160, 97, 1, 0x13 }; // 0x10 COLOR_ATTACHMENT | 0x01 TRANSFER_SRC | 0x02 TRANSFER_DST
