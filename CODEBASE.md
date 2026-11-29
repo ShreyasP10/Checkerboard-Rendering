@@ -13791,7 +13791,7 @@ static void TestRenderTargets() {
     CHECK(RenderTargetManager::IsDepthCopyFormatCompatible(100, 100));
     CHECK(!RenderTargetManager::IsDepthCopyFormatCompatible(126, 100)); // depth -> color copy disallowed
     CHECK(RenderTargetManager::IsDepthCopyFormatCompatible(126, 126));  // D32_SFLOAT -> D32_SFLOAT allowed
-    CHECK(RenderTargetManager::IsDepthCopyFormatCompatible(130, 126));  // D32_SFLOAT_S8_UINT -> D32_SFLOAT allowed
+    CHECK(!RenderTargetManager::IsDepthCopyFormatCompatible(130, 126)); // D32_SFLOAT_S8_UINT -> D32_SFLOAT disallowed (VUID-01548, C-04)
     CHECK(!RenderTargetManager::IsDepthCopyFormatCompatible(124, 126)); // D16_UNORM -> D32_SFLOAT disallowed (16bpp vs 32bpp)
 
     r.Initialize(3840, 2160);
@@ -13805,7 +13805,7 @@ static void TestRenderTargets() {
     const VulkanImageMetadata tooSmallColor{ 960, 540, 97, 2, 0x11 };
     const VulkanImageMetadata validVel{ 1920, 1080, 97, 1, 0x11 };
     CHECK(RenderTargetManager::IsColorCopyFormatCompatible(97, 97));
-    CHECK(RenderTargetManager::IsColorCopyFormatCompatible(103, 97));  // 64bpp R32G32_SFLOAT -> RGBA16F
+    CHECK(!RenderTargetManager::IsColorCopyFormatCompatible(103, 97)); // R32G32_SFLOAT -> RGBA16F raw copy disallowed (C-05)
     CHECK(!RenderTargetManager::IsColorCopyFormatCompatible(37, 97));  // 32bpp RGBA8 -> 64bpp RGBA16F disallowed
     CHECK(r.CanCopyToQuarterColor(validColor));
     CHECK(!r.CanCopyToQuarterColor(color32bpp));
@@ -13828,7 +13828,7 @@ static void TestRenderTargets() {
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 1; });
     r.Initialize(3840, 2160);
     CHECK(r.CanCopyToQuarterColor(singleSampleColor));
-    CHECK(!r.CanCopyToQuarterColor(b10g11r11SingleSample)); // Format 122 rejected because 32bpp is incompatible with 64bpp quarterColor (C-03)
+    CHECK(r.CanCopyToQuarterColor(b10g11r11SingleSample)); // Format 122 allowed via 1x BlitToImage conversion (C-06)
     CHECK(!r.CanCopyToQuarterColor(validColor)); // 2x rejected in 1x mode
     CHECK(r.CanCopyToQuarterDepth(singleSampleDepth));
     CHECK(!r.CanCopyToQuarterDepth(validDepth)); // 2x rejected in 1x mode
@@ -13838,7 +13838,7 @@ static void TestRenderTargets() {
     CHECK(r.CanCopyToVelocity(validVel));
     CHECK(!r.CanCopyToVelocity(validColor)); // 2x samples != 1x velocity buffer
     const VulkanImageMetadata vel32bpp{ 1920, 1080, 37, 1, 0x11 };
-    CHECK(!r.CanCopyToVelocity(vel32bpp)); // 32bpp velocity buffer rejected (C-02)
+    CHECK(r.CanCopyToVelocity(vel32bpp)); // 1x color velocity buffer converted via BlitToImage to R16G16_SFLOAT (C-05/C-06)
 
     const int fakeImg = 1;
     // Item H-07: Verify VK_IMAGE_USAGE_TRANSFER_DST_BIT validation
