@@ -1004,7 +1004,7 @@ int main() {
                 copyRegion1x.imageSubresource.aspectMask = kVkImageAspectColorBit;
                 copyRegion1x.imageSubresource.layerCount = 1;
                 copyRegion1x.imageExtent = { kTargetW, kTargetH, 1 };
-                pfnCmdCopyImgToBuf(cmdBuf, readImg1x, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyRegion1x);
+                pfnCmdCopyImageToBuffer(cmdBuf, readImg1x, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyRegion1x);
                 pfnEndCmdBuf(cmdBuf);
 
                 VkSubmitInfoMin submitInfo{};
