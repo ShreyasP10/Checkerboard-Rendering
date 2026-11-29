@@ -40,7 +40,7 @@ void DefaultTelemetryHudCallback(const OverlayMetrics& metrics) {
     }
 
     const uint32_t lastFrame = s_lastOutputFrame.load(std::memory_order_relaxed);
-    if (lastFrame == ~0u || (metrics.currentFrame >= lastFrame && metrics.currentFrame - lastFrame >= 60u)) {
+    if (lastFrame == ~0u || metrics.currentFrame < lastFrame || (metrics.currentFrame - lastFrame) >= 60u) {
         s_lastOutputFrame.store(metrics.currentFrame, std::memory_order_relaxed);
         const double frameMs = s_smoothedFrameMs.load(std::memory_order_relaxed);
         const double fps = (frameMs > 0.01) ? (1000.0 / frameMs) : 0.0;
@@ -209,6 +209,8 @@ void UIOverlay::RegisterHudRenderCallback(HudRenderCallback callback) {
 std::string UIOverlay::GetFormattedTelemetry() const {
     const auto m = GetCurrentMetrics();
     const auto& config = ConfigManager::Get().GetConfig();
+    const uint32_t msaa = RenderTargetManager::Get().GetDimensions().msaaSamples;
+    const char* activeLabel = (msaa == 1u) ? "ACTIVE (Checkerboard 1x ASO)" : "ACTIVE (Checkerboard 2x MSAA)";
     char buf[576];
     std::snprintf(buf, sizeof(buf),
                   "=== RDR2 CBR Telemetry Overlay ===\n"
@@ -223,7 +225,7 @@ std::string UIOverlay::GetFormattedTelemetry() const {
                   "Depth Tolerance: %.4f\n"
                   "Mip LOD Bias:    %.2f\n"
                   "Color Space:     %s\n",
-                  m.cbrEnabled ? "ACTIVE (Checkerboard 2x MSAA)" : "BYPASS",
+                  m.cbrEnabled ? activeLabel : "BYPASS",
                   m.currentFrame, m.jitterPhase,
                   static_cast<double>(m.lastReconDurationMs),
                   m.targetWidth, m.targetHeight, m.quarterWidth, m.quarterHeight,
@@ -254,7 +256,7 @@ void UIOverlay::Render() {
         static std::atomic<uint32_t> s_lastOutputFrame{ ~0u };
         const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
         const uint32_t last = s_lastOutputFrame.load(std::memory_order_relaxed);
-        if (last == ~0u || (curFrame >= last && curFrame - last >= 60)) {
+        if (last == ~0u || curFrame < last || (curFrame - last) >= 60u) {
             s_lastOutputFrame.store(curFrame, std::memory_order_relaxed);
             std::string text = GetFormattedTelemetry();
 #if defined(_WIN32)

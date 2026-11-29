@@ -459,9 +459,37 @@ int main() {
     appInfo.engineVersion = 1;
     appInfo.apiVersion = (1u << 22) | (1u << 12); // Vulkan 1.1
 
+    typedef int (*PFN_vkEnumerateInstanceLayerProperties)(uint32_t*, void*);
+    struct VkLayerPropsMin {
+        char     layerName[256];
+        uint32_t specVersion;
+        uint32_t implementationVersion;
+        char     description[256];
+    };
+    std::vector<const char*> enabledLayers;
+    auto pfnEnumLayers = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
+        pfnGetInstanceProcAddr(nullptr, "vkEnumerateInstanceLayerProperties"));
+    if (pfnEnumLayers) {
+        uint32_t layerCount = 0;
+        if (pfnEnumLayers(&layerCount, nullptr) == 0 && layerCount > 0) {
+            std::vector<VkLayerPropsMin> layers(layerCount);
+            if (pfnEnumLayers(&layerCount, layers.data()) == 0) {
+                for (const auto& l : layers) {
+                    if (std::strcmp(l.layerName, "VK_LAYER_KHRONOS_validation") == 0) {
+                        enabledLayers.push_back("VK_LAYER_KHRONOS_validation");
+                        std::cout << "[INFO] Vulkan validation layer enabled: VK_LAYER_KHRONOS_validation\n";
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     VkInstanceCreateInfoMin instInfo{};
     instInfo.sType = kVkStructureTypeInstanceCreateInfo;
     instInfo.pApplicationInfo = &appInfo;
+    instInfo.enabledLayerCount = static_cast<uint32_t>(enabledLayers.size());
+    instInfo.ppEnabledLayerNames = enabledLayers.empty() ? nullptr : enabledLayers.data();
 
     void* instance = nullptr;
     if (pfnCreateInstance(&instInfo, nullptr, &instance) != 0 || !instance) {
@@ -601,6 +629,7 @@ int main() {
     auto& jitter = cbr::JitterManager::Get();
 
     rtm.Initialize(kTargetW, kTargetH);
+    rtm.SetPreferredVulkanDepthFormat(126u); // Headless test uses VK_FORMAT_D32_SFLOAT (F-01)
     jitter.Initialize(kTargetW, kTargetH);
 
     if (!rtm.CreateVulkanResources(device, physDev)) {
@@ -933,6 +962,82 @@ int main() {
     pfnDeviceWaitIdle(device);
     pass.Shutdown();
     rtm.DestroyVulkanResources();
+
+    // 1x Single-Sample APU subtest (cbr_reconstruct_1x.spv, M-03)
+    if (!failed && std::filesystem::exists(spvDir / "cbr_reconstruct_1x.spv")) {
+        cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) {
+            c.msaaSamples = 1;
+        });
+        rtm.Initialize(kTargetW, kTargetH);
+        rtm.SetPreferredVulkanDepthFormat(126u);
+        if (!rtm.CreateVulkanResources(device, physDev) ||
+            !pass.InitializeVulkan(device, physDev) ||
+            !pass.GetPipeline()) {
+            std::cerr << "[FAIL] 1x APU subtest setup failed for cbr_reconstruct_1x.spv.\n";
+            failed = true;
+        } else {
+            const auto& res1x = rtm.GetVulkanResources();
+            if (!pass.UpdateVulkanPingPongDescriptors(
+                    res1x.quarterColor.view, res1x.quarterDepth.view,
+                    res1x.historyColor[0].view, res1x.historyDepth[0].view,
+                    res1x.historyColor[1].view, res1x.historyDepth[1].view,
+                    res1x.velocity.view, res1x.outputColor.view, res1x.outputDepth.view,
+                    res1x.linearSampler, res1x.pointSampler)) {
+                std::cerr << "[FAIL] 1x APU descriptor update failed.\n";
+                failed = true;
+            } else {
+                pfnResetCmdBuf(cmdBuf, 0);
+                VkCommandBufferBeginInfoMin beginInfo{};
+                beginInfo.sType = kVkStructureTypeCommandBufferBeginInfo;
+                beginInfo.flags = kVkCommandBufferUsageOneTimeSubmitBit;
+                pfnBeginCmdBuf(cmdBuf, &beginInfo);
+
+                pass.DispatchVulkan(cmdBuf, 0u);
+                const uint32_t writtenIdx1x = rtm.GetPreviousHistoryIndex();
+                void* readImg1x = res1x.historyColor[writtenIdx1x].image;
+                cbr::ReconstructionPass::TransitionImageLayout(
+                    cmdBuf, readImg1x, 1 /* GENERAL */, kVkImageLayoutTransferSrcOptimal,
+                    kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+                    0x40 /* SHADER_WRITE */, kVkAccessTransferReadBit, kVkImageAspectColorBit);
+
+                VkBufferImageCopyMin copyRegion1x{};
+                copyRegion1x.imageSubresource.aspectMask = kVkImageAspectColorBit;
+                copyRegion1x.imageSubresource.layerCount = 1;
+                copyRegion1x.imageExtent = { kTargetW, kTargetH, 1 };
+                pfnCmdCopyImageToBuffer(cmdBuf, readImg1x, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyRegion1x);
+                pfnEndCmdBuf(cmdBuf);
+
+                VkSubmitInfoMin submitInfo{};
+                submitInfo.sType = kVkStructureTypeSubmitInfo;
+                submitInfo.commandBufferCount = 1;
+                submitInfo.pCommandBuffers = &cmdBuf;
+                pfnQueueSubmit(queue, 1, &submitInfo, nullptr);
+                pfnQueueWaitIdle(queue);
+
+                void* mapped = nullptr;
+                if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mapped) == 0 && mapped) {
+                    const auto* halfPixels = static_cast<const uint16_t*>(mapped);
+                    size_t finiteCount = 0;
+                    for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
+                        const float r = HalfToFloat(halfPixels[i * 4 + 0]);
+                        const float a = HalfToFloat(halfPixels[i * 4 + 3]);
+                        if (std::isfinite(r) && std::isfinite(a)) ++finiteCount;
+                    }
+                    pfnUnmapMem(device, stagingMem);
+                    std::cout << "[INFO] 1x APU subtest (cbr_reconstruct_1x.spv): "
+                              << finiteCount << "/" << (kTargetW * kTargetH) << " finite pixels.\n";
+                    if (finiteCount != static_cast<size_t>(kTargetW) * kTargetH) {
+                        failed = true;
+                    }
+                } else {
+                    failed = true;
+                }
+            }
+        }
+        pfnDeviceWaitIdle(device);
+        pass.Shutdown();
+        rtm.DestroyVulkanResources();
+    }
 
     pfnFreeMem(device, stagingMem, nullptr);
     pfnDestroyBuffer(device, stagingBuf, nullptr);

@@ -873,6 +873,7 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
         g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
         g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
         g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
+        g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
         g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
         g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
         g_passSlots[i].hasSavedScissor.store(false, std::memory_order_relaxed);
@@ -907,6 +908,7 @@ void Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAl
             g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
             g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
             g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
+            g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
             g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
             g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
             g_passSlots[i].hasSavedScissor.store(false, std::memory_order_relaxed);
@@ -1733,6 +1735,10 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                     }
                     if (gameDepthImage) {
                         const VulkanImageMetadata depthMeta = LookupImageMetadata(gameDepthImage);
+                        if ((depthMeta.format == 126u || depthMeta.format == 130u) &&
+                            res.quarterDepth.format != 0u && depthMeta.format != res.quarterDepth.format) {
+                            rtm.SetPreferredVulkanDepthFormat(depthMeta.format);
+                        }
                         if (rtm.CanCopyToQuarterDepth(depthMeta)) {
                             // Enforce aspectMask matches 2u (DEPTH_BIT) so D32_SFLOAT_S8_UINT depth aspect is isolated (VUID-VkImageCopy-aspectMask-00142)
                             const uint32_t srcDepthAspect = (depthAspect & 2u) ? 2u : depthAspect;
@@ -2177,6 +2183,7 @@ void HookManager::UninstallVulkanHooks() {
             g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
             g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
             g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
+            g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
             g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
             g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
             g_passSlots[i].hasSavedScissor.store(false, std::memory_order_relaxed);
