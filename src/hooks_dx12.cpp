@@ -52,6 +52,9 @@ std::mutex         g_dx12HookMutex;
 std::vector<void*> g_HookedDX12Targets;
 std::atomic<void*> g_liveD3D12Device{ nullptr };
 
+// Fail-open gate for D3D12 until CopyTextureRegion attachment capture & blit-back are implemented (C-03).
+constexpr bool kDx12AttachmentCaptureReady = false;
+
 constexpr long kHResultFail = static_cast<long>(0x80004005u); // E_FAIL
 
 #if defined(_WIN32)
@@ -360,7 +363,7 @@ void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int 
 void __stdcall Hooked_D3D12RSSetViewports(void* commandList, unsigned int numViewports, const void* pViewports) {
     if (!g_Original_D3D12RSSetViewports) return;
 
-    if (!pViewports || numViewports == 0 || !CBREngine::Get().IsEnabled()) {
+    if (!kDx12AttachmentCaptureReady || !pViewports || numViewports == 0 || !CBREngine::Get().IsEnabled()) {
         g_Original_D3D12RSSetViewports(commandList, numViewports, pViewports);
         return;
     }
@@ -409,7 +412,7 @@ void __stdcall Hooked_D3D12RSSetViewports(void* commandList, unsigned int numVie
 void __stdcall Hooked_D3D12RSSetScissorRects(void* commandList, unsigned int numRects, const void* pRects) {
     if (!g_Original_D3D12RSSetScissorRects) return;
 
-    if (!pRects || numRects == 0 || !CBREngine::Get().IsEnabled()) {
+    if (!kDx12AttachmentCaptureReady || !pRects || numRects == 0 || !CBREngine::Get().IsEnabled()) {
         g_Original_D3D12RSSetScissorRects(commandList, numRects, pRects);
         return;
     }
@@ -494,10 +497,9 @@ void __stdcall Hooked_D3D12OMSetRenderTargets(void* commandList, unsigned int nu
                 slot->drawCount.load(std::memory_order_acquire) >= 250u) {
                 
                 // Direct3D 12 scene target copy-in and blit-out pipeline is not yet implemented.
-                // Gate OnScenePassEnd behind dx12InputsCaptured so D3D12 safely fails open without
-                // executing compute reconstruction over uninitialized buffers or corrupting root parameters (Item H-02).
-                bool dx12InputsCaptured = false;
-                if (dx12InputsCaptured) {
+                // Gate OnScenePassEnd behind kDx12AttachmentCaptureReady so D3D12 safely fails open without
+                // executing compute reconstruction over uninitialized buffers or corrupting root parameters (C-03).
+                if (kDx12AttachmentCaptureReady) {
                     CBREngine::Get().OnScenePassEnd(commandList);
 
                     // Restore game's active graphics/compute pipeline state and descriptor heaps (Item C-03)
@@ -747,6 +749,16 @@ void HookManager::UninstallDX12Hooks() {
         }
         g_HookedDX12Targets.clear();
         m_dx12Hooked.store(false);
+        g_liveD3D12Device.store(nullptr, std::memory_order_release);
+        g_Original_D3D12Present = nullptr;
+        g_Original_D3D12Present1 = nullptr;
+        g_Original_D3D12ResizeBuffers = nullptr;
+        g_Original_D3D12ExecuteCommandLists = nullptr;
+        g_Original_D3D12RSSetViewports = nullptr;
+        g_Original_D3D12RSSetScissorRects = nullptr;
+        g_Original_D3D12OMSetRenderTargets = nullptr;
+        g_Original_D3D12DrawInstanced = nullptr;
+        g_Original_D3D12DrawIndexedInstanced = nullptr;
         g_Original_D3D12SetPipelineState = nullptr;
         g_Original_D3D12SetDescriptorHeaps = nullptr;
         g_Original_D3D12SetComputeRootSignature = nullptr;

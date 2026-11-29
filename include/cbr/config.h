@@ -86,9 +86,10 @@ struct CBRConfig {
     // (proj[8] / proj[9]). Accounts for engine projection-matrix handedness / column-major vs
     // row-major conventions independently of reconstruction sample parity (+1 or -1).
     int32_t       projectionJitterSign{ 1 };
-    // Multiplier applied to the jitter delta when reprojecting history: default 1.0 (Item H-02).
-    // Compensates for the 1-pixel horizontal shift when sampling unjittered history from the previous frame.
-    float         jitterCompensation{ 1.0f };
+    // Multiplier applied to the jitter delta when reprojecting history: default 0.0 (C-01).
+    // MapPixelToSample already stores reconstructed frames in unjittered full-res coordinates;
+    // keep 0.0 unless a game's velocity buffer explicitly includes sub-pixel jitter offsets.
+    float         jitterCompensation{ 0.0f };
 
     // Safety & Overrides (Items H-03, H-05, H-06)
     uint64_t      forcedSceneRenderPassHandle{ 0 }; // 0 = auto-detect; nonzero = force exact VkRenderPass handle (Item H-03)

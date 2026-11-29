@@ -24,14 +24,18 @@ vec3 FetchMapped(ivec2 p, uint frameParity, out bool isActive) {
     int yBit = p.y & 1;
     isActive = (((uint(p.x) ^ uint(p.y)) & 1u) == frameParity);
     int qx;
-    if (frameParity == 0u) {
+    bool strategyB = (pc.u_ShiftDirection == 0);
+    if (frameParity == 0u || strategyB) {
         qx = p.x >> 1;
-    } else if (pc.u_ShiftDirection >= 0) {
-        qx = max(p.x - yBit, 0) >> 1;
+    } else if (pc.u_ShiftDirection > 0) {
+        qx = (p.x < yBit) ? -1 : ((p.x - yBit) >> 1);
     } else {
         qx = (p.x + 1 - yBit) >> 1;
     }
     ivec2 qMax = ivec2(pc.u_TargetResolution * 0.5) - ivec2(1);
+    if (qx < 0 || qx > qMax.x) {
+        isActive = false;
+    }
     ivec2 quarter = ivec2(clamp(qx, 0, qMax.x), min(p.y >> 1, qMax.y));
     return texelFetch(u_QuarterColorMSAA, quarter, 1 - yBit).rgb;
 }

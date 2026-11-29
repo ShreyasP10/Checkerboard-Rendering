@@ -1055,13 +1055,21 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             pfnGetPhysProps(m_vkPhysicalDevice, propsHeader);
             // VkPhysicalDeviceProperties memory layout (vulkan_core.h):
             //   Fixed prefix: apiVersion(4) + driverVersion(4) + vendorID(4) + deviceID(4) + deviceType(4)
-            //                 + deviceName[256] + pipelineCacheUUID[16] = 292 bytes (limits offset = 292).
+            //   VkPhysicalDeviceProperties layout:
+            //     apiVersion(4) + driverVersion(4) + vendorID(4) + deviceID(4) + deviceType(4)
+            //     + deviceName[256] + pipelineCacheUUID[16] = 292 bytes + 4 bytes alignment padding = 296 (limits offset = 296).
             //   VkPhysicalDeviceLimits: timestampPeriod is preceded by 96 members + alignment padding:
             //     - 64-bit (LP64/LLP64: size_t=8, VkDeviceSize=8): timestampPeriod is at limits offset 424.
             //     - 32-bit (size_t=4, VkDeviceSize=8): timestampPeriod is at limits offset 416.
-            //   Absolute offset in VkPhysicalDeviceProperties: 292 + 424 = 716 on 64-bit, 292 + 416 = 708 on 32-bit (Item H-08).
-            constexpr size_t kTimestampPeriodOffset = (sizeof(void*) == 8) ? 716 : 708;
-            const float extractedPeriod = *reinterpret_cast<const float*>(reinterpret_cast<const char*>(propsHeader) + kTimestampPeriodOffset);
+            //   Absolute offset in VkPhysicalDeviceProperties: 296 + 424 = 720 on 64-bit, 296 + 416 = 712 on 32-bit (H-05).
+            constexpr size_t kTimestampPeriodOffset = (sizeof(void*) == 8) ? 720 : 712;
+#if defined(CBR_HAS_VULKAN_HEADER)
+            static_assert(offsetof(VkPhysicalDeviceProperties, limits) == 296, "limits padding drift");
+            static_assert(offsetof(VkPhysicalDeviceProperties, limits) + offsetof(VkPhysicalDeviceLimits, timestampPeriod) == kTimestampPeriodOffset,
+                          "timestampPeriod offset drift");
+#endif
+            float extractedPeriod = 0.0f;
+            std::memcpy(&extractedPeriod, reinterpret_cast<const char*>(propsHeader) + kTimestampPeriodOffset, sizeof(extractedPeriod));
             if (std::isfinite(extractedPeriod) && extractedPeriod > 0.0f && extractedPeriod <= 1000.0f) {
                 m_vkTimestampPeriodNs = extractedPeriod;
             }
@@ -1220,14 +1228,17 @@ bool ReconstructionPass::CreateDX12Pipeline() {
         return false;
     }
 
-    // 1. Load precompiled cbr_reconstruct.dxil/.cso if present, otherwise compile shaders/cbr_reconstruct.hlsl via d3dcompiler_47.dll
+    // 1. Load precompiled cbr_reconstruct[_1x].dxil/.cso if present, otherwise compile shaders/cbr_reconstruct.hlsl via d3dcompiler_47.dll (H-06)
+    const bool singleSampleMode = (RenderTargetManager::Get().GetDimensions().msaaSamples == 1u);
     std::vector<uint8_t> bytecodeBytes;
     const std::filesystem::path baseShaderDir = m_shaderDir.empty() ? std::filesystem::path("shaders") : m_shaderDir;
+    const char* dxilName = singleSampleMode ? "cbr_reconstruct_1x.dxil" : "cbr_reconstruct.dxil";
+    const char* csoName  = singleSampleMode ? "cbr_reconstruct_1x.cso"  : "cbr_reconstruct.cso";
     const std::filesystem::path binaryCandidates[] = {
-        baseShaderDir / "cbr_reconstruct.cso",
-        baseShaderDir / "cbr_reconstruct.dxil",
-        std::filesystem::path("shaders") / "cbr_reconstruct.cso",
-        std::filesystem::path("shaders") / "cbr_reconstruct.dxil"
+        baseShaderDir / csoName,
+        baseShaderDir / dxilName,
+        std::filesystem::path("shaders") / csoName,
+        std::filesystem::path("shaders") / dxilName
     };
     for (const auto& candidate : binaryCandidates) {
         std::ifstream f(candidate, std::ios::binary | std::ios::ate);
@@ -1282,11 +1293,21 @@ bool ReconstructionPass::CreateDX12Pipeline() {
             return false;
         }
 
+        struct MinimalD3DShaderMacro {
+            const char* Name;
+            const char* Definition;
+        };
+        const MinimalD3DShaderMacro singleSampleMacros[] = {
+            { "CBR_SINGLE_SAMPLE", "1" },
+            { nullptr, nullptr }
+        };
+        const void* compileMacros = singleSampleMode ? static_cast<const void*>(singleSampleMacros) : nullptr;
+
         void* errBlob = nullptr;
         constexpr uint32_t kD3DCompileOptLevel3 = (1u << 15);
         const long hrCompile = pfnD3DCompile(
             hlslSource.data(), hlslSource.size(),
-            "cbr_reconstruct.hlsl", nullptr, nullptr,
+            "cbr_reconstruct.hlsl", compileMacros, nullptr,
             "CSMain", "cs_5_1", kD3DCompileOptLevel3, 0,
             &compiledShaderBlob, &errBlob);
         if (errBlob) {
@@ -1750,7 +1771,8 @@ void ReconstructionPass::BlitToImage(void* vkCommandBuffer, void* srcImage, void
                                     uint32_t dstWidth, uint32_t dstHeight,
                                     uint32_t targetDstLayout,
                                     uint32_t srcOldLayout,
-                                    uint32_t dstOldLayout) {
+                                    uint32_t dstOldLayout,
+                                    uint32_t filter) {
     if (!vkCommandBuffer || !srcImage || !dstImage) return;
 
     auto pfnCmdBlitImage = ReconstructionPass::Get().m_pfnCmdBlitImage;
@@ -1802,7 +1824,7 @@ void ReconstructionPass::BlitToImage(void* vkCommandBuffer, void* srcImage, void
     pfnCmdBlitImage(vkCommandBuffer,
                     srcImage, kVkImageLayoutTransferSrcOptimal,
                     dstImage, kVkImageLayoutTransferDstOptimal,
-                    1, &blitRegion, kVkFilterLinear);
+                    1, &blitRegion, filter);
 
     uint32_t restoreDstStage = kVkPipelineStageBottomOfPipeBit;
     uint32_t restoreDstAccess = 0;
@@ -1940,8 +1962,8 @@ void ReconstructionPass::EnsureInitialLayoutsTransitioned(void* vkCommandBuffer)
         if (currentLayout == kVkImageLayoutShaderReadOnlyOptimal) continue;
         TransitionImageLayout(vkCommandBuffer, tex->image,
                               currentLayout, kVkImageLayoutShaderReadOnlyOptimal,
-                              kVkPipelineStageTopOfPipeBit, kVkPipelineStageComputeShaderBit | kVkPipelineStageTransferBit,
-                              0, kVkAccessShaderReadBit | kVkAccessTransferWriteBit, tex->aspectMask);
+                              kVkPipelineStageTopOfPipeBit, kVkPipelineStageComputeShaderBit,
+                              0, kVkAccessShaderReadBit, tex->aspectMask);
     }
 
     // 2. Clear all 4 ping-pong history images to zero on initial creation (Item C-03)
@@ -2022,7 +2044,9 @@ ReconstructionPushConstants BuildReconstructionPushConstants(uint32_t frameIndex
     pc.jitterDelta[1] = jitterDelta.y;
     pc.enableMotionDilation = config.enableMotionDilation ? 1u : 0u;
     pc.jitterCompensation = config.jitterCompensation;
-    pc.shiftDirection = (config.jitterDirection < 0) ? -1 : 1;
+    pc.shiftDirection = (config.samplingStrategy == SamplingStrategy::StrategyB)
+        ? 0
+        : ((config.jitterDirection < 0) ? -1 : 1);
     const DepthRange range = SanitizeDepthRange(config.depthConvention, config.depthNear, config.depthFar);
     pc.depthMode = (config.depthConvention == DepthConvention::Reversed) ? 1u : 0u;
     pc.depthNear = range.zNear;

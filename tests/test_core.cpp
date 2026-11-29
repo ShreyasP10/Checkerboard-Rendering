@@ -100,7 +100,7 @@ static void TestConfigHardening(const fs::path& dir) {
 
     // Defaults of a fresh config
     const CBRConfig fresh{};
-    CHECK(fresh.jitterCompensation == 1.0f); // default 1.0 history reprojection compensation (Item H-02)
+    CHECK(fresh.jitterCompensation == 0.0f); // default 0.0: whole-pixel jitter absorbed by MapPixelToSample (C-01)
     CHECK(fresh.jitterDirection == 1);
     CHECK(fresh.projectionJitterSign == 1);
     CHECK(fresh.samplingStrategy == SamplingStrategy::StrategyA);
@@ -503,9 +503,17 @@ static void TestPushConstantBuilder() {
 
     ConfigManager::Get().Modify([](CBRConfig& c) {
         c.colorSpace = ColorSpace::ICtCp;
+        c.samplingStrategy = SamplingStrategy::StrategyB;
     });
-    const ReconstructionPushConstants pc3 = BuildReconstructionPushConstants(0);
+    JitterManager::Get().Update(1);
+    const ReconstructionPushConstants pc3 = BuildReconstructionPushConstants(1);
     CHECK(pc3.colorSpace == 2u);
+    CHECK(pc3.shiftDirection == 0);
+    CHECK(pc3.jitterDelta[0] == 0.0f && pc3.jitterDelta[1] == 0.0f);
+
+    ConfigManager::Get().Modify([](CBRConfig& c) {
+        c.samplingStrategy = SamplingStrategy::StrategyA;
+    });
 }
 
 static void TestRenderTargets() {
@@ -517,6 +525,22 @@ static void TestRenderTargets() {
     CHECK(r.GetDimensions().fullWidth == good.fullWidth);
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 2; });
     r.Initialize(3840, 2160);
+    // C-04/C-05/C-06 format legality checks:
+    CHECK(!RenderTargetManager::IsDepthCopyFormatCompatible(130u, 126u));
+    CHECK(RenderTargetManager::IsDepthCopyFormatCompatible(130u, 130u));
+    CHECK(!RenderTargetManager::IsColorCopyFormatCompatible(103u, 97u));
+    VulkanImageMetadata velMeta{};
+    velMeta.width = 1920u;
+    velMeta.height = 1080u;
+    velMeta.samples = 1u;
+    velMeta.format = 83u; // VK_FORMAT_R16G16_SFLOAT
+    CHECK(r.CanCopyToVelocity(velMeta));
+    VulkanImageMetadata hdr122{};
+    hdr122.width = 3840u;
+    hdr122.height = 2160u;
+    hdr122.samples = 1u;
+    hdr122.format = 122u; // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+    CHECK(r.ShouldBlitReconstructionToSceneColor(reinterpret_cast<void*>(0x1234), false, 3840u, 2160u, hdr122));
     // 4K: quarter colour 33,177,600 + quarter depth 16,588,800 + history colour A/B 132,710,400
     //    + history depth A/B 66,355,200 (Item M-06: unused output targets omitted) = 248,832,000 bytes (237.30 MiB, 248.83 MB)
     CHECK(r.GetTotalAllocatedVramBytes() == 248832000u);
