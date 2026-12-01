@@ -105,6 +105,7 @@ constexpr uint32_t kVkFilterLinear = 1;
 constexpr uint32_t kVkImageAspectColorBit = 0x00000001;
 
 constexpr uint32_t kVkPipelineStageTopOfPipeBit = 0x00000001;
+constexpr uint32_t kVkPipelineStageFragmentShaderBit = 0x00000080;
 constexpr uint32_t kVkPipelineStageDepthStencilTestsBits = 0x00000300; // EARLY | LATE_FRAGMENT_TESTS
 constexpr uint32_t kVkPipelineStageComputeShaderBit = 0x00000800;
 constexpr uint32_t kVkPipelineStageTransferBit = 0x00001000;
@@ -735,8 +736,13 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         return false;
     }
 
+    auto rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
     auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));
     auto resolveDeviceFunc = [&](const char* name) -> void* {
+        if (rawResolver && m_device) {
+            void* p = rawResolver(m_device, name);
+            if (p) return p;
+        }
         if (pfnGetDeviceProcAddr && m_device) {
             void* p = pfnGetDeviceProcAddr(m_device, name);
             if (p) return p;
@@ -961,6 +967,9 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     m_pfnCmdBindDescriptorSets = reinterpret_cast<PFN_CmdBindDescriptorSets>(resolveDeviceFunc("vkCmdBindDescriptorSets"));
     m_pfnCmdPushConstants = reinterpret_cast<PFN_CmdPushConstants>(resolveDeviceFunc("vkCmdPushConstants"));
     m_pfnCmdDispatch = reinterpret_cast<PFN_CmdDispatch>(resolveDeviceFunc("vkCmdDispatch"));
+    m_pfnCmdResetQueryPool = reinterpret_cast<PFN_CmdResetQueryPool>(resolveDeviceFunc("vkCmdResetQueryPool"));
+    m_pfnCmdWriteTimestamp = reinterpret_cast<PFN_CmdWriteTimestamp>(resolveDeviceFunc("vkCmdWriteTimestamp"));
+    m_pfnGetQueryPoolResults = reinterpret_cast<PFN_GetQueryPoolResults>(resolveDeviceFunc("vkGetQueryPoolResults"));
 
     // Create host-visible coherent camera UBO (binding = 7)
     {
@@ -1100,8 +1109,13 @@ void ReconstructionPass::DestroyVulkanPipeline() {
     void* vulkanModule = GetVulkanLoaderModule();
     if (!vulkanModule) return;
 
+    auto rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
     auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));
     auto resolveDeviceFunc = [&](const char* name) -> void* {
+        if (rawResolver && m_device) {
+            void* p = rawResolver(m_device, name);
+            if (p) return p;
+        }
         if (pfnGetDeviceProcAddr && m_device) {
             void* p = pfnGetDeviceProcAddr(m_device, name);
             if (p) return p;
@@ -1171,6 +1185,9 @@ void ReconstructionPass::DestroyVulkanPipeline() {
     m_pfnCmdBindDescriptorSets = nullptr;
     m_pfnCmdPushConstants = nullptr;
     m_pfnCmdDispatch = nullptr;
+    m_pfnCmdResetQueryPool = nullptr;
+    m_pfnCmdWriteTimestamp = nullptr;
+    m_pfnGetQueryPoolResults = nullptr;
     m_descriptorsBound.store(false);
     m_initialLayoutsTransitioned.store(false, std::memory_order_release);
 }
@@ -1536,8 +1553,17 @@ void ReconstructionPass::Shutdown() {
     m_d3d12CameraCbvMapped = nullptr;
     m_d3d12CameraCbvGpuVa = 0;
     ClearCameraMatrices();
+    m_pfnCmdPipelineBarrier = nullptr;
+    m_pfnCmdBlitImage = nullptr;
     m_pfnCmdCopyImage = nullptr;
     m_pfnCmdClearColorImage = nullptr;
+    m_pfnCmdBindPipeline = nullptr;
+    m_pfnCmdBindDescriptorSets = nullptr;
+    m_pfnCmdPushConstants = nullptr;
+    m_pfnCmdDispatch = nullptr;
+    m_pfnCmdResetQueryPool = nullptr;
+    m_pfnCmdWriteTimestamp = nullptr;
+    m_pfnGetQueryPoolResults = nullptr;
     m_lastDispatchDurationMs.store(0.0f, std::memory_order_release);
     m_descriptorsBound.store(false);
     m_initialLayoutsTransitioned.store(false, std::memory_order_release);
@@ -1556,8 +1582,13 @@ bool ReconstructionPass::UpdateVulkanDescriptors(void* quarterColorView, void* q
     void* vulkanModule = GetVulkanLoaderModule();
     if (!vulkanModule) return false;
 
+    auto rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
     auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));
     auto resolveDeviceFunc = [&](const char* name) -> void* {
+        if (rawResolver && m_device) {
+            void* p = rawResolver(m_device, name);
+            if (p) return p;
+        }
         if (pfnGetDeviceProcAddr && m_device) {
             void* p = pfnGetDeviceProcAddr(m_device, name);
             if (p) return p;
@@ -1649,8 +1680,13 @@ bool ReconstructionPass::UpdateVulkanPingPongDescriptors(void* quarterColorView,
     void* vulkanModule = GetVulkanLoaderModule();
     if (!vulkanModule) return false;
 
+    auto rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
     auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));
     auto resolveDeviceFunc = [&](const char* name) -> void* {
+        if (rawResolver && m_device) {
+            void* p = rawResolver(m_device, name);
+            if (p) return p;
+        }
         if (pfnGetDeviceProcAddr && m_device) {
             void* p = pfnGetDeviceProcAddr(m_device, name);
             if (p) return p;
@@ -1829,6 +1865,9 @@ void ReconstructionPass::BlitToImage(void* vkCommandBuffer, void* srcImage, void
     uint32_t restoreDstStage = kVkPipelineStageBottomOfPipeBit;
     uint32_t restoreDstAccess = 0;
     StageAccessForLayout(targetDstLayout, kVkImageAspectColorBit, restoreDstStage, restoreDstAccess);
+    if (targetDstLayout == kVkImageLayoutShaderReadOnlyOptimal || targetDstLayout == kVkImageLayoutGeneral) {
+        restoreDstStage |= kVkPipelineStageFragmentShaderBit;
+    }
     TransitionImageLayout(vkCommandBuffer, dstImage,
                           kVkImageLayoutTransferDstOptimal, targetDstLayout,
                           kVkPipelineStageTransferBit, restoreDstStage,
@@ -2162,19 +2201,33 @@ void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
     pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
 
     // 2-Timestamp VkQueryPool profiling around vkCmdDispatch + high-res CPU fallback (Item M-05)
-    void* vulkanTimerMod = GetVulkanLoaderModule();
-    auto resolveTimerFunc = [&](const char* name) -> void* {
-        if (!vulkanTimerMod) return nullptr;
-        auto pfnGetDev = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanTimerMod, "vkGetDeviceProcAddr"));
-        if (pfnGetDev && m_device) {
-            void* p = pfnGetDev(m_device, name);
-            if (p) return p;
+    PFN_vkCmdResetQueryPool pfnCmdResetQueryPool = reinterpret_cast<PFN_vkCmdResetQueryPool>(m_pfnCmdResetQueryPool);
+    PFN_vkCmdWriteTimestamp pfnCmdWriteTimestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(m_pfnCmdWriteTimestamp);
+    PFN_vkGetQueryPoolResults pfnGetQueryPoolResults = reinterpret_cast<PFN_vkGetQueryPoolResults>(m_pfnGetQueryPoolResults);
+    if (!pfnCmdResetQueryPool || !pfnCmdWriteTimestamp || !pfnGetQueryPoolResults) {
+        void* vulkanTimerMod = GetVulkanLoaderModule();
+        if (vulkanTimerMod) {
+            auto rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
+            auto pfnGetDev = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanTimerMod, "vkGetDeviceProcAddr"));
+            auto resolveTimerFunc = [&](const char* name) -> void* {
+                if (rawResolver && m_device) {
+                    void* p = rawResolver(m_device, name);
+                    if (p) return p;
+                }
+                if (pfnGetDev && m_device) {
+                    void* p = pfnGetDev(m_device, name);
+                    if (p) return p;
+                }
+                return GetVulkanLoaderSymbol(vulkanTimerMod, name);
+            };
+            if (!pfnCmdResetQueryPool) pfnCmdResetQueryPool = reinterpret_cast<PFN_vkCmdResetQueryPool>(resolveTimerFunc("vkCmdResetQueryPool"));
+            if (!pfnCmdWriteTimestamp) pfnCmdWriteTimestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(resolveTimerFunc("vkCmdWriteTimestamp"));
+            if (!pfnGetQueryPoolResults) pfnGetQueryPoolResults = reinterpret_cast<PFN_vkGetQueryPoolResults>(resolveTimerFunc("vkGetQueryPoolResults"));
+            m_pfnCmdResetQueryPool = reinterpret_cast<PFN_CmdResetQueryPool>(pfnCmdResetQueryPool);
+            m_pfnCmdWriteTimestamp = reinterpret_cast<PFN_CmdWriteTimestamp>(pfnCmdWriteTimestamp);
+            m_pfnGetQueryPoolResults = reinterpret_cast<PFN_GetQueryPoolResults>(pfnGetQueryPoolResults);
         }
-        return GetVulkanLoaderSymbol(vulkanTimerMod, name);
-    };
-    auto pfnCmdResetQueryPool = reinterpret_cast<PFN_vkCmdResetQueryPool>(resolveTimerFunc("vkCmdResetQueryPool"));
-    auto pfnCmdWriteTimestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(resolveTimerFunc("vkCmdWriteTimestamp"));
-    auto pfnGetQueryPoolResults = reinterpret_cast<PFN_vkGetQueryPoolResults>(resolveTimerFunc("vkGetQueryPoolResults"));
+    }
 
     const uint32_t qpIdx = frameIndex & 1u;
     void* activeQueryPool = m_vkQueryPools[qpIdx];

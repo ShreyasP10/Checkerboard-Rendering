@@ -56,6 +56,11 @@ public:
     bool InitializeDX12(void* d3d12Device);
     void Shutdown();
 
+    using RawVkDeviceProcFn = void* (*)(void* device, const char* name);
+    void SetRawVulkanDeviceProcResolver(RawVkDeviceProcFn fn) {
+        m_rawVkDeviceProcFn.store(fn, std::memory_order_release);
+    }
+
     // Dispatch compute shader
     void DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex);
     void DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
@@ -159,6 +164,9 @@ private:
     using PFN_CmdBindDescriptorSets = void (*)(void*, uint32_t, void*, uint32_t, uint32_t, const void* const*, uint32_t, const uint32_t*);
     using PFN_CmdPushConstants = void (*)(void*, void*, uint32_t, uint32_t, uint32_t, const void*);
     using PFN_CmdDispatch = void (*)(void*, uint32_t, uint32_t, uint32_t);
+    using PFN_CmdResetQueryPool = void (*)(void*, void*, uint32_t, uint32_t);
+    using PFN_CmdWriteTimestamp = void (*)(void*, uint32_t, void*, uint32_t);
+    using PFN_GetQueryPoolResults = int (*)(void*, void*, uint32_t, uint32_t, size_t, void*, uint64_t, uint32_t);
 
     PFN_CmdPipelineBarrier    m_pfnCmdPipelineBarrier{ nullptr };
     PFN_CmdBlitImage          m_pfnCmdBlitImage{ nullptr };
@@ -170,6 +178,10 @@ private:
     PFN_CmdBindDescriptorSets m_pfnCmdBindDescriptorSets{ nullptr };
     PFN_CmdPushConstants      m_pfnCmdPushConstants{ nullptr };
     PFN_CmdDispatch           m_pfnCmdDispatch{ nullptr };
+    PFN_CmdResetQueryPool     m_pfnCmdResetQueryPool{ nullptr };
+    PFN_CmdWriteTimestamp     m_pfnCmdWriteTimestamp{ nullptr };
+    PFN_GetQueryPoolResults   m_pfnGetQueryPoolResults{ nullptr };
+    std::atomic<RawVkDeviceProcFn> m_rawVkDeviceProcFn{ nullptr };
 
     // Vulkan camera uniform buffer (binding = 7, persistent coherent mapping)
     void*                     m_cameraUboBuffer{ nullptr };

@@ -370,8 +370,13 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
         return false;
     }
 
+    RawVkDeviceProcFn rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
     auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));
     auto resolveDeviceFunc = [&](const char* name) -> void* {
+        if (rawResolver && vkDevice) {
+            void* p = rawResolver(vkDevice, name);
+            if (p) return p;
+        }
         if (pfnGetDeviceProcAddr && vkDevice) {
             void* p = pfnGetDeviceProcAddr(vkDevice, name);
             if (p) return p;
@@ -611,8 +616,13 @@ void RenderTargetManager::DestroyVulkanResources() {
     void* vulkanModule = GetVulkanLoaderModule();
     if (!vulkanModule) return;
 
+    RawVkDeviceProcFn rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
     auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));
     auto resolveDeviceFunc = [&](const char* name) -> void* {
+        if (rawResolver && m_vkDevice) {
+            void* p = rawResolver(m_vkDevice, name);
+            if (p) return p;
+        }
         if (pfnGetDeviceProcAddr && m_vkDevice) {
             void* p = pfnGetDeviceProcAddr(m_vkDevice, name);
             if (p) return p;
