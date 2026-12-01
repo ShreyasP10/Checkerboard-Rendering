@@ -93,6 +93,7 @@ typedef void  (*PFN_vkGetPhysicalDeviceMemoryProperties)(void* physicalDevice, v
 typedef void  (*PFN_vkCmdResolveImage)(void* commandBuffer, void* srcImage, uint32_t srcImageLayout, void* dstImage, uint32_t dstImageLayout, uint32_t regionCount, const void* pRegions);
 typedef void  (*PFN_vkCmdBeginRendering)(void* commandBuffer, const void* pRenderingInfo);
 typedef void  (*PFN_vkCmdEndRendering)(void* commandBuffer);
+typedef void  (*PFN_vkCmdDispatch)(void* commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ);
 
 PFN_vkGetDeviceProcAddr                     g_Original_vkGetDeviceProcAddr = nullptr;
 PFN_vkGetInstanceProcAddr                   g_Original_vkGetInstanceProcAddr = nullptr;
@@ -144,6 +145,7 @@ PFN_vkEnumeratePhysicalDevices              g_Original_vkEnumeratePhysicalDevice
 PFN_vkGetPhysicalDeviceProperties           g_Original_vkGetPhysicalDeviceProperties = nullptr;
 PFN_vkGetPhysicalDeviceMemoryProperties     g_Original_vkGetPhysicalDeviceMemoryProperties = nullptr;
 PFN_vkCmdResolveImage                       g_Original_vkCmdResolveImage = nullptr;
+PFN_vkCmdDispatch                           g_Original_vkCmdDispatch = nullptr;
 static std::atomic<void*>                   g_pendingResolveColorImage{ nullptr };
 
 std::mutex         g_vkHookMutex;
@@ -206,6 +208,7 @@ int   Hooked_vkEnumeratePhysicalDevices(void* instance, uint32_t* pPhysicalDevic
 void  Hooked_vkGetPhysicalDeviceProperties(void* physicalDevice, void* pProperties);
 void  Hooked_vkGetPhysicalDeviceMemoryProperties(void* physicalDevice, void* pMemoryProperties);
 void  Hooked_vkCmdResolveImage(void* commandBuffer, void* srcImage, uint32_t srcImageLayout, void* dstImage, uint32_t dstImageLayout, uint32_t regionCount, const void* pRegions);
+void  Hooked_vkCmdDispatch(void* commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ);
 
 // VK_ERROR_INITIALIZATION_FAILED: returned if a hook is ever invoked without a valid trampoline,
 // so the failure is visible to the caller instead of silently dropping frames / swapchains.
@@ -630,6 +633,7 @@ struct ResolvedSceneAttachments {
     bool                colorIsSwapchain{ false };
     bool                rpTracked{ false };
     bool                rpCandidateGeometryPass{ true };
+    bool                rpRegistryNonEmpty{ false };
 };
 
 inline bool IsVelocityCandidateFormat(int32_t fmt) {
@@ -653,6 +657,7 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
     std::vector<ViewCandidate> candidates;
     {
         std::lock_guard<std::mutex> lock(g_attachmentMutex);
+        resolved.rpRegistryNonEmpty = !g_renderPasses.empty();
         const TrackedFramebuffer* fbPtr = nullptr;
         if (framebuffer) {
             auto fbit = g_framebuffers.find(framebuffer);
@@ -818,6 +823,42 @@ constexpr size_t kMaxTrackedPassSlots = 256;
 static PassSlot g_passSlots[kMaxTrackedPassSlots];
 static std::atomic<void*> g_verifiedSceneRenderPass{ nullptr };
 static std::atomic<bool>  g_loggedFirstScenePassSuccess{ false };
+
+constexpr uint32_t kMaxDiagHdrEntries = 24;
+struct DiagHdrEntry {
+    void*    rp{ nullptr };
+    uint32_t w{ 0 };
+    uint32_t h{ 0 };
+    uint32_t manyDraws{ 0 };
+};
+std::mutex                g_diagHdrMutex;
+DiagHdrEntry              g_diagHdrEntries[kMaxDiagHdrEntries]{};
+uint32_t                  g_diagHdrCount = 0;
+std::atomic<bool>         g_diagHdrExhausted{ false };
+
+constexpr uint32_t kMaxDiagDispatchEntries = 24;
+struct DiagDispatchEntry {
+    uint32_t gx{ 0 };
+    uint32_t gy{ 0 };
+    uint32_t gz{ 0 };
+};
+std::mutex                g_diagDispatchMutex;
+DiagDispatchEntry         g_diagDispatchEntries[kMaxDiagDispatchEntries]{};
+uint32_t                  g_diagDispatchCount = 0;
+std::atomic<bool>         g_diagDispatchExhausted{ false };
+
+inline void ResetDiagnosticsTrackers() {
+    {
+        std::lock_guard<std::mutex> lock(g_diagHdrMutex);
+        g_diagHdrCount = 0;
+        g_diagHdrExhausted.store(false, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_diagDispatchMutex);
+        g_diagDispatchCount = 0;
+        g_diagDispatchExhausted.store(false, std::memory_order_release);
+    }
+}
 
 inline void ResetAllPassSlots() {
     for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
@@ -1023,6 +1064,7 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
         g_renderPasses.clear();
     }
     ResetAllPassSlots();
+    ResetDiagnosticsTrackers();
     g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
     g_loggedFirstScenePassSuccess.store(false, std::memory_order_relaxed);
     const int res = g_Original_vkCreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
@@ -1063,15 +1105,9 @@ void Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAl
             g_activeImageIndex.store(0);
         }
         g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
-        // Purge tracked image/view/framebuffer/renderpass maps so swapchain recreation / window resize
-        // / alt-tab does not retain stale pointers or match recycled driver handles
-        {
-            std::lock_guard<std::mutex> lock(g_attachmentMutex);
-            g_images.clear();
-            g_imageViews.clear();
-            g_framebuffers.clear();
-            g_renderPasses.clear();
-        }
+        // Preserve device-lifetime g_images/g_imageViews/g_framebuffers/g_renderPasses across swapchain
+        // recreations: RDR2 creates VkRenderPass and offscreen G-Buffer/HDR handles once per device and reuses
+        // them across Alt+Tab / fullscreen toggles. Individual vkDestroy* hooks and vkCreateDevice clear stale handles.
         // Item M-08: Reset pass slot tracking metadata on swapchain destruction
         ResetAllPassSlots();
         CBR_LOG_INFO("Vulkan swapchain %p destroyed; resources purged from tracking map.", swapchain);
@@ -1871,7 +1907,12 @@ inline void HandleBeginRenderPassCommon(void* commandBuffer, const void* pRender
                 resolved = ResolveAttachmentViews({}, nullptr, info.renderPass);
             }
 
-            const bool candidateAllowed = (!resolved.rpTracked || resolved.rpCandidateGeometryPass);
+            const bool hasHdrAndDepth = (resolved.colorImage != nullptr) &&
+                                        (resolved.depthImage != nullptr) &&
+                                        IsHdrColorFormat(static_cast<int32_t>(resolved.colorMeta.format));
+            const bool candidateAllowed = resolved.rpTracked
+                ? resolved.rpCandidateGeometryPass
+                : (!resolved.rpRegistryNonEmpty && !resolved.colorIsSwapchain && hasHdrAndDepth);
             q = PrepareCandidatePassBegin(commandBuffer, info.renderPass, info.framebuffer, w, h, resolved, matching, candidateAllowed);
         }
     }
@@ -2032,6 +2073,42 @@ void Hooked_vkCmdDrawIndexedIndirectCountKHR(void* commandBuffer, void* buffer, 
     g_Original_vkCmdDrawIndexedIndirectCountKHR(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }
 
+void Hooked_vkCmdDispatch(void* commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) {
+    if (!g_Original_vkCmdDispatch) return;
+    if (!g_diagDispatchExhausted.load(std::memory_order_relaxed) && CBREngine::Get().IsEnabled()) {
+        const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+        if (curFrame >= 300u) {
+            bool shouldLogDisp = false;
+            {
+                std::lock_guard<std::mutex> dispLock(g_diagDispatchMutex);
+                bool seen = false;
+                for (uint32_t i = 0; i < g_diagDispatchCount; ++i) {
+                    if (g_diagDispatchEntries[i].gx == groupCountX &&
+                        g_diagDispatchEntries[i].gy == groupCountY &&
+                        g_diagDispatchEntries[i].gz == groupCountZ) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen && g_diagDispatchCount < kMaxDiagDispatchEntries) {
+                    g_diagDispatchEntries[g_diagDispatchCount++] = { groupCountX, groupCountY, groupCountZ };
+                    shouldLogDisp = true;
+                    if (g_diagDispatchCount >= kMaxDiagDispatchEntries) {
+                        g_diagDispatchExhausted.store(true, std::memory_order_release);
+                    }
+                }
+            }
+            if (shouldLogDisp) {
+                CBR_LOG_INFO("[DIAG-DISP] vkCmdDispatch frame=%u cmd=%p groups=(%u,%u,%u) (8x=%ux%u, 16x=%ux%u)",
+                             curFrame, commandBuffer, groupCountX, groupCountY, groupCountZ,
+                             groupCountX * 8u, groupCountY * 8u,
+                             groupCountX * 16u, groupCountY * 16u);
+            }
+        }
+    }
+    g_Original_vkCmdDispatch(commandBuffer, groupCountX, groupCountY, groupCountZ);
+}
+
 template <typename OrigFn>
 inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
     callOrig();
@@ -2147,6 +2224,48 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                                  rpCandidate ? 1 : 0, colorIsSwapchain ? 1 : 0,
                                  gameColorImage, cMeta.format, cMeta.samples, cMeta.usage,
                                  gameDepthImage, dMeta.format, dMeta.samples, dMeta.usage);
+                }
+            }
+
+            if (rpCandidate && !colorIsSwapchain && rw >= 640u && rh >= 360u && draws >= 1u &&
+                !g_diagHdrExhausted.load(std::memory_order_relaxed)) {
+                const uint32_t manyDraws = (draws >= 10u) ? 1u : 0u;
+                bool shouldLogHdr = false;
+                {
+                    std::lock_guard<std::mutex> diagLock(g_diagHdrMutex);
+                    bool seen = false;
+                    for (uint32_t i = 0; i < g_diagHdrCount; ++i) {
+                        if (g_diagHdrEntries[i].rp == activeRp &&
+                            g_diagHdrEntries[i].w == rw &&
+                            g_diagHdrEntries[i].h == rh &&
+                            g_diagHdrEntries[i].manyDraws == manyDraws) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen && g_diagHdrCount < kMaxDiagHdrEntries) {
+                        g_diagHdrEntries[g_diagHdrCount++] = { activeRp, rw, rh, manyDraws };
+                        shouldLogHdr = true;
+                        if (g_diagHdrCount >= kMaxDiagHdrEntries) {
+                            g_diagHdrExhausted.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+                if (shouldLogHdr) {
+                    void* diagColorImg = gameColorImage;
+                    void* diagDepthImg = gameDepthImage;
+                    if (!diagColorImg && activeFb) {
+                        const ResolvedSceneAttachments fbFallback = ResolveFramebufferAttachments(activeFb, activeRp);
+                        diagColorImg = fbFallback.colorImage;
+                        if (!diagDepthImg) diagDepthImg = fbFallback.depthImage;
+                    }
+                    const VulkanImageMetadata hdrColorMeta = LookupImageMetadata(diagColorImg);
+                    const VulkanImageMetadata hdrDepthMeta = LookupImageMetadata(diagDepthImg);
+                    CBR_LOG_INFO("[DIAG-HDR] HDR candidate: rp=%p fb=%p extent=%ux%u draws=%u indirectCnt=%d downscaled=%d scene=%d color=%p(fmt=%u,s=%u,u=0x%X) depth=%p(fmt=%u,s=%u,u=0x%X)",
+                                 activeRp, activeFb, rw, rh, draws, hasIndirectCnt ? 1 : 0, downscaled ? 1 : 0,
+                                 isScenePass ? 1 : 0,
+                                 diagColorImg, hdrColorMeta.format, hdrColorMeta.samples, hdrColorMeta.usage,
+                                 diagDepthImg, hdrDepthMeta.format, hdrDepthMeta.samples, hdrDepthMeta.usage);
                 }
             }
 
@@ -2528,6 +2647,7 @@ inline const VkHookEntry* GetDeviceVkHooks(size_t& outCount) {
         { "vkCmdBeginRenderingKHR",             reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderingKHR),             reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderingKHR),             false },
         { "vkCmdEndRenderingKHR",               reinterpret_cast<void*>(&Hooked_vkCmdEndRenderingKHR),               reinterpret_cast<void**>(&g_Original_vkCmdEndRenderingKHR),               false },
         { "vkCmdResolveImage",                  reinterpret_cast<void*>(&Hooked_vkCmdResolveImage),                  reinterpret_cast<void**>(&g_Original_vkCmdResolveImage),                  false },
+        { "vkCmdDispatch",                      reinterpret_cast<void*>(&Hooked_vkCmdDispatch),                      reinterpret_cast<void**>(&g_Original_vkCmdDispatch),                      false },
         { "vkCmdDraw",                          reinterpret_cast<void*>(&Hooked_vkCmdDraw),                          reinterpret_cast<void**>(&g_Original_vkCmdDraw),                          true  },
         { "vkCmdDrawIndexed",                   reinterpret_cast<void*>(&Hooked_vkCmdDrawIndexed),                   reinterpret_cast<void**>(&g_Original_vkCmdDrawIndexed),                   true  },
         { "vkCmdDrawIndirect",                  reinterpret_cast<void*>(&Hooked_vkCmdDrawIndirect),                  reinterpret_cast<void**>(&g_Original_vkCmdDrawIndirect),                  false },
@@ -2798,6 +2918,7 @@ void HookManager::UninstallVulkanHooks() {
         g_Original_vkGetPhysicalDeviceProperties = nullptr;
         g_Original_vkGetPhysicalDeviceMemoryProperties = nullptr;
         g_Original_vkCmdResolveImage = nullptr;
+        g_Original_vkCmdDispatch = nullptr;
         g_activeDevice.store(nullptr, std::memory_order_release);
         g_pendingResolveColorImage.store(nullptr, std::memory_order_release);
         {
@@ -2808,6 +2929,7 @@ void HookManager::UninstallVulkanHooks() {
             g_renderPasses.clear();
         }
         ResetAllPassSlots();
+        ResetDiagnosticsTrackers();
         g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
         g_loggedFirstScenePassSuccess.store(false, std::memory_order_relaxed);
     }
