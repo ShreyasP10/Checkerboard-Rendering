@@ -1177,7 +1177,7 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
                 HMODULE vkMod = GetModuleHandleA("vulkan-1.dll");
                 auto pfnCaps = vkMod
                     ? reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
-                          GetProcAddress(vkMod, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"))
+                          reinterpret_cast<void*>(GetProcAddress(vkMod, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")))
                     : nullptr;
                 if (pfnCaps) {
                     MinimalVkSurfaceCapabilitiesKHR caps{};
@@ -2678,6 +2678,7 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
             uint32_t rw = 0, rh = 0;
             uint32_t draws = 0;
             bool downscaled = false;
+            bool nativeQuarter = false;
             void* gameColorImage = nullptr;
             void* gameResolveColorImage = nullptr;
             void* gameDepthImage = nullptr;
@@ -2701,7 +2702,7 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
             if (slot) {
                 downscaled = slot->viewportDownscaled.load(std::memory_order_acquire);
                 const bool matching = slot->hasMatchingExtent.load(std::memory_order_acquire);
-                const bool nativeQuarter = slot->nativeQuarterPass.load(std::memory_order_acquire);
+                nativeQuarter = slot->nativeQuarterPass.load(std::memory_order_acquire);
                 draws = slot->drawCount.load(std::memory_order_acquire);
                 hasIndirectCnt = slot->hasIndirectCountDraws.load(std::memory_order_acquire);
                 activeFb = slot->activeFramebuffer.load(std::memory_order_acquire);
