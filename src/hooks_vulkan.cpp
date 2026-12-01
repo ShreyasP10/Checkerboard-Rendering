@@ -893,7 +893,8 @@ inline bool TryReserveDiagF1Line(uint32_t curFrame, uint32_t& outSeq) {
     }
     if (curFrame > target) {
         if (!g_diagF1Done.exchange(true, std::memory_order_acq_rel)) {
-            const uint32_t captured = std::min(g_diagF1LineCount.load(std::memory_order_relaxed), kMaxDiagFrameLines);
+            const uint32_t rawCaptured = g_diagF1LineCount.load(std::memory_order_relaxed);
+            const uint32_t captured = (rawCaptured < kMaxDiagFrameLines) ? rawCaptured : kMaxDiagFrameLines;
             CBR_LOG_INFO("[DIAG-F1] Frame %u capture complete (%u lines).", target, captured);
         }
         return false;
