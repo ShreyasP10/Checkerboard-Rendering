@@ -2196,62 +2196,45 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
     }
 
     try {
-        bool copiedColor = false;
-        bool copiedDepth = false;
-        if (!PrepareAndCopyQuarterInputs(commandBuffer,
-                                         snap.colorImage, snap.colorAspect, snap.colorFinalLayout,
-                                         snap.depthImage, snap.depthAspect, snap.depthFinalLayout,
-                                         snap.velocityImage, snap.velocityAspect, snap.velocityFinalLayout,
-                                         copiedColor, copiedDepth)) {
+        const auto colorMeta = LookupImageMetadata(snap.colorImage);
+        if (!rtm.CanCopyToQuarterColor(colorMeta)) {
             return;
         }
-
-        // Pass 1: Temporal reconstruction + 5-tap RCAS at full target resolution into historyColor[justWritten]
-        CBREngine::Get().OnScenePassEnd(commandBuffer);
 
         const auto& res = rtm.GetVulkanResources();
         if (!res.presentOut.image) {
             return;
         }
 
-        const bool hasGuide = ((swpUsage & 0x00000001u /* TRANSFER_SRC_BIT */) != 0u) && (res.swapchainGuide.image != nullptr);
-        if (hasGuide) {
-            ReconstructionPass::BlitToImage(
-                commandBuffer,
-                resolved.colorImage, res.swapchainGuide.image,
-                dims.fullWidth, dims.fullHeight,
-                dims.quarterWidth, dims.quarterHeight,
-                5 /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */,
-                resolved.colorInitialLayout,
-                rtm.GetVulkanImageLayout(res.swapchainGuide.image),
-                1 /* VK_FILTER_LINEAR */
-            );
+        if (!CBREngine::Get().TryClaimFrameDispatch()) {
+            return;
         }
 
-        const uint32_t justWrittenIdx = rtm.GetCurrentHistoryIndex() & 1u;
+        const bool needsFormatBlit = (colorMeta.format != 0u && colorMeta.format != 97u);
+        const bool hasGuide = ((swpUsage & 0x00000001u /* TRANSFER_SRC_BIT */) != 0u) && (res.swapchainGuide.image != nullptr);
         const uint32_t swpFmt = g_swapchainFormat.load(std::memory_order_acquire);
         const bool encodeSrgb = !IsSrgbSwapchainFormat(swpFmt);
 
-        // Pass 2: Guided Tonemap Present (RDR2 exposure/LUT/bloom from swapchainGuide + sharp 1080p edges)
-        ReconstructionPass::Get().DispatchVulkanTonemapPresent(
-            commandBuffer, snap.frameIndex, justWrittenIdx, hasGuide, encodeSrgb);
+        // Single-pass 12-tap EASU + bounded exposure/bloom preserve + 16x16 LDS 5-tap RCAS
+        if (!ReconstructionPass::Get().ExecuteNativeQuarterEasuComposite(
+                commandBuffer,
+                snap.frameIndex,
+                snap.colorImage, snap.colorAspect, snap.colorFinalLayout,
+                needsFormatBlit,
+                resolved.colorImage, resolved.colorInitialLayout,
+                hasGuide,
+                encodeSrgb)) {
+            return;
+        }
 
-        ReconstructionPass::BlitToImage(
-            commandBuffer,
-            res.presentOut.image, resolved.colorImage,
-            dims.fullWidth, dims.fullHeight,
-            dims.fullWidth, dims.fullHeight,
-            resolved.colorInitialLayout,
-            rtm.GetVulkanImageLayout(res.presentOut.image),
-            resolved.colorInitialLayout,
-            0 /* VK_FILTER_NEAREST */
-        );
+        CBREngine::Get().SetLastReconstructionDurationMs(
+            ReconstructionPass::Get().GetLastDispatchDurationMs());
 
         static std::atomic<bool> s_loggedNativeComposite{ false };
         if (!s_loggedNativeComposite.exchange(true, std::memory_order_relaxed)) {
-            CBR_LOG_INFO("First RAGE native-scale CBR composite executed! %ux%u->%ux%u hdrColor=%p(fmt=%u,l=%u) depth=%p(fmt=%u) vel=%p swapFmt=%u loadOp=%u initLayout=%u guide=%d srgb=%d",
+            CBR_LOG_INFO("Native EASU+RCAS composite active! %ux%u->%ux%u hdrColor=%p(fmt=%u,l=%u,blit=%d) depth=%p(fmt=%u) vel=%p swapFmt=%u loadOp=%u initLayout=%u guide=%d srgb=%d",
                          dims.quarterWidth, dims.quarterHeight, dims.fullWidth, dims.fullHeight,
-                         snap.colorImage, snap.colorFormat, snap.colorFinalLayout,
+                         snap.colorImage, snap.colorFormat, snap.colorFinalLayout, needsFormatBlit ? 1 : 0,
                          snap.depthImage, snap.depthFormat, snap.velocityImage,
                          swpFmt, resolved.colorLoadOp, resolved.colorInitialLayout,
                          hasGuide ? 1 : 0, encodeSrgb ? 1 : 0);

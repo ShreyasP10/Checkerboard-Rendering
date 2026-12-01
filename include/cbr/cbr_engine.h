@@ -56,6 +56,10 @@ public:
         return m_lastDispatchedFrame.load(std::memory_order_acquire) ==
                m_frameIndex.load(std::memory_order_acquire);
     }
+    bool TryClaimFrameDispatch() {
+        const uint32_t cur = m_frameIndex.load(std::memory_order_acquire);
+        return m_lastDispatchedFrame.exchange(cur, std::memory_order_acq_rel) != cur;
+    }
 
     // Performance metrics
     float GetLastReconstructionDurationMs() const { return m_lastReconDurationMs.load(); }
