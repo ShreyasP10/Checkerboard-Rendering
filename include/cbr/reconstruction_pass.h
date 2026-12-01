@@ -63,6 +63,9 @@ public:
 
     // Dispatch compute shader
     void DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex);
+    void DispatchVulkanTonemapPresent(void* vkCommandBuffer, uint32_t frameIndex,
+                                      uint32_t justWrittenHistoryIdx,
+                                      bool hasGuide, bool encodeSrgb);
     void DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
 
     // Updates descriptor set with active Vulkan image views and samplers
@@ -112,6 +115,7 @@ public:
     void ResetLayoutTransitions() { m_initialLayoutsTransitioned.store(false, std::memory_order_release); }
 
     bool AreDescriptorsBound() const { return m_descriptorsBound.load(); }
+    bool ArePresentDescriptorsBound() const { return m_presentDescriptorsBound.load(); }
 
     void SetShaderDirectory(const std::filesystem::path& dir) { m_shaderDir = dir; }
     const std::filesystem::path& GetShaderDirectory() const { return m_shaderDir; }
@@ -146,6 +150,7 @@ private:
 
     std::atomic<bool>     m_initialized{ false };
     std::atomic<bool>     m_descriptorsBound{ false };
+    std::atomic<bool>     m_presentDescriptorsBound{ false };
     std::atomic<bool>     m_isVulkan{ true };
     std::atomic<bool>     m_initialLayoutsTransitioned{ false };
     std::filesystem::path m_shaderDir;
@@ -156,6 +161,7 @@ private:
     void* m_descriptorSetLayout{ nullptr };
     void* m_descriptorPool{ nullptr };
     void* m_descriptorSets[2]{ nullptr, nullptr };
+    void* m_presentDescriptorSets[2]{ nullptr, nullptr };
 
     // Cached Vulkan device function pointers to avoid GetProcAddress overhead in render hot loop
     using PFN_CmdPipelineBarrier = void (*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, const void*, uint32_t, const void*, uint32_t, const void*);
@@ -187,6 +193,9 @@ private:
     void*                     m_cameraUboBuffer{ nullptr };
     void*                     m_cameraUboMemory{ nullptr };
     void*                     m_cameraUboMapped{ nullptr };
+    void*                     m_presentCameraUboBuffer{ nullptr };
+    void*                     m_presentCameraUboMemory{ nullptr };
+    void*                     m_presentCameraUboMapped{ nullptr };
 
     // DirectX 12 Pipeline State (Item H-02)
     void*                     m_d3d12Device{ nullptr };

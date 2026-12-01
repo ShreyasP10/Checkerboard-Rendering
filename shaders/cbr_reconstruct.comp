@@ -80,20 +80,21 @@ layout(push_constant) uniform CBRConstants {
 // =============================================================================
 
 vec3 RGBtoYCoCg(vec3 rgb) {
-    float Y  = dot(rgb, vec3(0.25, 0.50, 0.25));
-    float Co = dot(rgb, vec3(0.50, 0.00, -0.50));
-    float Cg = dot(rgb, vec3(-0.25, 0.50, -0.25));
+    mediump vec3 c = rgb;
+    mediump float Y  = dot(c, mediump vec3(0.25, 0.50, 0.25));
+    mediump float Co = dot(c, mediump vec3(0.50, 0.00, -0.50));
+    mediump float Cg = dot(c, mediump vec3(-0.25, 0.50, -0.25));
     return vec3(Y, Co, Cg);
 }
 
 vec3 YCoCgtoRGB(vec3 ycocg) {
-    float Y  = ycocg.x;
-    float Co = ycocg.y;
-    float Cg = ycocg.z;
-    float R  = Y + Co - Cg;
-    float G  = Y + Cg;
-    float B  = Y - Co - Cg;
-    return max(vec3(0.0), vec3(R, G, B));
+    mediump float Y  = ycocg.x;
+    mediump float Co = ycocg.y;
+    mediump float Cg = ycocg.z;
+    mediump float R  = Y + Co - Cg;
+    mediump float G  = Y + Cg;
+    mediump float B  = Y - Co - Cg;
+    return vec3(max(mediump vec3(0.0), mediump vec3(R, G, B)));
 }
 
 // ITU-R BT.2100 ICtCp color space transform for HDR10 and Wide Color Gamut (Rec.2020)
@@ -146,6 +147,13 @@ vec3 FromClampSpace(vec3 c)  {
 // sample 1 = (0.25, 0.25) top-left. Even frames shade pixels with (x&1)==(y&1); odd frames (grid shifted
 // by one full-resolution pixel in x) shade pixels with (x&1)!=(y&1).
 // =============================================================================
+// 10x10 quarter-resolution LDS tile cache covering one 16x16 full-res workgroup plus 1-texel apron.
+shared vec4 s_qColorDepth0[100];
+shared vec2 s_qVel[100];
+#ifndef CBR_SINGLE_SAMPLE
+shared vec4 s_qColorDepth1[100];
+#endif
+
 struct CbrSample {
     bool  isActive;  // a native sample exists for this pixel this frame
     ivec2 quarter;   // quarter-resolution texel (already clamped to the render target)
@@ -179,6 +187,16 @@ CbrSample MapPixelToSample(ivec2 p, uint frameParity) {
 }
 
 vec3 FetchColor(CbrSample s) {
+    ivec2 qOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    ivec2 qOff = s.quarter - qOrigin;
+    if (qOff.x >= 0 && qOff.x < 10 && qOff.y >= 0 && qOff.y < 10) {
+        uint idx = uint(qOff.y * 10 + qOff.x);
+#ifdef CBR_SINGLE_SAMPLE
+        return s_qColorDepth0[idx].rgb;
+#else
+        return (s.sampleIdx == 0) ? s_qColorDepth0[idx].rgb : s_qColorDepth1[idx].rgb;
+#endif
+    }
 #ifdef CBR_SINGLE_SAMPLE
     return texelFetch(u_QuarterColorMSAA, s.quarter, 0).rgb;
 #else
@@ -187,6 +205,16 @@ vec3 FetchColor(CbrSample s) {
 }
 
 float FetchDepth(CbrSample s) {
+    ivec2 qOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    ivec2 qOff = s.quarter - qOrigin;
+    if (qOff.x >= 0 && qOff.x < 10 && qOff.y >= 0 && qOff.y < 10) {
+        uint idx = uint(qOff.y * 10 + qOff.x);
+#ifdef CBR_SINGLE_SAMPLE
+        return s_qColorDepth0[idx].a;
+#else
+        return (s.sampleIdx == 0) ? s_qColorDepth0[idx].a : s_qColorDepth1[idx].a;
+#endif
+    }
 #ifdef CBR_SINGLE_SAMPLE
     return texelFetch(u_QuarterDepthMSAA, s.quarter, 0).r;
 #else
@@ -218,12 +246,114 @@ bool InBounds(ivec2 p, ivec2 size) {
     return p.x >= 0 && p.y >= 0 && p.x < size.x && p.y < size.y;
 }
 
+#ifdef CBR_SINGLE_SAMPLE
+mediump vec3 SrgbToLinearApprox(mediump vec3 c) {
+    mediump vec3 s = max(c, mediump vec3(0.0));
+    mediump vec3 lo = s / 12.92;
+    mediump vec3 hi = pow((s + 0.055) / 1.055, mediump vec3(2.4));
+    return mix(lo, hi, greaterThan(s, mediump vec3(0.04045)));
+}
+
+mediump vec3 LinearToSrgbApprox(mediump vec3 c) {
+    mediump vec3 s = clamp(c, mediump vec3(0.0), mediump vec3(1.0));
+    mediump vec3 lo = s * 12.92;
+    mediump vec3 hi = 1.055 * pow(max(s, mediump vec3(1e-5)), mediump vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, greaterThan(s, mediump vec3(0.0031308)));
+}
+
+mediump vec3 AcesFilmApprox(mediump vec3 x) {
+    mediump vec3 v = max(x, mediump vec3(0.0));
+    return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14),
+                 mediump vec3(0.0), mediump vec3(1.0));
+}
+
+void RunGuidedTonemapPresent() {
+    ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 targetSize = ivec2(pc.u_TargetResolution);
+    if (pixelCoord.x >= targetSize.x || pixelCoord.y >= targetSize.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(pixelCoord) + 0.5) * pc.u_InvTargetResolution;
+    vec3 sharpHdr = max(texelFetch(u_HistoryColor, pixelCoord, 0).rgb, vec3(0.0));
+    if (any(isnan(sharpHdr)) || any(isinf(sharpHdr))) {
+        sharpHdr = vec3(0.0);
+    }
+
+    bool hasGuide = (cam.u_CameraReserved & 2u) != 0u;
+    bool encodeSrgb = (cam.u_CameraReserved & 4u) != 0u;
+
+    mediump vec3 outLin;
+    if (hasGuide) {
+        vec3 guideRaw = max(textureLod(u_Velocity, uv, 0.0).rgb, vec3(0.0));
+        vec3 lowHdr   = max(textureLod(u_QuarterColorMSAA, uv, 0.0).rgb, vec3(0.0));
+        if (any(isnan(guideRaw)) || any(isinf(guideRaw))) guideRaw = vec3(0.0);
+        if (any(isnan(lowHdr)) || any(isinf(lowHdr)))     lowHdr = vec3(0.0);
+
+        mediump vec3 gLin = encodeSrgb ? SrgbToLinearApprox(mediump vec3(guideRaw))
+                                       : clamp(mediump vec3(guideRaw), mediump vec3(0.0), mediump vec3(1.0));
+        const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
+        float yG = clamp(dot(vec3(gLin), kLuma), 1e-4, 0.96);
+        float yL = max(dot(lowHdr, kLuma), 1e-4);
+
+        // Invert Narkowicz ACES filmic curve at guide luminance to recover local auto-exposure
+        float aCoeff = 2.43 * yG - 2.51;
+        float bCoeff = 0.59 * yG - 0.03;
+        float cCoeff = 0.14 * yG;
+        float disc = max(bCoeff * bCoeff - 4.0 * aCoeff * cCoeff, 0.0);
+        float xEst = (-bCoeff - sqrt(disc)) / (2.0 * aCoeff);
+        float exposure = clamp(xEst / yL, 0.02, 16.0);
+
+        mediump vec3 tExp = AcesFilmApprox(mediump vec3(sharpHdr * exposure));
+        mediump vec3 lExp = AcesFilmApprox(mediump vec3(lowHdr * exposure));
+        mediump float detailBoost = 1.0 + 0.35 * clamp(cam.u_SharpeningStrength, 0.0, 1.0);
+        outLin = clamp(gLin + (tExp - lExp) * detailBoost, mediump vec3(0.0), mediump vec3(1.0));
+    } else {
+        outLin = AcesFilmApprox(mediump vec3(sharpHdr * 1.15));
+    }
+
+    mediump vec3 outCol = encodeSrgb ? LinearToSrgbApprox(outLin) : outLin;
+    if (any(isnan(vec3(outCol))) || any(isinf(vec3(outCol)))) {
+        outCol = mediump vec3(0.0);
+    }
+    imageStore(u_OutputImage, pixelCoord, vec4(vec3(outCol), 1.0));
+}
+#endif
+
 // =============================================================================
 // Main Shader Execution
 // =============================================================================
 void main() {
+#ifdef CBR_SINGLE_SAMPLE
+    if (cam.u_CameraReserved != 0u) {
+        RunGuidedTonemapPresent();
+        return;
+    }
+#endif
+
     ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
     ivec2 targetSize = ivec2(pc.u_TargetResolution);
+
+    // Cooperative 10x10 quarter-res LDS preload must run BEFORE bounds-check return so partial edge
+    // workgroups (e.g. 1920x1080 bottom row) never diverge around barrier().
+    ivec2 qMax = max((targetSize >> 1) - ivec2(1), ivec2(0));
+    ivec2 qOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    uint tid = gl_LocalInvocationIndex;
+    if (tid < 100u) {
+        ivec2 qCoord = clamp(qOrigin + ivec2(int(tid % 10u), int(tid / 10u)), ivec2(0), qMax);
+#ifdef CBR_SINGLE_SAMPLE
+        s_qColorDepth0[tid] = vec4(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb,
+                                   texelFetch(u_QuarterDepthMSAA, qCoord, 0).r);
+#else
+        s_qColorDepth0[tid] = vec4(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb,
+                                   texelFetch(u_QuarterDepthMSAA, qCoord, 0).r);
+        s_qColorDepth1[tid] = vec4(texelFetch(u_QuarterColorMSAA, qCoord, 1).rgb,
+                                   texelFetch(u_QuarterDepthMSAA, qCoord, 1).r);
+#endif
+        s_qVel[tid] = texelFetch(u_Velocity, qCoord, 0).xy;
+    }
+    memoryBarrierShared();
+    barrier();
 
     // Bounds check
     if (pixelCoord.x >= targetSize.x || pixelCoord.y >= targetSize.y) {
@@ -333,7 +463,10 @@ void main() {
 
     // Point-sample quarter-resolution velocity buffer (targetSize >> 1) with clamped coordinates (Item C-05)
     ivec2 velCoord = clamp(motionCoord >> 1, ivec2(0), max((targetSize >> 1) - ivec2(1), ivec2(0)));
-    vec2 velocity = texelFetch(u_Velocity, velCoord, 0).xy;
+    ivec2 velOff = velCoord - qOrigin;
+    vec2 velocity = (velOff.x >= 0 && velOff.x < 10 && velOff.y >= 0 && velOff.y < 10)
+        ? s_qVel[uint(velOff.y * 10 + velOff.x)]
+        : texelFetch(u_Velocity, velCoord, 0).xy;
     velocity = clamp(velocity, vec2(-0.5), vec2(0.5));
     // NaN/Inf velocity or UV must disocclude: ivec2(NaN) is UB and NaN comparisons are false.
     bool velocityBad = isinf(velocity.x) || isnan(velocity.x) || isinf(velocity.y) || isnan(velocity.y)
@@ -490,11 +623,11 @@ void main() {
                 spatialDepth = cardinalDepth[0];
             } else {
                 // Directional gradient weights: prefer interpolating along edge contours (Decima tangent resolve)
-                vec3 horizDiff = abs(cardinalColor[0] - cardinalColor[1]);
-                vec3 vertDiff  = abs(cardinalColor[2] - cardinalColor[3]);
-                float horizGrad = dot(horizDiff, vec3(0.299, 0.587, 0.114));
-                float vertGrad  = dot(vertDiff,  vec3(0.299, 0.587, 0.114));
-                float dirBias[4] = float[](
+                mediump vec3 horizDiff = abs(mediump vec3(cardinalColor[0]) - mediump vec3(cardinalColor[1]));
+                mediump vec3 vertDiff  = abs(mediump vec3(cardinalColor[2]) - mediump vec3(cardinalColor[3]));
+                mediump float horizGrad = dot(horizDiff, mediump vec3(0.299, 0.587, 0.114));
+                mediump float vertGrad  = dot(vertDiff,  mediump vec3(0.299, 0.587, 0.114));
+                mediump float dirBias[4] = mediump float[](
                     1.0 / (1.0 + horizGrad * 8.0), // Left
                     1.0 / (1.0 + horizGrad * 8.0), // Right
                     1.0 / (1.0 + vertGrad  * 8.0), // Up
@@ -512,7 +645,7 @@ void main() {
                     // Relative linear-depth weighting: scale-invariant, independent of the depth convention
                     // Fast base-2 exponentiation: exp(-x) == exp2(-x * log2(e))
                     float depthWeight = exp2((-abs(currentLinear - sLin) / (max(currentLinear, 1e-5) * max(pc.u_DepthTolerance, 1e-4))) * 1.4426950408889634);
-                    float totalWeight = depthWeight * dirBias[i];
+                    float totalWeight = depthWeight * float(dirBias[i]);
 
                     accumColor += sCol * totalWeight;
                     accumDepth += cardinalDepth[i] * totalWeight;
@@ -572,15 +705,18 @@ void main() {
                 else rc3 = sc;
             }
         }
-        vec3 mn4 = min(min(rc0, rc1), min(rc2, rc3));
-        vec3 mx4 = max(max(rc0, rc1), max(rc2, rc3));
-        vec3 mn5 = min(mn4, finalColor);
-        vec3 mx5 = max(mx4, finalColor);
-        vec3 amp = sqrt(clamp(min(max(mn5, vec3(0.0)), max(mx5 - mn5, vec3(0.0))) / max(mx5, vec3(1e-5)), vec3(0.0), vec3(1.0)));
-        float w = max(-0.1875 * clamp(cam.u_SharpeningStrength, 0.0, 1.0) * min(amp.r, min(amp.g, amp.b)), -0.1875);
-        vec3 sharpened = max((finalColor + w * (rc0 + rc1 + rc2 + rc3)) / max(1.0 + 4.0 * w, 1e-4), vec3(0.0));
-        if (!any(isnan(sharpened)) && !any(isinf(sharpened))) {
-            finalColor = sharpened;
+        mediump vec3 mn4 = min(min(mediump vec3(rc0), mediump vec3(rc1)), min(mediump vec3(rc2), mediump vec3(rc3)));
+        mediump vec3 mx4 = max(max(mediump vec3(rc0), mediump vec3(rc1)), max(mediump vec3(rc2), mediump vec3(rc3)));
+        mediump vec3 fc = mediump vec3(finalColor);
+        mediump vec3 mn5 = min(mn4, fc);
+        mediump vec3 mx5 = max(mx4, fc);
+        mediump vec3 amp = sqrt(clamp(min(max(mn5, mediump vec3(0.0)), max(mx5 - mn5, mediump vec3(0.0))) / max(mx5, mediump vec3(1e-5)),
+                                      mediump vec3(0.0), mediump vec3(1.0)));
+        mediump float w = max(-0.1875 * clamp(cam.u_SharpeningStrength, 0.0, 1.0) * min(amp.r, min(amp.g, amp.b)), -0.1875);
+        mediump vec3 sharpened = max((fc + w * (mediump vec3(rc0) + mediump vec3(rc1) + mediump vec3(rc2) + mediump vec3(rc3))) / max(1.0 + 4.0 * w, 1e-4),
+                                     mediump vec3(0.0));
+        if (!any(isnan(vec3(sharpened))) && !any(isinf(vec3(sharpened)))) {
+            finalColor = vec3(sharpened);
         }
     }
 

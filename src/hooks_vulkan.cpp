@@ -235,10 +235,38 @@ struct MinimalVkSwapchainCreateInfoKHR {
     int32_t           imageFormat;
     int32_t           imageColorSpace;
     MinimalVkExtent2D imageExtent;
+    uint32_t          imageArrayLayers;
+    uint32_t          imageUsage;
+    uint32_t          imageSharingMode;
+    uint32_t          queueFamilyIndexCount;
+    const uint32_t*   pQueueFamilyIndices;
+    uint32_t          preTransform;
+    uint32_t          compositeAlpha;
+    uint32_t          presentMode;
+    uint32_t          clipped;
+    uint64_t          oldSwapchain;
 };
 static_assert(offsetof(MinimalVkSwapchainCreateInfoKHR, sType) == 0, "ABI drift");
 static_assert(offsetof(MinimalVkSwapchainCreateInfoKHR, imageExtent) == (sizeof(void*) == 8 ? 44 : 28), "ABI drift: imageExtent offset");
-static_assert(sizeof(MinimalVkSwapchainCreateInfoKHR) >= sizeof(uint32_t) + sizeof(void*) + sizeof(uint32_t) + sizeof(uint64_t), "ABI drift");
+static_assert(offsetof(MinimalVkSwapchainCreateInfoKHR, imageUsage) == (sizeof(void*) == 8 ? 56 : 40), "ABI drift: imageUsage offset");
+#if defined(_WIN64) || defined(__x86_64__) || defined(__LP64__)
+static_assert(sizeof(MinimalVkSwapchainCreateInfoKHR) == 104, "VkSwapchainCreateInfoKHR ABI size drift");
+#endif
+
+struct MinimalVkSurfaceCapabilitiesKHR {
+    uint32_t          minImageCount;
+    uint32_t          maxImageCount;
+    MinimalVkExtent2D currentExtent;
+    MinimalVkExtent2D minImageExtent;
+    MinimalVkExtent2D maxImageExtent;
+    uint32_t          maxImageArrayLayers;
+    uint32_t          supportedTransforms;
+    uint32_t          currentTransform;
+    uint32_t          supportedCompositeAlpha;
+    uint32_t          supportedUsageFlags;
+};
+static_assert(sizeof(MinimalVkSurfaceCapabilitiesKHR) == 52, "VkSurfaceCapabilitiesKHR ABI size drift");
+typedef int (*PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(void* physicalDevice, uint64_t surface, MinimalVkSurfaceCapabilitiesKHR* pSurfaceCapabilities);
 
 struct MinimalVkPresentInfoKHR {
     uint32_t     sType;
@@ -583,6 +611,17 @@ std::unordered_map<void*, std::vector<void*>> g_swapchainImages;
 std::atomic<void*> g_activeSwapchain{ nullptr };
 std::atomic<uint32_t> g_activeImageIndex{ 0 };
 std::atomic<void*> g_activePhysicalDevice{ nullptr };
+std::atomic<uint32_t> g_swapchainFormat{ 0 };
+std::atomic<uint32_t> g_swapchainUsage{ 0 };
+std::atomic<uint32_t> g_swapchainWidth{ 0 };
+std::atomic<uint32_t> g_swapchainHeight{ 0 };
+
+inline bool IsSrgbSwapchainFormat(uint32_t fmt) {
+    return fmt == 43u /* R8G8B8A8_SRGB */ ||
+           fmt == 50u /* B8G8R8A8_SRGB */ ||
+           fmt == 56u /* A8B8G8R8_SRGB_PACK32 */ ||
+           fmt == 97u /* R16G16B16A16_SFLOAT */;
+}
 
 inline void* GetActiveSwapchainImage() {
     std::lock_guard<std::mutex> lock(g_swapchainMutex);
@@ -625,6 +664,8 @@ struct TrackedRenderPassAttachment {
     int32_t  format{ 0 };
     uint32_t samples{ 1 };
     uint32_t finalLayout{ 2 };
+    uint32_t loadOp{ 2 };
+    uint32_t initialLayout{ 0 };
 };
 
 struct TrackedRenderPass {
@@ -638,6 +679,30 @@ std::unordered_map<void*, TrackedImageView> g_imageViews;
 std::unordered_map<void*, TrackedFramebuffer> g_framebuffers;
 std::unordered_map<void*, TrackedRenderPass> g_renderPasses;
 
+struct NativeQuarterFrameState {
+    void*    colorImage{ nullptr };
+    void*    depthImage{ nullptr };
+    void*    velocityImage{ nullptr };
+    uint32_t colorAspect{ 1 };
+    uint32_t depthAspect{ 2 };
+    uint32_t velocityAspect{ 1 };
+    uint32_t colorFinalLayout{ 5 };
+    uint32_t depthFinalLayout{ 3 };
+    uint32_t velocityFinalLayout{ 5 };
+    uint32_t colorFormat{ 0 };
+    uint32_t depthFormat{ 0 };
+    uint32_t frameIndex{ 0 };
+    bool     hasScenePass{ false };
+    bool     consumed{ false };
+};
+std::mutex g_nativeQuarterMutex;
+NativeQuarterFrameState g_nativeQuarterFrame{};
+
+inline void ResetNativeQuarterFrameState() {
+    std::lock_guard<std::mutex> lock(g_nativeQuarterMutex);
+    g_nativeQuarterFrame = {};
+}
+
 struct ResolvedSceneAttachments {
     void*               colorImage{ nullptr };
     void*               resolveColorImage{ nullptr };
@@ -647,6 +712,8 @@ struct ResolvedSceneAttachments {
     uint32_t            depthAspect{ 2 };
     uint32_t            velocityAspect{ 1 };
     uint32_t            colorFinalLayout{ 2 };
+    uint32_t            colorInitialLayout{ 0 };
+    uint32_t            colorLoadOp{ 2 };
     uint32_t            resolveFinalLayout{ 2 };
     uint32_t            depthFinalLayout{ 3 };
     uint32_t            velocityFinalLayout{ 2 };
@@ -675,6 +742,8 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
         int32_t             format{ 0 };
         uint32_t            aspectMask{ 0 };
         uint32_t            finalLayout{ 0 };
+        uint32_t            initialLayout{ 0 };
+        uint32_t            loadOp{ 2 };
         bool                hasFinalLayout{ false };
         VulkanImageMetadata meta{};
     };
@@ -725,6 +794,8 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
             }
             if (rpPtr && idx < rpPtr->attachments.size()) {
                 c.finalLayout = rpPtr->attachments[idx].finalLayout;
+                c.initialLayout = rpPtr->attachments[idx].initialLayout;
+                c.loadOp = rpPtr->attachments[idx].loadOp;
                 c.hasFinalLayout = true;
                 if (c.meta.format == 0 && rpPtr->attachments[idx].format > 0) {
                     c.meta.format = static_cast<uint32_t>(rpPtr->attachments[idx].format);
@@ -757,6 +828,8 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
                 resolved.colorImage = c.image;
                 resolved.colorAspect = (c.aspectMask != 0u) ? c.aspectMask : 1u;
                 resolved.colorFinalLayout = (c.hasFinalLayout && c.finalLayout != 0u) ? c.finalLayout : 2u;
+                resolved.colorInitialLayout = c.initialLayout;
+                resolved.colorLoadOp = c.loadOp;
                 resolved.colorMeta = c.meta;
                 resolved.colorIsSwapchain = true;
             }
@@ -776,6 +849,8 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
             resolved.colorImage = c.image;
             resolved.colorAspect = (c.aspectMask != 0u) ? c.aspectMask : 1u;
             resolved.colorFinalLayout = attLayout;
+            resolved.colorInitialLayout = c.initialLayout;
+            resolved.colorLoadOp = c.loadOp;
             resolved.colorMeta = c.meta;
             resolved.colorIsSwapchain = false;
         } else if (isVelFormat && !resolved.velocityImage) {
@@ -835,6 +910,7 @@ struct PassSlot {
     std::atomic<uint32_t> velocityFinalLayout{ 2 };
     std::atomic<bool>     colorIsSwapchain{ false };
     std::atomic<bool>     rpCandidateGeometryPass{ true };
+    std::atomic<bool>     nativeQuarterPass{ false };
     std::atomic<bool>     isCandidateActive{ false }; // Per-command-buffer candidate flag (H-03)
     std::atomic<bool>     hasSavedViewport{ false }; // pendingFullViewport deferred rewrite for candidate pass (P-03)
     std::atomic<bool>     hasSavedScissor{ false };
@@ -922,6 +998,7 @@ inline void ResetDiagnosticsTrackers() {
         g_diagDispatchExhausted.store(false, std::memory_order_release);
     }
     ResetDiagF1Capture();
+    ResetNativeQuarterFrameState();
 }
 
 inline void ResetAllPassSlots() {
@@ -929,6 +1006,7 @@ inline void ResetAllPassSlots() {
         g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
         g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
         g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
+        g_passSlots[i].nativeQuarterPass.store(false, std::memory_order_relaxed);
         g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
         g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
         g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
@@ -1070,27 +1148,79 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
         return kVkErrorInitializationFailed;
     }
     CBR_LOG_INFO("Vulkan Swapchain creation intercepted.");
-    const int result = g_Original_vkCreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
-    if (result == 0) { // VK_SUCCESS
-        uint32_t w = 0, h = 0;
-        if (pCreateInfo) {
-            uint32_t sType = 0;
-            std::memcpy(&sType, pCreateInfo, sizeof(sType));
-            constexpr uint32_t kVkStructureTypeSwapchainCreateInfoKHR = 1000001000;
-            if (sType == kVkStructureTypeSwapchainCreateInfoKHR) {
-                MinimalVkSwapchainCreateInfoKHR info{};
-                std::memcpy(&info, pCreateInfo, sizeof(info));
-                w = info.imageExtent.width;
-                h = info.imageExtent.height;
-                if (w < 2 || h < 2 || w > 16384 || h > 16384) { w = 0; h = 0; } // untrusted: let engine ignore
-            } else {
-                CBR_LOG_WARN("vkCreateSwapchainKHR: unexpected sType (%u), skipping extent extraction.", sType);
+
+    uint32_t w = 0, h = 0;
+    uint32_t swpFmt = 0;
+    uint32_t swpUsage = 0;
+    MinimalVkSwapchainCreateInfoKHR modInfo{};
+    bool hasValidInfo = false;
+    bool passModifiedInfo = false;
+
+    if (pCreateInfo) {
+        uint32_t sType = 0;
+        std::memcpy(&sType, pCreateInfo, sizeof(sType));
+        constexpr uint32_t kVkStructureTypeSwapchainCreateInfoKHR = 1000001000;
+        if (sType == kVkStructureTypeSwapchainCreateInfoKHR) {
+            std::memcpy(&modInfo, pCreateInfo, sizeof(modInfo));
+            hasValidInfo = true;
+            w = modInfo.imageExtent.width;
+            h = modInfo.imageExtent.height;
+            swpFmt = static_cast<uint32_t>(modInfo.imageFormat);
+            swpUsage = modInfo.imageUsage;
+            if (w < 2 || h < 2 || w > 16384 || h > 16384) { w = 0; h = 0; }
+
+            // Ensure TRANSFER_SRC | TRANSFER_DST on swapchain images when surface caps permit so
+            // RAGE 8 Guided Tonemap Present can read/composite cleanly without altering present format.
+#if defined(_WIN32)
+            void* physDev = g_activePhysicalDevice.load(std::memory_order_acquire);
+            if (physDev && modInfo.surface != 0) {
+                HMODULE vkMod = GetModuleHandleA("vulkan-1.dll");
+                auto pfnCaps = vkMod
+                    ? reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+                          GetProcAddress(vkMod, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"))
+                    : nullptr;
+                if (pfnCaps) {
+                    MinimalVkSurfaceCapabilitiesKHR caps{};
+                    if (pfnCaps(physDev, modInfo.surface, &caps) == 0) {
+                        constexpr uint32_t kTransferBits = 0x00000003u; // TRANSFER_SRC | TRANSFER_DST
+                        const uint32_t extra = (caps.supportedUsageFlags & kTransferBits) & ~modInfo.imageUsage;
+                        if (extra != 0u) {
+                            modInfo.imageUsage |= extra;
+                            swpUsage = modInfo.imageUsage;
+                            passModifiedInfo = true;
+                        }
+                    }
+                }
             }
+#endif
+        } else {
+            CBR_LOG_WARN("vkCreateSwapchainKHR: unexpected sType (%u), skipping extent extraction.", sType);
+        }
+    }
+
+    int result = g_Original_vkCreateSwapchainKHR(
+        device, passModifiedInfo ? static_cast<const void*>(&modInfo) : pCreateInfo, pAllocator, pSwapchain);
+    if (result != 0 && passModifiedInfo) {
+        if (hasValidInfo) {
+            MinimalVkSwapchainCreateInfoKHR origCopy{};
+            std::memcpy(&origCopy, pCreateInfo, sizeof(origCopy));
+            swpUsage = origCopy.imageUsage;
+        }
+        result = g_Original_vkCreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+    }
+
+    if (result == 0) { // VK_SUCCESS
+        if (hasValidInfo) {
+            g_swapchainFormat.store(swpFmt, std::memory_order_release);
+            g_swapchainUsage.store(swpUsage, std::memory_order_release);
+            g_swapchainWidth.store(w, std::memory_order_release);
+            g_swapchainHeight.store(h, std::memory_order_release);
         }
         try {
             if (device) {
                 g_activeDevice.store(device, std::memory_order_release);
             }
+            ResetNativeQuarterFrameState();
             CBREngine::Get().OnSwapchainRecreated(w, h);
             void* physDev = g_activePhysicalDevice.load();
             const bool rtmOk = RenderTargetManager::Get().CreateVulkanResources(device, physDev);
@@ -1108,8 +1238,8 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
                     res.linearSampler, res.pointSampler
                 );
             }
-            CBR_LOG_INFO("Swapchain %ux%u initialized: RTM=%d, Pipeline=%d, Descriptors=%d (device=%p, physDev=%p).",
-                         w, h, rtmOk ? 1 : 0, rpOk ? 1 : 0, descOk ? 1 : 0, device, physDev);
+            CBR_LOG_INFO("Swapchain %ux%u initialized: fmt=%u usage=0x%X RTM=%d, Pipeline=%d, Descriptors=%d (device=%p, physDev=%p).",
+                         w, h, swpFmt, swpUsage, rtmOk ? 1 : 0, rpOk ? 1 : 0, descOk ? 1 : 0, device, physDev);
         } catch (...) {}
     }
     return result;
@@ -1187,6 +1317,7 @@ void Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAl
         // Item M-08: Reset pass slot tracking metadata on swapchain destruction
         ResetAllPassSlots();
         ResetDiagF1Capture();
+        ResetNativeQuarterFrameState();
         CBR_LOG_INFO("Vulkan swapchain %p destroyed; resources purged from tracking map.", swapchain);
     }
     if (g_Original_vkDestroySwapchainKHR) {
@@ -1200,11 +1331,27 @@ int Hooked_vkGetSwapchainImagesKHR(void* device, void* swapchain, uint32_t* pSwa
     }
     int result = g_Original_vkGetSwapchainImagesKHR(device, swapchain, pSwapchainImageCount, pSwapchainImages);
     if (result == 0 && pSwapchainImages && pSwapchainImageCount && *pSwapchainImageCount > 0) {
-        std::lock_guard<std::mutex> lock(g_swapchainMutex);
-        auto& imgs = g_swapchainImages[swapchain];
-        imgs.clear();
-        for (uint32_t i = 0; i < *pSwapchainImageCount; ++i) {
-            imgs.push_back(pSwapchainImages[i]);
+        {
+            std::lock_guard<std::mutex> lock(g_swapchainMutex);
+            auto& imgs = g_swapchainImages[swapchain];
+            imgs.clear();
+            for (uint32_t i = 0; i < *pSwapchainImageCount; ++i) {
+                imgs.push_back(pSwapchainImages[i]);
+            }
+        }
+        {
+            VulkanImageMetadata swpMeta{};
+            swpMeta.width = g_swapchainWidth.load(std::memory_order_acquire);
+            swpMeta.height = g_swapchainHeight.load(std::memory_order_acquire);
+            swpMeta.format = g_swapchainFormat.load(std::memory_order_acquire);
+            swpMeta.samples = 1u;
+            swpMeta.usage = g_swapchainUsage.load(std::memory_order_acquire);
+            std::lock_guard<std::mutex> attLock(g_attachmentMutex);
+            for (uint32_t i = 0; i < *pSwapchainImageCount; ++i) {
+                if (pSwapchainImages[i]) {
+                    g_images[pSwapchainImages[i]] = swpMeta;
+                }
+            }
         }
         CBR_LOG_INFO("vkGetSwapchainImagesKHR: %u swapchain image(s) captured for swapchain %p (device %p).",
                      *pSwapchainImageCount, swapchain, device);
@@ -1315,8 +1462,18 @@ int Hooked_vkCreateImage(void* device, const MinimalVkImageCreateInfo* pCreateIn
 
 void Hooked_vkDestroyImage(void* device, void* image, const void* pAllocator) {
     if (image) {
-        std::lock_guard<std::mutex> lock(g_attachmentMutex);
-        g_images.erase(image);
+        {
+            std::lock_guard<std::mutex> lock(g_attachmentMutex);
+            g_images.erase(image);
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_nativeQuarterMutex);
+            if (g_nativeQuarterFrame.colorImage == image ||
+                g_nativeQuarterFrame.depthImage == image ||
+                g_nativeQuarterFrame.velocityImage == image) {
+                g_nativeQuarterFrame = {};
+            }
+        }
     }
     if (g_Original_vkDestroyImage) {
         g_Original_vkDestroyImage(device, image, pAllocator);
@@ -1495,7 +1652,7 @@ int Hooked_vkCreateRenderPass(void* device, const MinimalVkRenderPassCreateInfo*
                 for (uint32_t i = 0; i < info.attachmentCount; ++i) {
                     MinimalVkAttachmentDescription desc{};
                     std::memcpy(&desc, &info.pAttachments[i], sizeof(desc));
-                    atts.push_back({ desc.format, desc.samples, desc.finalLayout });
+                    atts.push_back({ desc.format, desc.samples, desc.finalLayout, desc.loadOp, desc.initialLayout });
                 }
                 RecordTrackedRenderPass(*pRenderPass, atts);
             }
@@ -1523,7 +1680,7 @@ inline int HandleCreateRenderPass2(Fn origFn, void* device, const void* pCreateI
                 for (uint32_t i = 0; i < info.attachmentCount; ++i) {
                     MinimalVkAttachmentDescription2 desc{};
                     std::memcpy(&desc, &info.pAttachments[i], sizeof(desc));
-                    atts.push_back({ desc.format, desc.samples, desc.finalLayout });
+                    atts.push_back({ desc.format, desc.samples, desc.finalLayout, desc.loadOp, desc.initialLayout });
                 }
                 RecordTrackedRenderPass(*pRenderPass, atts);
             }
@@ -1829,6 +1986,280 @@ struct BeginPassQualifyResult {
     MinimalVkRect2D   restoredSc{};
 };
 
+inline bool PrepareAndCopyQuarterInputs(void* commandBuffer,
+                                         void* gameColorImage, uint32_t colorAspect, uint32_t colorFinalLayout,
+                                         void* gameDepthImage, uint32_t depthAspect, uint32_t depthFinalLayout,
+                                         void* gameVelocityImage, uint32_t velocityAspect, uint32_t velocityFinalLayout,
+                                         bool& outCopiedColor, bool& outCopiedDepth) {
+    outCopiedColor = false;
+    outCopiedDepth = false;
+
+    auto& rtm = RenderTargetManager::Get();
+    if (!rtm.AreVulkanResourcesCreated()) {
+        return false;
+    }
+
+    // Recreate quarterDepth BEFORE recording any barriers or copies into commandBuffer if scene depth format differs (F-01)
+    if (gameDepthImage) {
+        const VulkanImageMetadata depthMetaPre = LookupImageMetadata(gameDepthImage);
+        const auto& curRes = rtm.GetVulkanResources();
+        if ((depthMetaPre.format == 124u || depthMetaPre.format == 126u ||
+             depthMetaPre.format == 129u || depthMetaPre.format == 130u) &&
+            curRes.quarterDepth.format != 0u &&
+            depthMetaPre.format != curRes.quarterDepth.format) {
+            void* activeDev = rtm.GetVulkanDevice();
+            if (!activeDev) activeDev = g_activeDevice.load(std::memory_order_acquire);
+            void* physDev = g_activePhysicalDevice.load(std::memory_order_acquire);
+            CBR_LOG_INFO("Depth format mismatch (scene=%u vs quarterDepth=%u); recreating Vulkan resources & descriptors (F-01).",
+                         depthMetaPre.format, curRes.quarterDepth.format);
+            rtm.SetPreferredVulkanDepthFormat(depthMetaPre.format);
+            if (activeDev && rtm.CreateVulkanResources(activeDev, physDev)) {
+                ReconstructionPass::Get().ResetLayoutTransitions();
+                ReconstructionPass::Get().InitializeVulkan(activeDev, physDev);
+                const auto& newRes = rtm.GetVulkanResources();
+                ReconstructionPass::Get().UpdateVulkanPingPongDescriptors(
+                    newRes.quarterColor.view, newRes.quarterDepth.view,
+                    newRes.historyColor[0].view, newRes.historyDepth[0].view,
+                    newRes.historyColor[1].view, newRes.historyDepth[1].view,
+                    newRes.velocity.view,
+                    newRes.outputColor.view, newRes.outputDepth.view,
+                    newRes.linearSampler, newRes.pointSampler
+                );
+            }
+        }
+    }
+
+    // Transition newly created images out of UNDEFINED and clear history buffers to zero before first copy/dispatch (Item C-03)
+    ReconstructionPass::Get().EnsureInitialLayoutsTransitioned(commandBuffer);
+
+    const auto& res = rtm.GetVulkanResources();
+    const auto dims = rtm.GetDimensions();
+
+    if (gameColorImage) {
+        const VulkanImageMetadata colorMeta = LookupImageMetadata(gameColorImage);
+        if (rtm.CanCopyToQuarterColor(colorMeta)) {
+            if (dims.msaaSamples == 1u && colorMeta.format != 0u && colorMeta.format != 97u) {
+                // 1x APU mode: hardware blit converts B10G11R11 / R32G32B32A32 -> R16G16B16A16_SFLOAT (C-06).
+                ReconstructionPass::BlitToImage(
+                    commandBuffer,
+                    gameColorImage, res.quarterColor.image,
+                    dims.quarterWidth, dims.quarterHeight,
+                    dims.quarterWidth, dims.quarterHeight,
+                    5 /* SHADER_READ_ONLY_OPTIMAL */,
+                    colorFinalLayout,
+                    rtm.GetVulkanImageLayout(res.quarterColor.image),
+                    0 /* VK_FILTER_NEAREST */
+                );
+            } else {
+                ReconstructionPass::CopyImageRegion(
+                    commandBuffer,
+                    gameColorImage, res.quarterColor.image,
+                    0, 0, 0, 0,
+                    dims.quarterWidth, dims.quarterHeight,
+                    colorAspect,
+                    colorFinalLayout,
+                    rtm.GetVulkanImageLayout(res.quarterColor.image),
+                    colorFinalLayout,
+                    5 /* SHADER_READ_ONLY_OPTIMAL */,
+                    res.quarterColor.aspectMask
+                );
+            }
+            outCopiedColor = true;
+        } else {
+            static std::atomic<bool> s_warnedColorCopy{ false };
+            if (!s_warnedColorCopy.exchange(true)) {
+                CBR_LOG_WARN("vkCmdCopyImage skipped for scene color (%ux%u, samples=%u, fmt=%u, usage=0x%X): incompatible with quarterColor (%ux%u, samples=%u).",
+                             colorMeta.width, colorMeta.height, colorMeta.samples, colorMeta.format, colorMeta.usage,
+                             dims.quarterWidth, dims.quarterHeight, dims.msaaSamples);
+            }
+        }
+    }
+
+    if (gameDepthImage) {
+        const VulkanImageMetadata depthMeta = LookupImageMetadata(gameDepthImage);
+        if (rtm.CanCopyToQuarterDepth(depthMeta)) {
+            const uint32_t srcDepthAspect = (depthAspect & 2u) ? 2u : depthAspect;
+            const uint32_t dstDepthAspect = (res.quarterDepth.aspectMask & 2u) ? 2u : res.quarterDepth.aspectMask;
+            ReconstructionPass::CopyImageRegion(
+                commandBuffer,
+                gameDepthImage, res.quarterDepth.image,
+                0, 0, 0, 0,
+                dims.quarterWidth, dims.quarterHeight,
+                srcDepthAspect,
+                depthFinalLayout,
+                rtm.GetVulkanImageLayout(res.quarterDepth.image),
+                depthFinalLayout,
+                5 /* SHADER_READ_ONLY_OPTIMAL */,
+                dstDepthAspect
+            );
+            outCopiedDepth = true;
+        } else {
+            static std::atomic<bool> s_warnedDepthCopy{ false };
+            if (!s_warnedDepthCopy.exchange(true)) {
+                CBR_LOG_WARN("vkCmdCopyImage skipped for scene depth (fmt=%u, samples=%u, usage=0x%X): incompatible with quarterDepth (fmt=%u, samples=%u).",
+                             depthMeta.format, depthMeta.samples, depthMeta.usage, res.quarterDepth.format, dims.msaaSamples);
+            }
+        }
+    }
+
+    if (gameVelocityImage) {
+        const VulkanImageMetadata velMeta = LookupImageMetadata(gameVelocityImage);
+        if (rtm.CanCopyToVelocity(velMeta)) {
+            if (velMeta.format != 0u && velMeta.format != 83u) {
+                ReconstructionPass::BlitToImage(
+                    commandBuffer,
+                    gameVelocityImage, res.velocity.image,
+                    dims.quarterWidth, dims.quarterHeight,
+                    dims.quarterWidth, dims.quarterHeight,
+                    5 /* SHADER_READ_ONLY_OPTIMAL */,
+                    velocityFinalLayout,
+                    rtm.GetVulkanImageLayout(res.velocity.image),
+                    0 /* VK_FILTER_NEAREST */
+                );
+            } else {
+                ReconstructionPass::CopyImageRegion(
+                    commandBuffer,
+                    gameVelocityImage, res.velocity.image,
+                    0, 0, 0, 0,
+                    dims.quarterWidth, dims.quarterHeight,
+                    velocityAspect,
+                    velocityFinalLayout,
+                    rtm.GetVulkanImageLayout(res.velocity.image),
+                    velocityFinalLayout,
+                    5 /* SHADER_READ_ONLY_OPTIMAL */,
+                    res.velocity.aspectMask
+                );
+            }
+        } else {
+            static std::atomic<bool> s_warnedVelCopy{ false };
+            if (!s_warnedVelCopy.exchange(true)) {
+                CBR_LOG_WARN("vkCmdCopyImage skipped for scene velocity (%ux%u, samples=%u): incompatible with 1x velocity buffer.",
+                             velMeta.width, velMeta.height, velMeta.samples);
+            }
+        }
+    }
+
+    return outCopiedColor && outCopiedDepth;
+}
+
+inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
+                                             const ResolvedSceneAttachments& resolved,
+                                             uint32_t w,
+                                             uint32_t h) {
+    if (!commandBuffer || !resolved.colorIsSwapchain || !resolved.colorImage) {
+        return;
+    }
+    const auto dims = RenderTargetManager::Get().GetDimensions();
+    if (w != dims.fullWidth || h != dims.fullHeight || dims.quarterWidth == 0u || dims.quarterHeight == 0u) {
+        return;
+    }
+    if (CBREngine::Get().HasDispatchedThisFrame()) {
+        return;
+    }
+    // Only trigger on a swapchain pass that preserves the already-rendered world image (LoadOp=LOAD or HUD depth pass)
+    if (resolved.colorInitialLayout == 0u || (resolved.colorLoadOp != 0u && resolved.depthImage == nullptr)) {
+        return;
+    }
+
+    const uint32_t swpUsage = g_swapchainUsage.load(std::memory_order_acquire);
+    if (swpUsage == 0u || (swpUsage & 0x00000002u /* TRANSFER_DST_BIT */) == 0u) {
+        return;
+    }
+
+    auto& rtm = RenderTargetManager::Get();
+    if (!rtm.AreVulkanResourcesCreated()) {
+        return;
+    }
+
+    const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+    NativeQuarterFrameState snap{};
+    {
+        std::lock_guard<std::mutex> lock(g_nativeQuarterMutex);
+        if (!g_nativeQuarterFrame.hasScenePass || g_nativeQuarterFrame.consumed ||
+            g_nativeQuarterFrame.frameIndex != curFrame ||
+            !g_nativeQuarterFrame.colorImage || !g_nativeQuarterFrame.depthImage) {
+            return;
+        }
+        if (dims.msaaSamples != 1u) {
+            static std::atomic<bool> s_warnedMsaaMismatch{ false };
+            if (!s_warnedMsaaMismatch.exchange(true)) {
+                CBR_LOG_WARN("RAGE 8 native-scale 960x540 detected while MsaaSamples=%u; set MsaaSamples = 1 in cbr.ini for CBR composite.",
+                             dims.msaaSamples);
+            }
+            return;
+        }
+        if (!ReconstructionPass::Get().ArePresentDescriptorsBound()) {
+            return;
+        }
+        g_nativeQuarterFrame.consumed = true;
+        snap = g_nativeQuarterFrame;
+    }
+
+    try {
+        bool copiedColor = false;
+        bool copiedDepth = false;
+        if (!PrepareAndCopyQuarterInputs(commandBuffer,
+                                         snap.colorImage, snap.colorAspect, snap.colorFinalLayout,
+                                         snap.depthImage, snap.depthAspect, snap.depthFinalLayout,
+                                         snap.velocityImage, snap.velocityAspect, snap.velocityFinalLayout,
+                                         copiedColor, copiedDepth)) {
+            return;
+        }
+
+        // Pass 1: Temporal reconstruction + 5-tap RCAS at full target resolution into historyColor[justWritten]
+        CBREngine::Get().OnScenePassEnd(commandBuffer);
+
+        const auto& res = rtm.GetVulkanResources();
+        if (!res.presentOut.image) {
+            return;
+        }
+
+        const bool hasGuide = ((swpUsage & 0x00000001u /* TRANSFER_SRC_BIT */) != 0u) && (res.swapchainGuide.image != nullptr);
+        if (hasGuide) {
+            ReconstructionPass::BlitToImage(
+                commandBuffer,
+                resolved.colorImage, res.swapchainGuide.image,
+                dims.fullWidth, dims.fullHeight,
+                dims.quarterWidth, dims.quarterHeight,
+                5 /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */,
+                resolved.colorInitialLayout,
+                rtm.GetVulkanImageLayout(res.swapchainGuide.image),
+                1 /* VK_FILTER_LINEAR */
+            );
+        }
+
+        const uint32_t justWrittenIdx = rtm.GetCurrentHistoryIndex() & 1u;
+        const uint32_t swpFmt = g_swapchainFormat.load(std::memory_order_acquire);
+        const bool encodeSrgb = !IsSrgbSwapchainFormat(swpFmt);
+
+        // Pass 2: Guided Tonemap Present (RDR2 exposure/LUT/bloom from swapchainGuide + sharp 1080p edges)
+        ReconstructionPass::Get().DispatchVulkanTonemapPresent(
+            commandBuffer, snap.frameIndex, justWrittenIdx, hasGuide, encodeSrgb);
+
+        ReconstructionPass::BlitToImage(
+            commandBuffer,
+            res.presentOut.image, resolved.colorImage,
+            dims.fullWidth, dims.fullHeight,
+            dims.fullWidth, dims.fullHeight,
+            resolved.colorInitialLayout,
+            rtm.GetVulkanImageLayout(res.presentOut.image),
+            resolved.colorInitialLayout,
+            0 /* VK_FILTER_NEAREST */
+        );
+
+        static std::atomic<bool> s_loggedNativeComposite{ false };
+        if (!s_loggedNativeComposite.exchange(true, std::memory_order_relaxed)) {
+            CBR_LOG_INFO("First RAGE native-scale CBR composite executed! %ux%u->%ux%u hdrColor=%p(fmt=%u,l=%u) depth=%p(fmt=%u) vel=%p swapFmt=%u loadOp=%u initLayout=%u guide=%d srgb=%d",
+                         dims.quarterWidth, dims.quarterHeight, dims.fullWidth, dims.fullHeight,
+                         snap.colorImage, snap.colorFormat, snap.colorFinalLayout,
+                         snap.depthImage, snap.depthFormat, snap.velocityImage,
+                         swpFmt, resolved.colorLoadOp, resolved.colorInitialLayout,
+                         hasGuide ? 1 : 0, encodeSrgb ? 1 : 0);
+        }
+    } catch (...) {
+    }
+}
+
 inline BeginPassQualifyResult PrepareCandidatePassBegin(void* commandBuffer,
                                                         void* renderPass,
                                                         void* framebuffer,
@@ -1838,9 +2269,13 @@ inline BeginPassQualifyResult PrepareCandidatePassBegin(void* commandBuffer,
                                                         bool matching,
                                                         bool candidateAllowed) {
     BeginPassQualifyResult out{};
+    const auto dims = RenderTargetManager::Get().GetDimensions();
+    const bool isFullExtent = (w == dims.fullWidth && h == dims.fullHeight);
+    const bool isNativeQuarter = (!isFullExtent && w == dims.quarterWidth && h == dims.quarterHeight && !resolved.colorIsSwapchain);
     if (matching) {
         const auto config = CBREngine::Get().GetCachedFrameConfig();
-        if (config.samplingStrategy == SamplingStrategy::StrategyA && config.jitterDirection != 0) {
+        if (isFullExtent && !resolved.colorIsSwapchain &&
+            config.samplingStrategy == SamplingStrategy::StrategyA && config.jitterDirection != 0) {
             PatternScanner::UpdateCameraJitter(CBREngine::Get().GetCurrentFrameIndex(), true);
         }
         if (config.cameraMatrixVerified) {
@@ -1859,7 +2294,7 @@ inline BeginPassQualifyResult PrepareCandidatePassBegin(void* commandBuffer,
 
     void* verifiedRp = g_verifiedSceneRenderPass.load(std::memory_order_acquire);
     const bool wasProvisionallyDownscaled = slot->viewportDownscaled.load(std::memory_order_acquire);
-    const bool passCandidate = matching &&
+    const bool passCandidate = isFullExtent &&
                                candidateAllowed &&
                                !resolved.colorIsSwapchain &&
                                !CBREngine::Get().HasDispatchedThisFrame() &&
@@ -1879,6 +2314,7 @@ inline BeginPassQualifyResult PrepareCandidatePassBegin(void* commandBuffer,
     }
 
     slot->hasMatchingExtent.store(matching, std::memory_order_release);
+    slot->nativeQuarterPass.store(isNativeQuarter, std::memory_order_release);
     if (!passCandidate) {
         slot->viewportDownscaled.store(false, std::memory_order_release);
     }
@@ -1991,6 +2427,9 @@ inline void HandleBeginRenderPassCommon(void* commandBuffer, const void* pRender
                 ? resolved.rpCandidateGeometryPass
                 : (!resolved.rpRegistryNonEmpty && !resolved.colorIsSwapchain && hasHdrAndDepth);
             q = PrepareCandidatePassBegin(commandBuffer, info.renderPass, info.framebuffer, w, h, resolved, matching, candidateAllowed);
+            if (matching && w == dims.fullWidth && h == dims.fullHeight && resolved.colorIsSwapchain) {
+                TryConsumeNativeQuarterComposite(commandBuffer, resolved, w, h);
+            }
         }
     }
 
@@ -2044,6 +2483,9 @@ inline void HandleBeginRenderingCommon(void* commandBuffer, const void* pRenderi
                                         (resolved.depthImage != nullptr) &&
                                         IsHdrColorFormat(static_cast<int32_t>(resolved.colorMeta.format));
             q = PrepareCandidatePassBegin(commandBuffer, nullptr, nullptr, w, h, resolved, matching, hasHdrAndDepth);
+            if (matching && w == dims.fullWidth && h == dims.fullHeight && resolved.colorIsSwapchain) {
+                TryConsumeNativeQuarterComposite(commandBuffer, resolved, w, h);
+            }
         }
     }
 
@@ -2259,6 +2701,7 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
             if (slot) {
                 downscaled = slot->viewportDownscaled.load(std::memory_order_acquire);
                 const bool matching = slot->hasMatchingExtent.load(std::memory_order_acquire);
+                const bool nativeQuarter = slot->nativeQuarterPass.load(std::memory_order_acquire);
                 draws = slot->drawCount.load(std::memory_order_acquire);
                 hasIndirectCnt = slot->hasIndirectCountDraws.load(std::memory_order_acquire);
                 activeFb = slot->activeFramebuffer.load(std::memory_order_acquire);
@@ -2295,11 +2738,12 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                 const bool extentMatchesMainScene = (rw == sceneDims.fullWidth && rh == sceneDims.fullHeight) ||
                                                     (downscaled && (rw == sceneDims.quarterWidth && rh == sceneDims.quarterHeight));
                 const bool drawThresholdMet = (draws >= 250u) || (hasIndirectCnt && draws >= 10u);
-                isScenePass = (downscaled || matching) && extentMatchesMainScene && rpCandidate && drawThresholdMet && !colorIsSwapchain;
+                isScenePass = (downscaled || matching) && !nativeQuarter && extentMatchesMainScene && rpCandidate && drawThresholdMet && !colorIsSwapchain;
 
                 // Release slot back to pool
                 slot->hasMatchingExtent.store(false, std::memory_order_relaxed);
                 slot->viewportDownscaled.store(false, std::memory_order_relaxed);
+                slot->nativeQuarterPass.store(false, std::memory_order_relaxed);
                 slot->drawCount.store(0, std::memory_order_relaxed);
                 slot->hasSavedViewport.store(false, std::memory_order_relaxed);
                 slot->hasSavedScissor.store(false, std::memory_order_relaxed);
@@ -2452,151 +2896,17 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
 
                 auto& rtm = RenderTargetManager::Get();
                 if (rtm.AreVulkanResourcesCreated()) {
-                    // Recreate quarterDepth BEFORE recording any barriers or copies into commandBuffer if scene depth format differs (F-01)
-                    if (gameDepthImage) {
-                        const VulkanImageMetadata depthMetaPre = LookupImageMetadata(gameDepthImage);
-                        const auto& curRes = rtm.GetVulkanResources();
-                        if ((depthMetaPre.format == 124u || depthMetaPre.format == 126u ||
-                             depthMetaPre.format == 129u || depthMetaPre.format == 130u) &&
-                            curRes.quarterDepth.format != 0u &&
-                            depthMetaPre.format != curRes.quarterDepth.format) {
-                            void* activeDev = rtm.GetVulkanDevice();
-                            if (!activeDev) activeDev = g_activeDevice.load(std::memory_order_acquire);
-                            void* physDev = g_activePhysicalDevice.load(std::memory_order_acquire);
-                            CBR_LOG_INFO("Depth format mismatch (scene=%u vs quarterDepth=%u); recreating Vulkan resources & descriptors (F-01).",
-                                         depthMetaPre.format, curRes.quarterDepth.format);
-                            rtm.SetPreferredVulkanDepthFormat(depthMetaPre.format);
-                            if (activeDev && rtm.CreateVulkanResources(activeDev, physDev)) {
-                                ReconstructionPass::Get().ResetLayoutTransitions();
-                                ReconstructionPass::Get().InitializeVulkan(activeDev, physDev);
-                                const auto& newRes = rtm.GetVulkanResources();
-                                ReconstructionPass::Get().UpdateVulkanPingPongDescriptors(
-                                    newRes.quarterColor.view, newRes.quarterDepth.view,
-                                    newRes.historyColor[0].view, newRes.historyDepth[0].view,
-                                    newRes.historyColor[1].view, newRes.historyDepth[1].view,
-                                    newRes.velocity.view,
-                                    newRes.outputColor.view, newRes.outputDepth.view,
-                                    newRes.linearSampler, newRes.pointSampler
-                                );
-                            }
-                        }
-                    }
-
-                    // Transition newly created images out of UNDEFINED and clear history buffers to zero before first copy/dispatch (Item C-03)
-                    ReconstructionPass::Get().EnsureInitialLayoutsTransitioned(commandBuffer);
-
                     const auto& res = rtm.GetVulkanResources();
                     const auto dims = rtm.GetDimensions();
 
                     // Step 1: Copy compatible offscreen scene geometry attachments into quarterColor, quarterDepth, and velocity (Item C-01)
                     bool copiedColor = false;
                     bool copiedDepth = false;
-                    if (gameColorImage) {
-                        const VulkanImageMetadata colorMeta = LookupImageMetadata(gameColorImage);
-                        if (rtm.CanCopyToQuarterColor(colorMeta)) {
-                            if (dims.msaaSamples == 1u && colorMeta.format != 0u && colorMeta.format != 97u) {
-                                // 1x APU mode: hardware blit converts B10G11R11 / R32G32B32A32 -> R16G16B16A16_SFLOAT (C-06).
-                                ReconstructionPass::BlitToImage(
-                                    commandBuffer,
-                                    gameColorImage, res.quarterColor.image,
-                                    dims.quarterWidth, dims.quarterHeight,
-                                    dims.quarterWidth, dims.quarterHeight,
-                                    5 /* SHADER_READ_ONLY_OPTIMAL */,
-                                    colorFinalLayout,
-                                    rtm.GetVulkanImageLayout(res.quarterColor.image),
-                                    0 /* VK_FILTER_NEAREST */
-                                );
-                            } else {
-                                ReconstructionPass::CopyImageRegion(
-                                    commandBuffer,
-                                    gameColorImage, res.quarterColor.image,
-                                    0, 0, 0, 0,
-                                    dims.quarterWidth, dims.quarterHeight,
-                                    colorAspect,
-                                    colorFinalLayout,
-                                    rtm.GetVulkanImageLayout(res.quarterColor.image),
-                                    colorFinalLayout,
-                                    5 /* SHADER_READ_ONLY_OPTIMAL */,
-                                    res.quarterColor.aspectMask
-                                );
-                            }
-                            copiedColor = true;
-                        } else {
-                            static std::atomic<bool> s_warnedColorCopy{ false };
-                            if (!s_warnedColorCopy.exchange(true)) {
-                                CBR_LOG_WARN("vkCmdCopyImage skipped for scene color (%ux%u, samples=%u, fmt=%u, usage=0x%X): incompatible with quarterColor (%ux%u, samples=%u).",
-                                             colorMeta.width, colorMeta.height, colorMeta.samples, colorMeta.format, colorMeta.usage,
-                                             dims.quarterWidth, dims.quarterHeight, dims.msaaSamples);
-                            }
-                        }
-                    }
-                    if (gameDepthImage) {
-                        const VulkanImageMetadata depthMeta = LookupImageMetadata(gameDepthImage);
-                        if (rtm.CanCopyToQuarterDepth(depthMeta)) {
-                            // Enforce aspectMask matches 2u (DEPTH_BIT) so D32_SFLOAT_S8_UINT depth aspect is isolated (VUID-VkImageCopy-aspectMask-00142)
-                            const uint32_t srcDepthAspect = (depthAspect & 2u) ? 2u : depthAspect;
-                            const uint32_t dstDepthAspect = (res.quarterDepth.aspectMask & 2u) ? 2u : res.quarterDepth.aspectMask;
-                            ReconstructionPass::CopyImageRegion(
-                                commandBuffer,
-                                gameDepthImage, res.quarterDepth.image,
-                                0, 0, 0, 0,
-                                dims.quarterWidth, dims.quarterHeight,
-                                srcDepthAspect,
-                                depthFinalLayout,
-                                rtm.GetVulkanImageLayout(res.quarterDepth.image),
-                                depthFinalLayout,
-                                5 /* SHADER_READ_ONLY_OPTIMAL */,
-                                dstDepthAspect
-                            );
-                            copiedDepth = true;
-                        } else {
-                            static std::atomic<bool> s_warnedDepthCopy{ false };
-                            if (!s_warnedDepthCopy.exchange(true)) {
-                                CBR_LOG_WARN("vkCmdCopyImage skipped for scene depth (fmt=%u, samples=%u, usage=0x%X): incompatible with quarterDepth (fmt=%u, samples=%u).",
-                                             depthMeta.format, depthMeta.samples, depthMeta.usage, res.quarterDepth.format, dims.msaaSamples);
-                            }
-                        }
-                    }
-                    if (gameVelocityImage) {
-                        const VulkanImageMetadata velMeta = LookupImageMetadata(gameVelocityImage);
-                        if (rtm.CanCopyToVelocity(velMeta)) {
-                            if (velMeta.format != 0u && velMeta.format != 83u) {
-                                // Hardware blit converts R32G32_SFLOAT / RGBA16F -> R16G16_SFLOAT without raw bit corruption (C-05).
-                                ReconstructionPass::BlitToImage(
-                                    commandBuffer,
-                                    gameVelocityImage, res.velocity.image,
-                                    dims.quarterWidth, dims.quarterHeight,
-                                    dims.quarterWidth, dims.quarterHeight,
-                                    5 /* SHADER_READ_ONLY_OPTIMAL */,
-                                    velocityFinalLayout,
-                                    rtm.GetVulkanImageLayout(res.velocity.image),
-                                    0 /* VK_FILTER_NEAREST */
-                                );
-                            } else {
-                                ReconstructionPass::CopyImageRegion(
-                                    commandBuffer,
-                                    gameVelocityImage, res.velocity.image,
-                                    0, 0, 0, 0,
-                                    dims.quarterWidth, dims.quarterHeight,
-                                    velocityAspect,
-                                    velocityFinalLayout,
-                                    rtm.GetVulkanImageLayout(res.velocity.image),
-                                    velocityFinalLayout,
-                                    5 /* SHADER_READ_ONLY_OPTIMAL */,
-                                    res.velocity.aspectMask
-                                );
-                            }
-                        } else {
-                            static std::atomic<bool> s_warnedVelCopy{ false };
-                            if (!s_warnedVelCopy.exchange(true)) {
-                                CBR_LOG_WARN("vkCmdCopyImage skipped for scene velocity (%ux%u, samples=%u): incompatible with 1x velocity buffer.",
-                                             velMeta.width, velMeta.height, velMeta.samples);
-                            }
-                        }
-                    }
-
-                    // Strict C-01 gate: abort dispatch & blit if essential attachments were not captured
-                    if (!copiedColor || !copiedDepth) {
+                    if (!PrepareAndCopyQuarterInputs(commandBuffer,
+                                                     gameColorImage, colorAspect, colorFinalLayout,
+                                                     gameDepthImage, depthAspect, depthFinalLayout,
+                                                     gameVelocityImage, velocityAspect, velocityFinalLayout,
+                                                     copiedColor, copiedDepth)) {
                         static std::atomic<bool> s_warnedSkipPass{ false };
                         if (!s_warnedSkipPass.exchange(true)) {
                             CBR_LOG_WARN("Skipping CBR reconstruction & blit: required attachments not copied (copiedColor=%d, copiedDepth=%d). Preserving native rendering.",
@@ -2640,6 +2950,70 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                     if (!g_loggedFirstScenePassSuccess.exchange(true, std::memory_order_relaxed)) {
                         CBR_LOG_INFO("First CBR scene pass executed! rp=%p extent=%ux%u draws=%u downscaled=%d blitSafe=%d vel=%d",
                                      activeRp, rw, rh, draws, downscaled ? 1 : 0, blitSafe ? 1 : 0, gameVelocityImage ? 1 : 0);
+                    }
+                }
+            } else if (nativeQuarter && !downscaled && !colorIsSwapchain && draws >= 1u) {
+                if (!gameColorImage && activeFb) {
+                    const ResolvedSceneAttachments fallback = ResolveFramebufferAttachments(activeFb, activeRp);
+                    gameColorImage = fallback.colorImage;
+                    gameResolveColorImage = fallback.resolveColorImage;
+                    gameDepthImage = fallback.depthImage;
+                    gameVelocityImage = fallback.velocityImage;
+                    colorAspect = fallback.colorAspect;
+                    depthAspect = fallback.depthAspect;
+                    velocityAspect = fallback.velocityAspect;
+                    colorFinalLayout = fallback.colorFinalLayout;
+                    resolveFinalLayout = fallback.resolveFinalLayout;
+                    depthFinalLayout = fallback.depthFinalLayout;
+                    velocityFinalLayout = fallback.velocityFinalLayout;
+                    colorIsSwapchain = fallback.colorIsSwapchain;
+                }
+                if (!colorIsSwapchain) {
+                    void* effectiveColor = gameResolveColorImage ? gameResolveColorImage : gameColorImage;
+                    const uint32_t effectiveColorLayout = gameResolveColorImage ? resolveFinalLayout : colorFinalLayout;
+                    const VulkanImageMetadata cMeta = LookupImageMetadata(effectiveColor);
+                    const VulkanImageMetadata dMeta = LookupImageMetadata(gameDepthImage);
+                    const VulkanImageMetadata vMeta = LookupImageMetadata(gameVelocityImage);
+
+                    const bool isHdrScenePass = (effectiveColor != nullptr) && (gameDepthImage != nullptr) &&
+                                                IsHdrColorFormat(static_cast<int32_t>(cMeta.format)) &&
+                                                (cMeta.samples <= 1u);
+                    void* velCandidate = nullptr;
+                    uint32_t velCandAspect = velocityAspect;
+                    uint32_t velCandLayout = velocityFinalLayout;
+                    if (gameVelocityImage && IsVelocityCandidateFormat(static_cast<int32_t>(vMeta.format)) && vMeta.samples <= 1u) {
+                        velCandidate = gameVelocityImage;
+                    } else if (effectiveColor && IsVelocityCandidateFormat(static_cast<int32_t>(cMeta.format)) && cMeta.samples <= 1u) {
+                        velCandidate = effectiveColor;
+                        velCandAspect = colorAspect;
+                        velCandLayout = effectiveColorLayout;
+                    }
+
+                    if (isHdrScenePass || velCandidate) {
+                        const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+                        std::lock_guard<std::mutex> lock(g_nativeQuarterMutex);
+                        if (g_nativeQuarterFrame.frameIndex != curFrame) {
+                            g_nativeQuarterFrame = {};
+                            g_nativeQuarterFrame.frameIndex = curFrame;
+                        }
+                        if (!g_nativeQuarterFrame.consumed) {
+                            if (isHdrScenePass) {
+                                g_nativeQuarterFrame.colorImage = effectiveColor;
+                                g_nativeQuarterFrame.depthImage = gameDepthImage;
+                                g_nativeQuarterFrame.colorAspect = colorAspect;
+                                g_nativeQuarterFrame.depthAspect = depthAspect;
+                                g_nativeQuarterFrame.colorFinalLayout = effectiveColorLayout;
+                                g_nativeQuarterFrame.depthFinalLayout = depthFinalLayout;
+                                g_nativeQuarterFrame.colorFormat = cMeta.format;
+                                g_nativeQuarterFrame.depthFormat = dMeta.format;
+                                g_nativeQuarterFrame.hasScenePass = true;
+                            }
+                            if (velCandidate) {
+                                g_nativeQuarterFrame.velocityImage = velCandidate;
+                                g_nativeQuarterFrame.velocityAspect = velCandAspect;
+                                g_nativeQuarterFrame.velocityFinalLayout = velCandLayout;
+                            }
+                        }
                     }
                 }
             }
