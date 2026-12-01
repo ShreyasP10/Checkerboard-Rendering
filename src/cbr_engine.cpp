@@ -271,6 +271,9 @@ void CBREngine::OnPostPresent(void* presentTarget) {
 
     if (m_mainPresentTarget.load() == presentTarget) {
         const uint32_t currentFrame = m_frameIndex.fetch_add(1);
+        if (m_lastDispatchedFrame.load(std::memory_order_acquire) != currentFrame) {
+            m_lastReconDurationMs.store(0.0f, std::memory_order_release);
+        }
 
         // Section 4: Periodic late-loaded anti-cheat & online security check (every 300 frames, ~5s at 60 FPS)
         if ((currentFrame % 300u) == 0u && m_enabled.load()) {
