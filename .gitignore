@@ -37,6 +37,7 @@ cbr.log
 cbr_debug.txt
 imgui.ini
 *.bak
+SYSTEM_AND_GAME_STATS.md
 
 # Temporary / OS
 .DS_Store

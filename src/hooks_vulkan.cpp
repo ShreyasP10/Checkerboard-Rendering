@@ -1,5 +1,7 @@
 #include "cbr/hooks.h"
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <mutex>
@@ -47,6 +49,10 @@ typedef void  (*PFN_vkCmdSetViewport)(void* commandBuffer, uint32_t firstViewpor
 typedef void  (*PFN_vkCmdSetScissor)(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const MinimalVkRect2D* pScissors);
 typedef void  (*PFN_vkCmdBeginRenderPass)(void* commandBuffer, const void* pRenderPassBegin, uint32_t contents);
 typedef void  (*PFN_vkCmdEndRenderPass)(void* commandBuffer);
+typedef void  (*PFN_vkCmdBeginRenderPass2)(void* commandBuffer, const void* pRenderPassBegin, const void* pSubpassBeginInfo);
+typedef void  (*PFN_vkCmdEndRenderPass2)(void* commandBuffer, const void* pSubpassEndInfo);
+typedef void  (*PFN_vkCmdSetViewportWithCount)(void* commandBuffer, uint32_t viewportCount, const MinimalVkViewport* pViewports);
+typedef void  (*PFN_vkCmdSetScissorWithCount)(void* commandBuffer, uint32_t scissorCount, const MinimalVkRect2D* pScissors);
 typedef void  (*PFN_vkCmdSetSampleLocationsEXT)(void* commandBuffer, const MinimalVkSampleLocationsInfoEXT* pSampleLocationsInfo);
 typedef int   (*PFN_vkGetSwapchainImagesKHR)(void* device, void* swapchain, uint32_t* pSwapchainImageCount, void** pSwapchainImages);
 struct MinimalVkAcquireNextImageInfoKHR {
@@ -65,7 +71,11 @@ typedef int   (*PFN_vkAcquireNextImageKHR)(void* device, void* swapchain, uint64
 typedef int   (*PFN_vkAcquireNextImage2KHR)(void* device, const MinimalVkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex);
 typedef void  (*PFN_vkCmdDraw)(void* commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
 typedef void  (*PFN_vkCmdDrawIndexed)(void* commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance);
+typedef void  (*PFN_vkCmdDrawIndirect)(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride);
+typedef void  (*PFN_vkCmdDrawIndexedIndirect)(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride);
+typedef void  (*PFN_vkCmdDrawIndirectCount)(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride);
 typedef int   (*PFN_vkCreateDevice)(void* physicalDevice, const void* pCreateInfo, const void* pAllocator, void** pDevice);
+typedef void  (*PFN_vkDestroyDevice)(void* device, const void* pAllocator);
 typedef void  (*PFN_vkDestroySwapchainKHR)(void* device, void* swapchain, const void* pAllocator);
 typedef int   (*PFN_vkCreateSampler)(void* device, const MinimalVkSamplerCreateInfo* pCreateInfo, const void* pAllocator, void* pSampler);
 typedef int   (*PFN_vkCreateImage)(void* device, const MinimalVkImageCreateInfo* pCreateInfo, const void* pAllocator, void** pImage);
@@ -90,15 +100,34 @@ PFN_vkQueuePresentKHR                       g_Original_vkQueuePresentKHR = nullp
 PFN_vkCreateSwapchainKHR                    g_Original_vkCreateSwapchainKHR = nullptr;
 PFN_vkDestroySwapchainKHR                   g_Original_vkDestroySwapchainKHR = nullptr;
 PFN_vkCreateDevice                          g_Original_vkCreateDevice = nullptr;
+PFN_vkDestroyDevice                         g_Original_vkDestroyDevice = nullptr;
 PFN_vkGetSwapchainImagesKHR                 g_Original_vkGetSwapchainImagesKHR = nullptr;
 PFN_vkAcquireNextImageKHR                   g_Original_vkAcquireNextImageKHR = nullptr;
 PFN_vkAcquireNextImage2KHR                  g_Original_vkAcquireNextImage2KHR = nullptr;
 PFN_vkCmdSetViewport                        g_Original_vkCmdSetViewport = nullptr;
 PFN_vkCmdSetScissor                         g_Original_vkCmdSetScissor = nullptr;
+PFN_vkCmdSetViewportWithCount               g_Original_vkCmdSetViewportWithCount = nullptr;
+PFN_vkCmdSetViewportWithCount               g_Original_vkCmdSetViewportWithCountEXT = nullptr;
+PFN_vkCmdSetScissorWithCount                g_Original_vkCmdSetScissorWithCount = nullptr;
+PFN_vkCmdSetScissorWithCount                g_Original_vkCmdSetScissorWithCountEXT = nullptr;
 PFN_vkCmdBeginRenderPass                    g_Original_vkCmdBeginRenderPass = nullptr;
 PFN_vkCmdEndRenderPass                      g_Original_vkCmdEndRenderPass = nullptr;
+PFN_vkCmdBeginRenderPass2                   g_Original_vkCmdBeginRenderPass2 = nullptr;
+PFN_vkCmdEndRenderPass2                     g_Original_vkCmdEndRenderPass2 = nullptr;
+PFN_vkCmdBeginRenderPass2                   g_Original_vkCmdBeginRenderPass2KHR = nullptr;
+PFN_vkCmdEndRenderPass2                     g_Original_vkCmdEndRenderPass2KHR = nullptr;
+PFN_vkCmdBeginRendering                     g_Original_vkCmdBeginRendering = nullptr;
+PFN_vkCmdEndRendering                       g_Original_vkCmdEndRendering = nullptr;
+PFN_vkCmdBeginRendering                     g_Original_vkCmdBeginRenderingKHR = nullptr;
+PFN_vkCmdEndRendering                       g_Original_vkCmdEndRenderingKHR = nullptr;
 PFN_vkCmdDraw                               g_Original_vkCmdDraw = nullptr;
 PFN_vkCmdDrawIndexed                        g_Original_vkCmdDrawIndexed = nullptr;
+PFN_vkCmdDrawIndirect                       g_Original_vkCmdDrawIndirect = nullptr;
+PFN_vkCmdDrawIndexedIndirect                g_Original_vkCmdDrawIndexedIndirect = nullptr;
+PFN_vkCmdDrawIndirectCount                  g_Original_vkCmdDrawIndirectCount = nullptr;
+PFN_vkCmdDrawIndirectCount                  g_Original_vkCmdDrawIndexedIndirectCount = nullptr;
+PFN_vkCmdDrawIndirectCount                  g_Original_vkCmdDrawIndirectCountKHR = nullptr;
+PFN_vkCmdDrawIndirectCount                  g_Original_vkCmdDrawIndexedIndirectCountKHR = nullptr;
 PFN_vkCmdSetSampleLocationsEXT              g_Original_vkCmdSetSampleLocationsEXT = nullptr;
 PFN_vkCreateSampler                         g_Original_vkCreateSampler = nullptr;
 PFN_vkCreateImage                           g_Original_vkCreateImage = nullptr;
@@ -118,21 +147,49 @@ PFN_vkCmdResolveImage                       g_Original_vkCmdResolveImage = nullp
 static std::atomic<void*>                   g_pendingResolveColorImage{ nullptr };
 
 std::mutex         g_vkHookMutex;
+std::mutex         g_vkProcResolveMutex;
 std::vector<void*> g_HookedVulkanTargets;
+static std::atomic<void*> g_activeDevice{ nullptr };
+
+void* ResolveRawVkDeviceProc(void* device, const char* pName) {
+    if (g_Original_vkGetDeviceProcAddr && device && pName) {
+        return g_Original_vkGetDeviceProcAddr(device, pName);
+    }
+    return nullptr;
+}
 
 void* Hooked_vkGetDeviceProcAddr(void* device, const char* pName);
 void* Hooked_vkGetInstanceProcAddr(void* instance, const char* pName);
 int   Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const void* pAllocator, void** pDevice);
+void  Hooked_vkDestroyDevice(void* device, const void* pAllocator);
 void  Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAllocator);
 int   Hooked_vkGetSwapchainImagesKHR(void* device, void* swapchain, uint32_t* pSwapchainImageCount, void** pSwapchainImages);
 int   Hooked_vkAcquireNextImageKHR(void* device, void* swapchain, uint64_t timeout, void* semaphore, void* fence, uint32_t* pImageIndex);
 int   Hooked_vkAcquireNextImage2KHR(void* device, const MinimalVkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex);
 void  Hooked_vkCmdSetViewport(void* commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const MinimalVkViewport* pViewports);
 void  Hooked_vkCmdSetScissor(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const MinimalVkRect2D* pScissors);
+void  Hooked_vkCmdSetViewportWithCount(void* commandBuffer, uint32_t viewportCount, const MinimalVkViewport* pViewports);
+void  Hooked_vkCmdSetViewportWithCountEXT(void* commandBuffer, uint32_t viewportCount, const MinimalVkViewport* pViewports);
+void  Hooked_vkCmdSetScissorWithCount(void* commandBuffer, uint32_t scissorCount, const MinimalVkRect2D* pScissors);
+void  Hooked_vkCmdSetScissorWithCountEXT(void* commandBuffer, uint32_t scissorCount, const MinimalVkRect2D* pScissors);
 void  Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBegin, uint32_t contents);
 void  Hooked_vkCmdEndRenderPass(void* commandBuffer);
+void  Hooked_vkCmdBeginRenderPass2(void* commandBuffer, const void* pRenderPassBegin, const void* pSubpassBeginInfo);
+void  Hooked_vkCmdEndRenderPass2(void* commandBuffer, const void* pSubpassEndInfo);
+void  Hooked_vkCmdBeginRenderPass2KHR(void* commandBuffer, const void* pRenderPassBegin, const void* pSubpassBeginInfo);
+void  Hooked_vkCmdEndRenderPass2KHR(void* commandBuffer, const void* pSubpassEndInfo);
+void  Hooked_vkCmdBeginRendering(void* commandBuffer, const void* pRenderingInfo);
+void  Hooked_vkCmdEndRendering(void* commandBuffer);
+void  Hooked_vkCmdBeginRenderingKHR(void* commandBuffer, const void* pRenderingInfo);
+void  Hooked_vkCmdEndRenderingKHR(void* commandBuffer);
 void  Hooked_vkCmdDraw(void* commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
 void  Hooked_vkCmdDrawIndexed(void* commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance);
+void  Hooked_vkCmdDrawIndirect(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride);
+void  Hooked_vkCmdDrawIndexedIndirect(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride);
+void  Hooked_vkCmdDrawIndirectCount(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride);
+void  Hooked_vkCmdDrawIndexedIndirectCount(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride);
+void  Hooked_vkCmdDrawIndirectCountKHR(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride);
+void  Hooked_vkCmdDrawIndexedIndirectCountKHR(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride);
 void  Hooked_vkCmdSetSampleLocationsEXT(void* commandBuffer, const MinimalVkSampleLocationsInfoEXT* pSampleLocationsInfo);
 int   Hooked_vkCreateSampler(void* device, const MinimalVkSamplerCreateInfo* pCreateInfo, const void* pAllocator, void* pSampler);
 int   Hooked_vkCreateImage(void* device, const MinimalVkImageCreateInfo* pCreateInfo, const void* pAllocator, void** pImage);
@@ -296,6 +353,28 @@ static_assert(offsetof(MinimalVkImageCreateInfo, extent) == (sizeof(void*) == 8 
 static_assert(offsetof(MinimalVkImageCreateInfo, samples) == (sizeof(void*) == 8 ? 48 : 40), "ABI drift: samples offset");
 static_assert(offsetof(MinimalVkImageCreateInfo, usage) == (sizeof(void*) == 8 ? 56 : 48), "ABI drift: usage offset");
 
+struct MinimalVkFullImageCreateInfo {
+    uint32_t          sType;
+    const void*       pNext;
+    uint32_t          flags;
+    uint32_t          imageType;
+    uint32_t          format;
+    MinimalVkExtent3D extent;
+    uint32_t          mipLevels;
+    uint32_t          arrayLayers;
+    uint32_t          samples;
+    uint32_t          tiling;
+    uint32_t          usage;
+    uint32_t          sharingMode;
+    uint32_t          queueFamilyIndexCount;
+    const uint32_t*   pQueueFamilyIndices;
+    uint32_t          initialLayout;
+};
+#if defined(_WIN64) || defined(__x86_64__) || defined(_M_X64)
+static_assert(offsetof(MinimalVkFullImageCreateInfo, initialLayout) == 80, "ABI drift: initialLayout offset");
+static_assert(sizeof(MinimalVkFullImageCreateInfo) == 88, "VkImageCreateInfo size mismatch");
+#endif
+
 struct MinimalVkSubresourceRange {
     uint32_t aspectMask;
     uint32_t baseMipLevel;
@@ -381,7 +460,45 @@ struct MinimalVkRenderPassAttachmentBeginInfo {
     const void* const* pAttachments;
 };
 
+union MinimalVkClearValue {
+    float    float32[4];
+    int32_t  int32[4];
+    uint32_t uint32[4];
+};
+
+struct MinimalVkRenderingAttachmentInfo {
+    uint32_t            sType;
+    const void*         pNext;
+    void*               imageView;
+    uint32_t            imageLayout;
+    uint32_t            resolveMode;
+    void*               resolveImageView;
+    uint32_t            resolveImageLayout;
+    uint32_t            loadOp;
+    uint32_t            storeOp;
+    MinimalVkClearValue clearValue;
+};
+
+struct MinimalVkRenderingInfo {
+    uint32_t                              sType;
+    const void*                           pNext;
+    uint32_t                              flags;
+    MinimalVkRect2D                       renderArea;
+    uint32_t                              layerCount;
+    uint32_t                              viewMask;
+    uint32_t                              colorAttachmentCount;
+    const MinimalVkRenderingAttachmentInfo* pColorAttachments;
+    const MinimalVkRenderingAttachmentInfo* pDepthAttachment;
+    const MinimalVkRenderingAttachmentInfo* pStencilAttachment;
+};
+
 #if defined(_WIN64) || defined(__x86_64__) || defined(_M_X64)
+static_assert(sizeof(MinimalVkAttachmentDescription2) == 56, "VkAttachmentDescription2 size mismatch");
+static_assert(sizeof(MinimalVkRenderingAttachmentInfo) == 72, "VkRenderingAttachmentInfo size mismatch");
+static_assert(sizeof(MinimalVkRenderingInfo) == 72, "VkRenderingInfo size mismatch");
+static_assert(offsetof(MinimalVkRenderingInfo, renderArea) == 20, "ABI drift: VkRenderingInfo::renderArea");
+static_assert(offsetof(MinimalVkRenderingInfo, pColorAttachments) == 48, "ABI drift: VkRenderingInfo::pColorAttachments");
+static_assert(offsetof(MinimalVkRenderingInfo, pDepthAttachment) == 56, "ABI drift: VkRenderingInfo::pDepthAttachment");
 static_assert(offsetof(MinimalVkFramebufferCreateInfo, sType) == 0, "ABI drift");
 static_assert(offsetof(MinimalVkFramebufferCreateInfo, attachmentCount) == 32, "ABI drift: attachmentCount offset");
 static_assert(offsetof(MinimalVkFramebufferCreateInfo, pAttachments) == 40, "ABI drift: pAttachments offset");
@@ -692,13 +809,28 @@ struct PassSlot {
     std::atomic<bool>     isCandidateActive{ false }; // Per-command-buffer candidate flag (H-03)
     std::atomic<bool>     hasSavedViewport{ false }; // pendingFullViewport deferred rewrite for candidate pass (P-03)
     std::atomic<bool>     hasSavedScissor{ false };
+    std::atomic<bool>     hasIndirectCountDraws{ false };
     MinimalVkViewport     savedViewport{};
     MinimalVkRect2D       savedScissor{};
 };
 
-constexpr size_t kMaxTrackedPassSlots = 64;
+constexpr size_t kMaxTrackedPassSlots = 256;
 static PassSlot g_passSlots[kMaxTrackedPassSlots];
 static std::atomic<void*> g_verifiedSceneRenderPass{ nullptr };
+static std::atomic<bool>  g_loggedFirstScenePassSuccess{ false };
+
+inline void ResetAllPassSlots() {
+    for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
+        g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
+        g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
+        g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
+        g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
+        g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
+        g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
+        g_passSlots[i].hasSavedScissor.store(false, std::memory_order_relaxed);
+        g_passSlots[i].hasIndirectCountDraws.store(false, std::memory_order_relaxed);
+    }
+}
 
 inline PassSlot* GetOrCreatePassSlot(void* cmdBuffer) {
     if (!cmdBuffer) return nullptr;
@@ -760,11 +892,20 @@ inline bool CanDownscaleCommandBuffer(void* commandBuffer) {
     return true;
 }
 
-inline void IncrementDrawCount(void* cmdBuffer) {
+inline void IncrementDrawCount(void* cmdBuffer, uint32_t count = 1u) {
     // Per-command-buffer candidate check (H-03): safe for multi-threaded recording and static viewports
+    if (count == 0u) return;
     PassSlot* slot = FindPassSlot(cmdBuffer);
     if (slot && slot->isCandidateActive.load(std::memory_order_relaxed)) {
-        slot->drawCount.fetch_add(1, std::memory_order_relaxed);
+        slot->drawCount.fetch_add(count, std::memory_order_relaxed);
+    }
+}
+
+inline void MarkIndirectCountDraw(void* cmdBuffer) {
+    PassSlot* slot = FindPassSlot(cmdBuffer);
+    if (slot && slot->isCandidateActive.load(std::memory_order_relaxed)) {
+        slot->hasIndirectCountDraws.store(true, std::memory_order_relaxed);
+        slot->drawCount.fetch_add(1u, std::memory_order_relaxed);
     }
 }
 
@@ -773,6 +914,7 @@ int Hooked_vkQueuePresentKHR(void* queue, const void* pPresentInfo) {
         return kVkErrorInitializationFailed;
     }
 
+    static std::atomic<bool> s_loggedFirstPresent{ false };
     g_pendingResolveColorImage.store(nullptr, std::memory_order_relaxed);
 
     void* presentTarget = queue;
@@ -794,6 +936,9 @@ int Hooked_vkQueuePresentKHR(void* queue, const void* pPresentInfo) {
                 g_activeImageIndex.store(idx);
             }
         }
+    }
+    if (!s_loggedFirstPresent.exchange(true, std::memory_order_relaxed)) {
+        CBR_LOG_INFO("First vkQueuePresentKHR intercepted (queue=%p, target=%p).", queue, presentTarget);
     }
 
     // Exceptions must never propagate into the game's render thread.
@@ -834,20 +979,28 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
             }
         }
         try {
+            if (device) {
+                g_activeDevice.store(device, std::memory_order_release);
+            }
             CBREngine::Get().OnSwapchainRecreated(w, h);
             void* physDev = g_activePhysicalDevice.load();
-            RenderTargetManager::Get().CreateVulkanResources(device, physDev);
+            const bool rtmOk = RenderTargetManager::Get().CreateVulkanResources(device, physDev);
             ReconstructionPass::Get().ResetLayoutTransitions();
-            ReconstructionPass::Get().InitializeVulkan(device, physDev);
-            const auto& res = RenderTargetManager::Get().GetVulkanResources();
-            ReconstructionPass::Get().UpdateVulkanPingPongDescriptors(
-                res.quarterColor.view, res.quarterDepth.view,
-                res.historyColor[0].view, res.historyDepth[0].view,
-                res.historyColor[1].view, res.historyDepth[1].view,
-                res.velocity.view,
-                res.outputColor.view, res.outputDepth.view,
-                res.linearSampler, res.pointSampler
-            );
+            const bool rpOk = ReconstructionPass::Get().InitializeVulkan(device, physDev);
+            bool descOk = false;
+            if (rtmOk && rpOk) {
+                const auto& res = RenderTargetManager::Get().GetVulkanResources();
+                descOk = ReconstructionPass::Get().UpdateVulkanPingPongDescriptors(
+                    res.quarterColor.view, res.quarterDepth.view,
+                    res.historyColor[0].view, res.historyDepth[0].view,
+                    res.historyColor[1].view, res.historyDepth[1].view,
+                    res.velocity.view,
+                    res.outputColor.view, res.outputDepth.view,
+                    res.linearSampler, res.pointSampler
+                );
+            }
+            CBR_LOG_INFO("Swapchain %ux%u initialized: RTM=%d, Pipeline=%d, Descriptors=%d (device=%p, physDev=%p).",
+                         w, h, rtmOk ? 1 : 0, rpOk ? 1 : 0, descOk ? 1 : 0, device, physDev);
         } catch (...) {}
     }
     return result;
@@ -869,17 +1022,33 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
         g_framebuffers.clear();
         g_renderPasses.clear();
     }
-    for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
-        g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
-        g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
-        g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
-        g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
-        g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
-        g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
-        g_passSlots[i].hasSavedScissor.store(false, std::memory_order_relaxed);
-    }
+    ResetAllPassSlots();
     g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
-    return g_Original_vkCreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
+    g_loggedFirstScenePassSuccess.store(false, std::memory_order_relaxed);
+    const int res = g_Original_vkCreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
+    if (res == 0 && pDevice && *pDevice) {
+        g_activeDevice.store(*pDevice, std::memory_order_release);
+        CBR_LOG_INFO("vkCreateDevice succeeded: device=%p (physDev=%p).", *pDevice, physicalDevice);
+    }
+    return res;
+}
+
+void Hooked_vkDestroyDevice(void* device, const void* pAllocator) {
+    if (device) {
+        if (device == g_activeDevice.load(std::memory_order_acquire)) {
+            g_activeDevice.store(nullptr, std::memory_order_release);
+        }
+        if (device == RenderTargetManager::Get().GetVulkanDevice()) {
+            ReconstructionPass::Get().Shutdown();
+            RenderTargetManager::Get().DestroyVulkanResources();
+        }
+        g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
+        ResetAllPassSlots();
+        CBR_LOG_INFO("vkDestroyDevice intercepted for device %p.", device);
+    }
+    if (g_Original_vkDestroyDevice) {
+        g_Original_vkDestroyDevice(device, pAllocator);
+    }
 }
 
 void Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAllocator) {
@@ -904,15 +1073,7 @@ void Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAl
             g_renderPasses.clear();
         }
         // Item M-08: Reset pass slot tracking metadata on swapchain destruction
-        for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
-            g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
-            g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
-            g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
-            g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
-            g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
-            g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
-            g_passSlots[i].hasSavedScissor.store(false, std::memory_order_relaxed);
-        }
+        ResetAllPassSlots();
         CBR_LOG_INFO("Vulkan swapchain %p destroyed; resources purged from tracking map.", swapchain);
     }
     if (g_Original_vkDestroySwapchainKHR) {
@@ -969,23 +1130,72 @@ int Hooked_vkCreateImage(void* device, const MinimalVkImageCreateInfo* pCreateIn
     if (!g_Original_vkCreateImage) {
         return kVkErrorInitializationFailed;
     }
-    const int result = g_Original_vkCreateImage(device, pCreateInfo, pAllocator, pImage);
-    if (result == 0 && pImage && *pImage && pCreateInfo) {
-        uint32_t sType = 0;
+
+    uint32_t sType = 0;
+    constexpr uint32_t kVkStructureTypeImageCreateInfo = 14u;
+    if (pCreateInfo) {
         std::memcpy(&sType, pCreateInfo, sizeof(sType));
-        constexpr uint32_t kVkStructureTypeImageCreateInfo = 14;
-        if (sType == kVkStructureTypeImageCreateInfo) {
-            MinimalVkImageCreateInfo info{};
-            std::memcpy(&info, pCreateInfo, sizeof(info));
-            VulkanImageMetadata meta{};
-            meta.width = info.extent.width;
-            meta.height = info.extent.height;
-            meta.format = info.format;
-            meta.samples = info.samples;
-            meta.usage = info.usage;
-            std::lock_guard<std::mutex> lock(g_attachmentMutex);
-            g_images[*pImage] = meta;
+    }
+
+    MinimalVkFullImageCreateInfo augmentedInfo{};
+    bool usedAugmented = false;
+    bool calledOrig = false;
+    int result = -1;
+
+    if (pCreateInfo && sType == kVkStructureTypeImageCreateInfo) {
+        std::memcpy(&augmentedInfo, pCreateInfo, sizeof(augmentedInfo));
+        constexpr uint32_t kVkImageUsageTransferSrcBit = 0x00000001u;
+        constexpr uint32_t kVkImageUsageTransferDstBit = 0x00000002u;
+        constexpr uint32_t kVkImageUsageColorAttBit = 0x00000010u;
+        constexpr uint32_t kVkImageUsageDepthAttBit = 0x00000020u;
+        constexpr uint32_t kVkImageUsageTransientBit = 0x00000040u;
+
+        uint32_t extraUsage = 0u;
+        if (augmentedInfo.imageType == 1u && augmentedInfo.tiling == 0u &&
+            (augmentedInfo.usage & kVkImageUsageTransientBit) == 0u &&
+            augmentedInfo.extent.width >= 64u && augmentedInfo.extent.height >= 64u) {
+            if ((augmentedInfo.usage & kVkImageUsageColorAttBit) != 0u) {
+                extraUsage |= (kVkImageUsageTransferSrcBit | kVkImageUsageTransferDstBit);
+            }
+            if ((augmentedInfo.usage & kVkImageUsageDepthAttBit) != 0u) {
+                extraUsage |= kVkImageUsageTransferSrcBit;
+            }
         }
+        if ((extraUsage & ~augmentedInfo.usage) != 0u) {
+            augmentedInfo.usage |= extraUsage;
+            usedAugmented = true;
+            calledOrig = true;
+            result = g_Original_vkCreateImage(
+                device,
+                reinterpret_cast<const MinimalVkImageCreateInfo*>(&augmentedInfo),
+                pAllocator,
+                pImage);
+            if (result != 0) {
+                usedAugmented = false;
+                result = g_Original_vkCreateImage(device, pCreateInfo, pAllocator, pImage);
+            }
+        }
+    }
+
+    if (!calledOrig) {
+        result = g_Original_vkCreateImage(device, pCreateInfo, pAllocator, pImage);
+    }
+
+    if (result == 0 && pImage && *pImage && pCreateInfo && sType == kVkStructureTypeImageCreateInfo) {
+        MinimalVkImageCreateInfo info{};
+        if (usedAugmented) {
+            std::memcpy(&info, &augmentedInfo, sizeof(info));
+        } else {
+            std::memcpy(&info, pCreateInfo, sizeof(info));
+        }
+        VulkanImageMetadata meta{};
+        meta.width = info.extent.width;
+        meta.height = info.extent.height;
+        meta.format = info.format;
+        meta.samples = info.samples;
+        meta.usage = info.usage;
+        std::lock_guard<std::mutex> lock(g_attachmentMutex);
+        g_images[*pImage] = meta;
     }
     return result;
 }
@@ -1068,6 +1278,25 @@ void Hooked_vkDestroyFramebuffer(void* device, void* framebuffer, const void* pA
     }
 }
 
+inline bool IsAcceptedDepthFinalLayout(uint32_t finalLayout) {
+    return finalLayout == 1u /* GENERAL */ ||
+           finalLayout == 3u /* DEPTH_STENCIL_ATTACHMENT_OPTIMAL */ ||
+           finalLayout == 4u /* DEPTH_STENCIL_READ_ONLY_OPTIMAL */ ||
+           finalLayout == 5u /* SHADER_READ_ONLY_OPTIMAL */ ||
+           finalLayout == 1000117000u /* DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL */ ||
+           finalLayout == 1000117001u /* DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL */ ||
+           finalLayout == 1000241000u /* DEPTH_READ_ONLY_OPTIMAL */ ||
+           finalLayout == 1000241001u /* DEPTH_ATTACHMENT_OPTIMAL */ ||
+           finalLayout == 1000314000u /* ATTACHMENT_OPTIMAL */ ||
+           finalLayout == 1000314001u /* READ_ONLY_OPTIMAL */;
+}
+
+inline bool IsHdrColorFormat(int32_t fmt) {
+    return fmt == 97  /* R16G16B16A16_SFLOAT */ ||
+           fmt == 122 /* B10G11R11_UFLOAT_PACK32 */ ||
+           fmt == 109 /* R32G32B32A32_SFLOAT */;
+}
+
 inline void RecordTrackedRenderPass(void* rpHandle, const std::vector<TrackedRenderPassAttachment>& atts) {
     TrackedRenderPass rp{};
     rp.attachments = atts;
@@ -1077,19 +1306,25 @@ inline void RecordTrackedRenderPass(void* rpHandle, const std::vector<TrackedRen
     bool hasVelocityFmt = false;
     bool depthFinalLayoutValid = false;
     uint32_t colorCount = 0;
+    int32_t depthFmt = 0;
+    uint32_t depthLayout = 0;
+    int32_t firstColorFmt = 0;
     for (const auto& att : rp.attachments) {
         if (RenderTargetManager::IsVulkanDepthFormat(att.format)) {
             hasDepth = true;
-            // Accepted depth final layouts (H-02): DEPTH_STENCIL_ATTACHMENT_OPTIMAL (3),
-            // DEPTH_STENCIL_READ_ONLY_OPTIMAL (4), SHADER_READ_ONLY_OPTIMAL (5), or DEPTH_READ_ONLY_OPTIMAL (1000241000)
-            if (att.finalLayout == 3u || att.finalLayout == 4u || att.finalLayout == 5u || att.finalLayout == 1000241000u) {
+            if (depthFmt == 0) {
+                depthFmt = att.format;
+                depthLayout = att.finalLayout;
+            }
+            if (IsAcceptedDepthFinalLayout(att.finalLayout)) {
                 depthFinalLayoutValid = true;
             }
         } else {
             ++colorCount;
-            if (att.format == 97 /* R16G16B16A16_SFLOAT */ ||
-                att.format == 122 /* B10G11R11_UFLOAT_PACK32 */ ||
-                att.format == 109 /* R32G32B32A32_SFLOAT */) {
+            if (firstColorFmt == 0) {
+                firstColorFmt = att.format;
+            }
+            if (IsHdrColorFormat(att.format)) {
                 hasHdrColor = true;
             }
             if (IsVelocityCandidateFormat(att.format)) {
@@ -1110,10 +1345,19 @@ inline void RecordTrackedRenderPass(void* rpHandle, const std::vector<TrackedRen
     }
     if (rp.isCandidateGeometryPass) {
         for (const auto& att : rp.attachments) {
-            if (att.format == 126 || att.format == 130) {
+            if (att.format == 124 || att.format == 126 || att.format == 129 || att.format == 130) {
                 RenderTargetManager::Get().SetPreferredVulkanDepthFormat(static_cast<uint32_t>(att.format));
                 break;
             }
+        }
+    }
+    if (rp.isCandidateGeometryPass || (hasDepth && colorCount > 0)) {
+        static std::atomic<uint32_t> s_rpLogCount{ 0 };
+        if (s_rpLogCount.fetch_add(1, std::memory_order_relaxed) < 32u) {
+            CBR_LOG_INFO("Tracked VkRenderPass %p: candidate=%d hdr=%d depth=%d(fmt=%d,layout=%u) colors=%u(firstFmt=%d) msaa2x=%d vel=%d",
+                         rpHandle, rp.isCandidateGeometryPass ? 1 : 0, hasHdrColor ? 1 : 0,
+                         hasDepth ? 1 : 0, depthFmt, depthLayout, colorCount, firstColorFmt,
+                         hasMsaa2x ? 1 : 0, hasVelocityFmt ? 1 : 0);
         }
     }
     std::lock_guard<std::mutex> lock(g_attachmentMutex);
@@ -1264,137 +1508,321 @@ void Hooked_vkGetPhysicalDeviceMemoryProperties(void* physicalDevice, void* pMem
     }
 }
 
-void Hooked_vkCmdSetViewport(void* commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const MinimalVkViewport* pViewports) {
-    if (!g_Original_vkCmdSetViewport) return;
+inline uint32_t SafeViewportExtentU32(float val) {
+    if (!std::isfinite(val)) return 0u;
+    const float absVal = std::fabs(val);
+    if (absVal >= static_cast<float>(0x7FFFFFFFu)) return 0u;
+    return static_cast<uint32_t>(absVal);
+}
 
-    if (!pViewports || viewportCount == 0 || !CBREngine::Get().IsEnabled()) {
+inline float ComputeStrategyJitterOrSampleLoc(void* commandBuffer) {
+    const auto config = CBREngine::Get().GetCachedFrameConfig();
+    const uint32_t currentFrame = CBREngine::Get().GetCurrentFrameIndex();
+    if (config.samplingStrategy == SamplingStrategy::StrategyA) {
+        if (config.jitterDirection != 0) {
+            PatternScanner::UpdateCameraJitter(currentFrame, true);
+        }
+        if (config.jitterDirection != 0 && PatternScanner::GetCameraProjectionMatrix() == nullptr) {
+            return JitterManager::Get().GetQuarterViewportShiftX(currentFrame);
+        }
+    } else if (config.samplingStrategy == SamplingStrategy::StrategyB) {
+        if (g_Original_vkCmdSetSampleLocationsEXT) {
+            MinimalVkSampleLocationsInfoEXT sampleInfo{};
+            MinimalVkSampleLocationEXT sampleLocs[2]{};
+            ConfigureCheckerboardSampleLocations(currentFrame, sampleInfo, sampleLocs);
+            g_Original_vkCmdSetSampleLocationsEXT(commandBuffer, &sampleInfo);
+        }
+    }
+    return 0.0f;
+}
+
+inline MinimalVkViewport BuildQuarterViewport(const MinimalVkViewport& orig, const TargetDimensions& dims, float shiftX) {
+    MinimalVkViewport redirected = orig;
+    redirected.width = static_cast<float>(dims.quarterWidth);
+    if (orig.height < 0.0f) {
+        // Preserve VK_KHR_maintenance1 negative-height Y-flip while targeting top-left [0..quarterHeight)
+        const float topEdge = orig.y + orig.height;
+        redirected.y = topEdge + static_cast<float>(dims.quarterHeight);
+        redirected.height = -static_cast<float>(dims.quarterHeight);
+    } else {
+        redirected.height = static_cast<float>(dims.quarterHeight);
+    }
+    redirected.x += shiftX;
+    return redirected;
+}
+
+inline void ApplyAnySetViewport(void* commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const MinimalVkViewport* pViewports) {
+    if (g_Original_vkCmdSetViewport) {
         g_Original_vkCmdSetViewport(commandBuffer, firstViewport, viewportCount, pViewports);
+    } else if (firstViewport == 0u) {
+        if (g_Original_vkCmdSetViewportWithCount) {
+            g_Original_vkCmdSetViewportWithCount(commandBuffer, viewportCount, pViewports);
+        } else if (g_Original_vkCmdSetViewportWithCountEXT) {
+            g_Original_vkCmdSetViewportWithCountEXT(commandBuffer, viewportCount, pViewports);
+        }
+    }
+}
+
+inline void ApplyAnySetScissor(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const MinimalVkRect2D* pScissors) {
+    if (g_Original_vkCmdSetScissor) {
+        g_Original_vkCmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
+    } else if (firstScissor == 0u) {
+        if (g_Original_vkCmdSetScissorWithCount) {
+            g_Original_vkCmdSetScissorWithCount(commandBuffer, scissorCount, pScissors);
+        } else if (g_Original_vkCmdSetScissorWithCountEXT) {
+            g_Original_vkCmdSetScissorWithCountEXT(commandBuffer, scissorCount, pScissors);
+        }
+    }
+}
+
+template <typename OrigFn>
+inline void HandleSetViewportCommon(void* commandBuffer, uint32_t firstViewport, uint32_t viewportCount,
+                                    const MinimalVkViewport* pViewports, OrigFn&& callOrig) {
+    if (!pViewports || viewportCount == 0 || !CBREngine::Get().IsEnabled()) {
+        callOrig(viewportCount, pViewports);
         return;
     }
 
     const auto dims = RenderTargetManager::Get().GetDimensions();
-    if (viewportCount == 1 &&
-        CanDownscaleCommandBuffer(commandBuffer) &&
-        RenderTargetManager::Get().IsTargetInterceptCandidate(
-            static_cast<uint32_t>(pViewports[0].width),
-            static_cast<uint32_t>(pViewports[0].height),
-            0)) {
+    const uint32_t vpW = SafeViewportExtentU32(pViewports[0].width);
+    const uint32_t vpH = SafeViewportExtentU32(pViewports[0].height);
+    const bool isFullTarget = RenderTargetManager::Get().IsTargetInterceptCandidate(vpW, vpH, 0);
 
-        // Mark this command buffer as actively executing the intercepted scene geometry pass
+    if (viewportCount == 1 && isFullTarget && CanDownscaleCommandBuffer(commandBuffer)) {
         CBREngine::Get().MarkCandidatePassActive(commandBuffer);
-
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
             slot->viewportDownscaled.store(true, std::memory_order_release);
             slot->savedViewport = pViewports[0];
             slot->hasSavedViewport.store(true, std::memory_order_release);
         }
-
-        MinimalVkViewport redirected = pViewports[0];
-        redirected.width = static_cast<float>(dims.quarterWidth);
-        redirected.height = static_cast<float>(dims.quarterHeight);
-
-        const auto config = CBREngine::Get().GetCachedFrameConfig();
-        const uint32_t currentFrame = CBREngine::Get().GetCurrentFrameIndex();
-
-        if (config.samplingStrategy == SamplingStrategy::StrategyA) {
-            // Ensure projection matrix jitter is applied immediately prior to scene geometry draws (Item H-01)
-            if (config.jitterDirection != 0) {
-                PatternScanner::UpdateCameraJitter(currentFrame, true);
-            }
-            // Strategy A: Viewport Shift Jittering (0.5px horizontal shift on odd frames)
-            // Mutual exclusivity guard: If the game's camera projection matrix is actively hooked and
-            // jittered by PatternScanner, do NOT apply viewport shifting to prevent double-jittering.
-            if (config.jitterDirection != 0 && PatternScanner::GetCameraProjectionMatrix() == nullptr) {
-                const float shift = JitterManager::Get().GetQuarterViewportShiftX(currentFrame);
-                redirected.x += shift;
-            }
-        } else if (config.samplingStrategy == SamplingStrategy::StrategyB) {
-            // Strategy B: Hardware Programmable Sample Locations (VK_EXT_sample_locations)
-            // Viewport is stationary (shift = 0.0f). Alternate dynamic sample locations.
-            if (g_Original_vkCmdSetSampleLocationsEXT) {
-                MinimalVkSampleLocationsInfoEXT sampleInfo{};
-                MinimalVkSampleLocationEXT sampleLocs[2]{};
-                ConfigureCheckerboardSampleLocations(currentFrame, sampleInfo, sampleLocs);
-                g_Original_vkCmdSetSampleLocationsEXT(commandBuffer, &sampleInfo);
-            }
-        }
-
-        g_Original_vkCmdSetViewport(commandBuffer, firstViewport, 1, &redirected);
+        const float shiftX = ComputeStrategyJitterOrSampleLoc(commandBuffer);
+        MinimalVkViewport redirected = BuildQuarterViewport(pViewports[0], dims, shiftX);
+        callOrig(1u, &redirected);
         return;
     }
 
-    // Stash pre-pass candidate viewport for deferred rewrite in Hooked_vkCmdBeginRenderPass (P-03)
-    if (viewportCount == 1 &&
-        RenderTargetManager::Get().IsTargetInterceptCandidate(
-            static_cast<uint32_t>(pViewports[0].width),
-            static_cast<uint32_t>(pViewports[0].height),
-            0)) {
+    if (viewportCount == 1 && isFullTarget) {
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
             slot->savedViewport = pViewports[0];
             slot->hasSavedViewport.store(true, std::memory_order_release);
         }
+    } else if (firstViewport == 0u) {
+        PassSlot* slot = FindPassSlot(commandBuffer);
+        if (slot && !slot->isCandidateActive.load(std::memory_order_acquire)) {
+            slot->hasSavedViewport.store(false, std::memory_order_release);
+        }
     }
 
-    g_Original_vkCmdSetViewport(commandBuffer, firstViewport, viewportCount, pViewports);
+    callOrig(viewportCount, pViewports);
 }
 
-void Hooked_vkCmdSetScissor(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const MinimalVkRect2D* pScissors) {
-    if (!g_Original_vkCmdSetScissor) return;
-
+template <typename OrigFn>
+inline void HandleSetScissorCommon(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount,
+                                   const MinimalVkRect2D* pScissors, OrigFn&& callOrig) {
     if (!pScissors || scissorCount == 0 || !CBREngine::Get().IsEnabled()) {
-        g_Original_vkCmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
+        callOrig(scissorCount, pScissors);
         return;
     }
 
     const auto dims = RenderTargetManager::Get().GetDimensions();
-    if (scissorCount == 1 &&
-        CanDownscaleCommandBuffer(commandBuffer) &&
-        RenderTargetManager::Get().IsTargetInterceptCandidate(
-            pScissors[0].extent.width,
-            pScissors[0].extent.height,
-            0)) {
+    const bool isFullTarget = RenderTargetManager::Get().IsTargetInterceptCandidate(
+        pScissors[0].extent.width, pScissors[0].extent.height, 0);
 
+    if (scissorCount == 1 && isFullTarget && CanDownscaleCommandBuffer(commandBuffer)) {
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
             slot->savedScissor = pScissors[0];
             slot->hasSavedScissor.store(true, std::memory_order_release);
         }
-
         MinimalVkRect2D redirected = pScissors[0];
         redirected.extent.width = dims.quarterWidth;
         redirected.extent.height = dims.quarterHeight;
-
-        g_Original_vkCmdSetScissor(commandBuffer, firstScissor, 1, &redirected);
+        callOrig(1u, &redirected);
         return;
     }
 
-    // Stash pre-pass candidate scissor for deferred rewrite in Hooked_vkCmdBeginRenderPass (P-03)
-    if (scissorCount == 1 &&
-        RenderTargetManager::Get().IsTargetInterceptCandidate(
-            pScissors[0].extent.width,
-            pScissors[0].extent.height,
-            0)) {
+    if (scissorCount == 1 && isFullTarget) {
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
             slot->savedScissor = pScissors[0];
             slot->hasSavedScissor.store(true, std::memory_order_release);
         }
+    } else if (firstScissor == 0u) {
+        PassSlot* slot = FindPassSlot(commandBuffer);
+        if (slot && !slot->isCandidateActive.load(std::memory_order_acquire)) {
+            slot->hasSavedScissor.store(false, std::memory_order_release);
+        }
     }
 
-    g_Original_vkCmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
+    callOrig(scissorCount, pScissors);
 }
 
-void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBegin, uint32_t contents) {
-    if (!g_Original_vkCmdBeginRenderPass) return;
+void Hooked_vkCmdSetViewport(void* commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const MinimalVkViewport* pViewports) {
+    if (!g_Original_vkCmdSetViewport) return;
+    HandleSetViewportCommon(commandBuffer, firstViewport, viewportCount, pViewports,
+        [&](uint32_t cnt, const MinimalVkViewport* vps) {
+            g_Original_vkCmdSetViewport(commandBuffer, firstViewport, cnt, vps);
+        });
+}
 
-    bool restoreViewport = false;
-    bool restoreScissor = false;
+void Hooked_vkCmdSetViewportWithCount(void* commandBuffer, uint32_t viewportCount, const MinimalVkViewport* pViewports) {
+    if (!g_Original_vkCmdSetViewportWithCount) return;
+    HandleSetViewportCommon(commandBuffer, 0u, viewportCount, pViewports,
+        [&](uint32_t cnt, const MinimalVkViewport* vps) {
+            g_Original_vkCmdSetViewportWithCount(commandBuffer, cnt, vps);
+        });
+}
+
+void Hooked_vkCmdSetViewportWithCountEXT(void* commandBuffer, uint32_t viewportCount, const MinimalVkViewport* pViewports) {
+    if (!g_Original_vkCmdSetViewportWithCountEXT) return;
+    HandleSetViewportCommon(commandBuffer, 0u, viewportCount, pViewports,
+        [&](uint32_t cnt, const MinimalVkViewport* vps) {
+            g_Original_vkCmdSetViewportWithCountEXT(commandBuffer, cnt, vps);
+        });
+}
+
+void Hooked_vkCmdSetScissor(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const MinimalVkRect2D* pScissors) {
+    if (!g_Original_vkCmdSetScissor) return;
+    HandleSetScissorCommon(commandBuffer, firstScissor, scissorCount, pScissors,
+        [&](uint32_t cnt, const MinimalVkRect2D* scs) {
+            g_Original_vkCmdSetScissor(commandBuffer, firstScissor, cnt, scs);
+        });
+}
+
+void Hooked_vkCmdSetScissorWithCount(void* commandBuffer, uint32_t scissorCount, const MinimalVkRect2D* pScissors) {
+    if (!g_Original_vkCmdSetScissorWithCount) return;
+    HandleSetScissorCommon(commandBuffer, 0u, scissorCount, pScissors,
+        [&](uint32_t cnt, const MinimalVkRect2D* scs) {
+            g_Original_vkCmdSetScissorWithCount(commandBuffer, cnt, scs);
+        });
+}
+
+void Hooked_vkCmdSetScissorWithCountEXT(void* commandBuffer, uint32_t scissorCount, const MinimalVkRect2D* pScissors) {
+    if (!g_Original_vkCmdSetScissorWithCountEXT) return;
+    HandleSetScissorCommon(commandBuffer, 0u, scissorCount, pScissors,
+        [&](uint32_t cnt, const MinimalVkRect2D* scs) {
+            g_Original_vkCmdSetScissorWithCountEXT(commandBuffer, cnt, scs);
+        });
+}
+
+struct BeginPassQualifyResult {
+    PassSlot*         slot{ nullptr };
+    bool              passCandidate{ false };
+    bool              restoreViewport{ false };
+    bool              restoreScissor{ false };
     MinimalVkViewport restoredVp{};
-    MinimalVkRect2D restoredSc{};
-    PassSlot* slot = nullptr;
-    bool passCandidate = false;
+    MinimalVkRect2D   restoredSc{};
+};
+
+inline BeginPassQualifyResult PrepareCandidatePassBegin(void* commandBuffer,
+                                                        void* renderPass,
+                                                        void* framebuffer,
+                                                        uint32_t w,
+                                                        uint32_t h,
+                                                        const ResolvedSceneAttachments& resolved,
+                                                        bool matching,
+                                                        bool candidateAllowed) {
+    BeginPassQualifyResult out{};
+    if (matching) {
+        const auto config = CBREngine::Get().GetCachedFrameConfig();
+        if (config.samplingStrategy == SamplingStrategy::StrategyA && config.jitterDirection != 0) {
+            PatternScanner::UpdateCameraJitter(CBREngine::Get().GetCurrentFrameIndex(), true);
+        }
+        if (config.cameraMatrixVerified) {
+            float* camProj = PatternScanner::GetCameraProjectionMatrix();
+            if (camProj) {
+                ReconstructionPass::Get().SetCameraMatrices(camProj, nullptr);
+            }
+        }
+    }
+
+    PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
+    out.slot = slot;
+    if (!slot) {
+        return out;
+    }
+
+    void* verifiedRp = g_verifiedSceneRenderPass.load(std::memory_order_acquire);
+    const bool wasProvisionallyDownscaled = slot->viewportDownscaled.load(std::memory_order_acquire);
+    const bool passCandidate = matching &&
+                               candidateAllowed &&
+                               !resolved.colorIsSwapchain &&
+                               !CBREngine::Get().HasDispatchedThisFrame() &&
+                               (!verifiedRp || !renderPass || renderPass == verifiedRp);
+
+    if (wasProvisionallyDownscaled && !passCandidate) {
+        slot->viewportDownscaled.store(false, std::memory_order_release);
+        CBREngine::Get().ConsumeCandidatePassActive(commandBuffer);
+        if (slot->hasSavedViewport.load(std::memory_order_acquire)) {
+            out.restoreViewport = true;
+            out.restoredVp = slot->savedViewport;
+        }
+        if (slot->hasSavedScissor.load(std::memory_order_acquire)) {
+            out.restoreScissor = true;
+            out.restoredSc = slot->savedScissor;
+        }
+    }
+
+    slot->hasMatchingExtent.store(matching, std::memory_order_release);
+    if (!passCandidate) {
+        slot->viewportDownscaled.store(false, std::memory_order_release);
+    }
+    slot->drawCount.store(0, std::memory_order_release);
+    slot->hasIndirectCountDraws.store(false, std::memory_order_release);
+    slot->activeFramebuffer.store(framebuffer, std::memory_order_release);
+    slot->activeRenderPass.store(renderPass, std::memory_order_release);
+    slot->renderWidth.store(w, std::memory_order_release);
+    slot->renderHeight.store(h, std::memory_order_release);
+    slot->sceneColorImage.store(resolved.colorImage, std::memory_order_release);
+    slot->sceneResolveColorImage.store(resolved.resolveColorImage, std::memory_order_release);
+    slot->sceneDepthImage.store(resolved.depthImage, std::memory_order_release);
+    slot->sceneVelocityImage.store(resolved.velocityImage, std::memory_order_release);
+    slot->colorAspect.store(resolved.colorAspect, std::memory_order_release);
+    slot->depthAspect.store(resolved.depthAspect, std::memory_order_release);
+    slot->velocityAspect.store(resolved.velocityAspect, std::memory_order_release);
+    slot->colorFinalLayout.store(resolved.colorFinalLayout, std::memory_order_release);
+    slot->resolveFinalLayout.store(resolved.resolveFinalLayout, std::memory_order_release);
+    slot->depthFinalLayout.store(resolved.depthFinalLayout, std::memory_order_release);
+    slot->velocityFinalLayout.store(resolved.velocityFinalLayout, std::memory_order_release);
+    slot->colorIsSwapchain.store(resolved.colorIsSwapchain, std::memory_order_release);
+    slot->rpCandidateGeometryPass.store(candidateAllowed, std::memory_order_release);
+    slot->isCandidateActive.store(passCandidate, std::memory_order_release);
+    out.passCandidate = passCandidate;
+    return out;
+}
+
+inline void FinalizeCandidatePassBegin(void* commandBuffer, const BeginPassQualifyResult& q) {
+    if (q.slot && q.passCandidate) {
+        if (q.slot->hasSavedViewport.load(std::memory_order_acquire)) {
+            const auto dims = RenderTargetManager::Get().GetDimensions();
+            const float shiftX = ComputeStrategyJitterOrSampleLoc(commandBuffer);
+            MinimalVkViewport redirected = BuildQuarterViewport(q.slot->savedViewport, dims, shiftX);
+            ApplyAnySetViewport(commandBuffer, 0u, 1u, &redirected);
+            q.slot->viewportDownscaled.store(true, std::memory_order_release);
+            CBREngine::Get().MarkCandidatePassActive(commandBuffer);
+        }
+        if (q.slot->hasSavedScissor.load(std::memory_order_acquire)) {
+            const auto dims = RenderTargetManager::Get().GetDimensions();
+            MinimalVkRect2D redirected = q.slot->savedScissor;
+            redirected.extent.width = dims.quarterWidth;
+            redirected.extent.height = dims.quarterHeight;
+            ApplyAnySetScissor(commandBuffer, 0u, 1u, &redirected);
+        }
+    }
+
+    if (q.restoreViewport) {
+        ApplyAnySetViewport(commandBuffer, 0u, 1u, &q.restoredVp);
+    }
+    if (q.restoreScissor) {
+        ApplyAnySetScissor(commandBuffer, 0u, 1u, &q.restoredSc);
+    }
+}
+
+template <typename OrigFn>
+inline void HandleBeginRenderPassCommon(void* commandBuffer, const void* pRenderPassBegin, OrigFn&& callOrig) {
+    BeginPassQualifyResult q{};
 
     if (pRenderPassBegin && CBREngine::Get().IsEnabled()) {
         uint32_t sType = 0;
@@ -1409,19 +1837,6 @@ void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBeg
             const uint32_t h = info.renderArea.extent.height;
             const bool matching = ((w == dims.fullWidth && h == dims.fullHeight) ||
                                    (w == dims.quarterWidth && h == dims.quarterHeight));
-
-            if (matching) {
-                const auto config = CBREngine::Get().GetCachedFrameConfig();
-                if (config.samplingStrategy == SamplingStrategy::StrategyA && config.jitterDirection != 0) {
-                    PatternScanner::UpdateCameraJitter(CBREngine::Get().GetCurrentFrameIndex(), true);
-                }
-                if (config.cameraMatrixVerified) {
-                    float* camProj = PatternScanner::GetCameraProjectionMatrix();
-                    if (camProj) {
-                        ReconstructionPass::Get().SetCameraMatrices(camProj, nullptr);
-                    }
-                }
-            }
 
             // Support VK_KHR_imageless_framebuffer / Vulkan 1.2 VkRenderPassAttachmentBeginInfo in pNext chain (Item C-01)
             std::vector<void*> overrideViews;
@@ -1449,123 +1864,114 @@ void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBeg
                 }
             }
 
-            slot = GetOrCreatePassSlot(commandBuffer);
-            if (slot) {
-                ResolvedSceneAttachments resolved{};
-                if (matching && (info.framebuffer || !overrideViews.empty())) {
-                    resolved = ResolveAttachmentViews(overrideViews, info.framebuffer, info.renderPass);
-                } else if (info.renderPass) {
-                    resolved = ResolveAttachmentViews({}, nullptr, info.renderPass);
-                }
-
-                void* verifiedRp = g_verifiedSceneRenderPass.load(std::memory_order_acquire);
-                const bool wasProvisionallyDownscaled = slot->viewportDownscaled.load(std::memory_order_acquire);
-                passCandidate = matching &&
-                                !resolved.colorIsSwapchain &&
-                                (!resolved.rpTracked || resolved.rpCandidateGeometryPass) &&
-                                !CBREngine::Get().HasDispatchedThisFrame() &&
-                                (!verifiedRp || !info.renderPass || info.renderPass == verifiedRp);
-
-                if (wasProvisionallyDownscaled && !passCandidate) {
-                    // Provisional downscale happened before vkCmdBeginRenderPass, but this pass is NOT an offscreen scene pass!
-                    // Restore native full-resolution viewport and scissor.
-                    slot->viewportDownscaled.store(false, std::memory_order_release);
-                    CBREngine::Get().ConsumeCandidatePassActive(commandBuffer);
-                    if (slot->hasSavedViewport.load(std::memory_order_acquire)) {
-                        restoreViewport = true;
-                        restoredVp = slot->savedViewport;
-                        slot->hasSavedViewport.store(false, std::memory_order_release);
-                    }
-                    if (slot->hasSavedScissor.load(std::memory_order_acquire)) {
-                        restoreScissor = true;
-                        restoredSc = slot->savedScissor;
-                        slot->hasSavedScissor.store(false, std::memory_order_release);
-                    }
-                } else if (!wasProvisionallyDownscaled && !passCandidate) {
-                    slot->hasSavedViewport.store(false, std::memory_order_relaxed);
-                    slot->hasSavedScissor.store(false, std::memory_order_relaxed);
-                }
-
-                slot->hasMatchingExtent.store(matching, std::memory_order_release);
-                if (!passCandidate) {
-                    slot->viewportDownscaled.store(false, std::memory_order_release);
-                }
-                slot->drawCount.store(0, std::memory_order_release);
-                slot->activeFramebuffer.store(info.framebuffer, std::memory_order_release);
-                slot->activeRenderPass.store(info.renderPass, std::memory_order_release);
-                slot->renderWidth.store(w, std::memory_order_release);
-                slot->renderHeight.store(h, std::memory_order_release);
-                slot->sceneColorImage.store(resolved.colorImage, std::memory_order_release);
-                slot->sceneResolveColorImage.store(resolved.resolveColorImage, std::memory_order_release);
-                slot->sceneDepthImage.store(resolved.depthImage, std::memory_order_release);
-                slot->sceneVelocityImage.store(resolved.velocityImage, std::memory_order_release);
-                slot->colorAspect.store(resolved.colorAspect, std::memory_order_release);
-                slot->depthAspect.store(resolved.depthAspect, std::memory_order_release);
-                slot->velocityAspect.store(resolved.velocityAspect, std::memory_order_release);
-                slot->colorFinalLayout.store(resolved.colorFinalLayout, std::memory_order_release);
-                slot->resolveFinalLayout.store(resolved.resolveFinalLayout, std::memory_order_release);
-                slot->depthFinalLayout.store(resolved.depthFinalLayout, std::memory_order_release);
-                slot->velocityFinalLayout.store(resolved.velocityFinalLayout, std::memory_order_release);
-                slot->colorIsSwapchain.store(resolved.colorIsSwapchain, std::memory_order_release);
-                slot->rpCandidateGeometryPass.store(!resolved.rpTracked || resolved.rpCandidateGeometryPass, std::memory_order_release);
-                slot->isCandidateActive.store(passCandidate, std::memory_order_release);
+            ResolvedSceneAttachments resolved{};
+            if (matching && (info.framebuffer || !overrideViews.empty())) {
+                resolved = ResolveAttachmentViews(overrideViews, info.framebuffer, info.renderPass);
+            } else if (info.renderPass) {
+                resolved = ResolveAttachmentViews({}, nullptr, info.renderPass);
             }
+
+            const bool candidateAllowed = (!resolved.rpTracked || resolved.rpCandidateGeometryPass);
+            q = PrepareCandidatePassBegin(commandBuffer, info.renderPass, info.framebuffer, w, h, resolved, matching, candidateAllowed);
         }
     }
 
-    g_Original_vkCmdBeginRenderPass(commandBuffer, pRenderPassBegin, contents);
+    callOrig();
+    FinalizeCandidatePassBegin(commandBuffer, q);
+}
 
-    // Deferred rewrite for pre-pass candidate viewport & scissor (audit C-04 / P-03)
-    // pendingFullViewport: rewrite pre-stashed full-res viewport inside qualified candidate pass
-    if (slot && passCandidate) {
-        const bool pendingFullViewport = slot->hasSavedViewport.load(std::memory_order_acquire);
-        if (pendingFullViewport) {
+template <typename OrigFn>
+inline void HandleBeginRenderingCommon(void* commandBuffer, const void* pRenderingInfo, OrigFn&& callOrig) {
+    static std::atomic<bool> s_loggedDynRender{ false };
+    if (!s_loggedDynRender.exchange(true, std::memory_order_relaxed)) {
+        CBR_LOG_INFO("Dynamic rendering (vkCmdBeginRendering) intercepted.");
+    }
+
+    BeginPassQualifyResult q{};
+    if (pRenderingInfo && CBREngine::Get().IsEnabled()) {
+        uint32_t sType = 0;
+        std::memcpy(&sType, pRenderingInfo, sizeof(sType));
+        constexpr uint32_t kVkStructureTypeRenderingInfo = 1000044000u;
+        if (sType == kVkStructureTypeRenderingInfo) {
+            MinimalVkRenderingInfo info{};
+            std::memcpy(&info, pRenderingInfo, sizeof(info));
             const auto dims = RenderTargetManager::Get().GetDimensions();
-            MinimalVkViewport redirected = slot->savedViewport;
-            redirected.width = static_cast<float>(dims.quarterWidth);
-            redirected.height = static_cast<float>(dims.quarterHeight);
-            const auto config = CBREngine::Get().GetCachedFrameConfig();
-            const uint32_t currentFrame = CBREngine::Get().GetCurrentFrameIndex();
-            if (config.samplingStrategy == SamplingStrategy::StrategyA &&
-                config.jitterDirection != 0 && PatternScanner::GetCameraProjectionMatrix() == nullptr) {
-                redirected.x += JitterManager::Get().GetQuarterViewportShiftX(currentFrame);
-            } else if (config.samplingStrategy == SamplingStrategy::StrategyB && g_Original_vkCmdSetSampleLocationsEXT) {
-                MinimalVkSampleLocationsInfoEXT sampleInfo{};
-                MinimalVkSampleLocationEXT sampleLocs[2]{};
-                ConfigureCheckerboardSampleLocations(currentFrame, sampleInfo, sampleLocs);
-                g_Original_vkCmdSetSampleLocationsEXT(commandBuffer, &sampleInfo);
+            const uint32_t w = info.renderArea.extent.width;
+            const uint32_t h = info.renderArea.extent.height;
+            const bool matching = ((w == dims.fullWidth && h == dims.fullHeight) ||
+                                   (w == dims.quarterWidth && h == dims.quarterHeight));
+
+            std::vector<void*> dynViews;
+            if (matching) {
+                if (info.colorAttachmentCount > 0u && info.colorAttachmentCount < 16u && info.pColorAttachments) {
+                    for (uint32_t ci = 0; ci < info.colorAttachmentCount; ++ci) {
+                        MinimalVkRenderingAttachmentInfo att{};
+                        std::memcpy(&att, &info.pColorAttachments[ci], sizeof(att));
+                        if (att.imageView) dynViews.push_back(att.imageView);
+                        if (att.resolveImageView) dynViews.push_back(att.resolveImageView);
+                    }
+                }
+                if (info.pDepthAttachment) {
+                    MinimalVkRenderingAttachmentInfo depthAtt{};
+                    std::memcpy(&depthAtt, info.pDepthAttachment, sizeof(depthAtt));
+                    if (depthAtt.imageView) dynViews.push_back(depthAtt.imageView);
+                }
             }
-            if (g_Original_vkCmdSetViewport) {
-                g_Original_vkCmdSetViewport(commandBuffer, 0u, 1u, &redirected);
+
+            ResolvedSceneAttachments resolved{};
+            if (!dynViews.empty()) {
+                resolved = ResolveAttachmentViews(dynViews, nullptr, nullptr);
             }
-            slot->viewportDownscaled.store(true, std::memory_order_release);
-            CBREngine::Get().MarkCandidatePassActive(commandBuffer);
-            slot->hasSavedViewport.store(false, std::memory_order_release);
-        }
-        if (slot->hasSavedScissor.load(std::memory_order_acquire)) {
-            const auto dims = RenderTargetManager::Get().GetDimensions();
-            MinimalVkRect2D redirected = slot->savedScissor;
-            redirected.extent.width = dims.quarterWidth;
-            redirected.extent.height = dims.quarterHeight;
-            if (g_Original_vkCmdSetScissor) {
-                g_Original_vkCmdSetScissor(commandBuffer, 0u, 1u, &redirected);
-            }
-            slot->hasSavedScissor.store(false, std::memory_order_release);
+            const bool hasHdrAndDepth = (resolved.colorImage != nullptr) &&
+                                        (resolved.depthImage != nullptr) &&
+                                        IsHdrColorFormat(static_cast<int32_t>(resolved.colorMeta.format));
+            q = PrepareCandidatePassBegin(commandBuffer, nullptr, nullptr, w, h, resolved, matching, hasHdrAndDepth);
         }
     }
 
-    if (restoreViewport && g_Original_vkCmdSetViewport) {
-        g_Original_vkCmdSetViewport(commandBuffer, 0, 1, &restoredVp);
-    }
-    if (restoreScissor && g_Original_vkCmdSetScissor) {
-        g_Original_vkCmdSetScissor(commandBuffer, 0, 1, &restoredSc);
-    }
+    callOrig();
+    FinalizeCandidatePassBegin(commandBuffer, q);
+}
+
+void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBegin, uint32_t contents) {
+    if (!g_Original_vkCmdBeginRenderPass) return;
+    HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, [&]() {
+        g_Original_vkCmdBeginRenderPass(commandBuffer, pRenderPassBegin, contents);
+    });
+}
+
+void Hooked_vkCmdBeginRenderPass2(void* commandBuffer, const void* pRenderPassBegin, const void* pSubpassBeginInfo) {
+    if (!g_Original_vkCmdBeginRenderPass2) return;
+    HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, [&]() {
+        g_Original_vkCmdBeginRenderPass2(commandBuffer, pRenderPassBegin, pSubpassBeginInfo);
+    });
+}
+
+void Hooked_vkCmdBeginRenderPass2KHR(void* commandBuffer, const void* pRenderPassBegin, const void* pSubpassBeginInfo) {
+    if (!g_Original_vkCmdBeginRenderPass2KHR) return;
+    HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, [&]() {
+        g_Original_vkCmdBeginRenderPass2KHR(commandBuffer, pRenderPassBegin, pSubpassBeginInfo);
+    });
+}
+
+void Hooked_vkCmdBeginRendering(void* commandBuffer, const void* pRenderingInfo) {
+    if (!g_Original_vkCmdBeginRendering) return;
+    HandleBeginRenderingCommon(commandBuffer, pRenderingInfo, [&]() {
+        g_Original_vkCmdBeginRendering(commandBuffer, pRenderingInfo);
+    });
+}
+
+void Hooked_vkCmdBeginRenderingKHR(void* commandBuffer, const void* pRenderingInfo) {
+    if (!g_Original_vkCmdBeginRenderingKHR) return;
+    HandleBeginRenderingCommon(commandBuffer, pRenderingInfo, [&]() {
+        g_Original_vkCmdBeginRenderingKHR(commandBuffer, pRenderingInfo);
+    });
 }
 
 void Hooked_vkCmdDraw(void* commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) {
     if (!g_Original_vkCmdDraw) return;
     if (CBREngine::Get().IsEnabled()) {
-        IncrementDrawCount(commandBuffer);
+        IncrementDrawCount(commandBuffer, 1u);
     }
     g_Original_vkCmdDraw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
 }
@@ -1573,15 +1979,62 @@ void Hooked_vkCmdDraw(void* commandBuffer, uint32_t vertexCount, uint32_t instan
 void Hooked_vkCmdDrawIndexed(void* commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) {
     if (!g_Original_vkCmdDrawIndexed) return;
     if (CBREngine::Get().IsEnabled()) {
-        IncrementDrawCount(commandBuffer);
+        IncrementDrawCount(commandBuffer, 1u);
     }
     g_Original_vkCmdDrawIndexed(commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 }
 
-void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
-    if (!g_Original_vkCmdEndRenderPass) return;
+void Hooked_vkCmdDrawIndirect(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride) {
+    if (!g_Original_vkCmdDrawIndirect) return;
+    if (CBREngine::Get().IsEnabled()) {
+        IncrementDrawCount(commandBuffer, drawCount);
+    }
+    g_Original_vkCmdDrawIndirect(commandBuffer, buffer, offset, drawCount, stride);
+}
 
-    g_Original_vkCmdEndRenderPass(commandBuffer);
+void Hooked_vkCmdDrawIndexedIndirect(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride) {
+    if (!g_Original_vkCmdDrawIndexedIndirect) return;
+    if (CBREngine::Get().IsEnabled()) {
+        IncrementDrawCount(commandBuffer, drawCount);
+    }
+    g_Original_vkCmdDrawIndexedIndirect(commandBuffer, buffer, offset, drawCount, stride);
+}
+
+void Hooked_vkCmdDrawIndirectCount(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
+    if (!g_Original_vkCmdDrawIndirectCount) return;
+    if (CBREngine::Get().IsEnabled() && maxDrawCount > 0u) {
+        MarkIndirectCountDraw(commandBuffer);
+    }
+    g_Original_vkCmdDrawIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+}
+
+void Hooked_vkCmdDrawIndexedIndirectCount(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
+    if (!g_Original_vkCmdDrawIndexedIndirectCount) return;
+    if (CBREngine::Get().IsEnabled() && maxDrawCount > 0u) {
+        MarkIndirectCountDraw(commandBuffer);
+    }
+    g_Original_vkCmdDrawIndexedIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+}
+
+void Hooked_vkCmdDrawIndirectCountKHR(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
+    if (!g_Original_vkCmdDrawIndirectCountKHR) return;
+    if (CBREngine::Get().IsEnabled() && maxDrawCount > 0u) {
+        MarkIndirectCountDraw(commandBuffer);
+    }
+    g_Original_vkCmdDrawIndirectCountKHR(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+}
+
+void Hooked_vkCmdDrawIndexedIndirectCountKHR(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
+    if (!g_Original_vkCmdDrawIndexedIndirectCountKHR) return;
+    if (CBREngine::Get().IsEnabled() && maxDrawCount > 0u) {
+        MarkIndirectCountDraw(commandBuffer);
+    }
+    g_Original_vkCmdDrawIndexedIndirectCountKHR(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+}
+
+template <typename OrigFn>
+inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
+    callOrig();
 
     if (CBREngine::Get().IsEnabled()) {
         try {
@@ -1589,6 +2042,8 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
             void* activeFb = nullptr;
             void* activeRp = nullptr;
             uint32_t rw = 0, rh = 0;
+            uint32_t draws = 0;
+            bool downscaled = false;
             void* gameColorImage = nullptr;
             void* gameResolveColorImage = nullptr;
             void* gameDepthImage = nullptr;
@@ -1602,12 +2057,18 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
             uint32_t velocityFinalLayout = 2;
             bool colorIsSwapchain = false;
             bool rpCandidate = true;
+            bool hasIndirectCnt = false;
+            bool restoreVpOnEnd = false;
+            bool restoreScOnEnd = false;
+            MinimalVkViewport vpToRestore{};
+            MinimalVkRect2D scToRestore{};
 
             PassSlot* slot = FindPassSlot(commandBuffer);
             if (slot) {
-                const bool downscaled = slot->viewportDownscaled.load(std::memory_order_acquire);
+                downscaled = slot->viewportDownscaled.load(std::memory_order_acquire);
                 const bool matching = slot->hasMatchingExtent.load(std::memory_order_acquire);
-                const uint32_t draws = slot->drawCount.load(std::memory_order_acquire);
+                draws = slot->drawCount.load(std::memory_order_acquire);
+                hasIndirectCnt = slot->hasIndirectCountDraws.load(std::memory_order_acquire);
                 activeFb = slot->activeFramebuffer.load(std::memory_order_acquire);
                 activeRp = slot->activeRenderPass.load(std::memory_order_acquire);
                 rw = slot->renderWidth.load(std::memory_order_acquire);
@@ -1626,13 +2087,23 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                 colorIsSwapchain = slot->colorIsSwapchain.load(std::memory_order_acquire);
                 rpCandidate = slot->rpCandidateGeometryPass.load(std::memory_order_acquire);
 
-                // Gate on HDR+depth RenderPass candidate (when tracked) AND >= 250 draws to ignore early shadow/depth pre-passes (Item H-03).
+                if (downscaled && slot->hasSavedViewport.load(std::memory_order_acquire)) {
+                    restoreVpOnEnd = true;
+                    vpToRestore = slot->savedViewport;
+                }
+                if (downscaled && slot->hasSavedScissor.load(std::memory_order_acquire)) {
+                    restoreScOnEnd = true;
+                    scToRestore = slot->savedScissor;
+                }
+
+                // Gate on HDR+depth RenderPass candidate (when tracked) AND >= 250 draws (or >= 10 indirect-count batches) (Item H-03).
                 // Gotcha 10: Require strictly that render dimensions match the main scene target resolution (or quarter downscaled)
                 // so secondary planar mirror reflections (512x512 / 1024x1024) and cubemap passes never corrupt the main camera history.
                 const auto sceneDims = RenderTargetManager::Get().GetDimensions();
                 const bool extentMatchesMainScene = (rw == sceneDims.fullWidth && rh == sceneDims.fullHeight) ||
                                                     (downscaled && (rw == sceneDims.quarterWidth && rh == sceneDims.quarterHeight));
-                isScenePass = (downscaled || matching) && extentMatchesMainScene && rpCandidate && (draws >= 250u) && !colorIsSwapchain;
+                const bool drawThresholdMet = (draws >= 250u) || (hasIndirectCnt && draws >= 10u);
+                isScenePass = (downscaled || matching) && extentMatchesMainScene && rpCandidate && drawThresholdMet && !colorIsSwapchain;
 
                 // Release slot back to pool
                 slot->hasMatchingExtent.store(false, std::memory_order_relaxed);
@@ -1640,6 +2111,7 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                 slot->drawCount.store(0, std::memory_order_relaxed);
                 slot->hasSavedViewport.store(false, std::memory_order_relaxed);
                 slot->hasSavedScissor.store(false, std::memory_order_relaxed);
+                slot->hasIndirectCountDraws.store(false, std::memory_order_relaxed);
                 slot->activeFramebuffer.store(nullptr, std::memory_order_relaxed);
                 slot->activeRenderPass.store(nullptr, std::memory_order_relaxed);
                 slot->renderWidth.store(0, std::memory_order_relaxed);
@@ -1654,8 +2126,30 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                 slot->cmdBuffer.store(nullptr, std::memory_order_release);
             }
 
+            if (restoreVpOnEnd) {
+                ApplyAnySetViewport(commandBuffer, 0u, 1u, &vpToRestore);
+            }
+            if (restoreScOnEnd) {
+                ApplyAnySetScissor(commandBuffer, 0u, 1u, &scToRestore);
+            }
+
             // Always consume any candidate pass marker for this commandBuffer, while requiring >= 250 draws before dispatch (Item H-03)
             CBREngine::Get().ConsumeCandidatePassActive(commandBuffer);
+
+            if (!isScenePass && !g_loggedFirstScenePassSuccess.load(std::memory_order_relaxed) &&
+                rw >= 640u && rh >= 360u && draws >= 10u) {
+                static std::atomic<uint32_t> s_diagNonSceneLogs{ 0 };
+                if (s_diagNonSceneLogs.fetch_add(1, std::memory_order_relaxed) < 25u) {
+                    const VulkanImageMetadata cMeta = LookupImageMetadata(gameColorImage);
+                    const VulkanImageMetadata dMeta = LookupImageMetadata(gameDepthImage);
+                    CBR_LOG_INFO("[DIAG] Non-CBR pass: rp=%p fb=%p extent=%ux%u draws=%u indirectCnt=%d downscaled=%d rpCand=%d swapchain=%d color=%p(fmt=%u,s=%u,u=0x%X) depth=%p(fmt=%u,s=%u,u=0x%X)",
+                                 activeRp, activeFb, rw, rh, draws, hasIndirectCnt ? 1 : 0, downscaled ? 1 : 0,
+                                 rpCandidate ? 1 : 0, colorIsSwapchain ? 1 : 0,
+                                 gameColorImage, cMeta.format, cMeta.samples, cMeta.usage,
+                                 gameDepthImage, dMeta.format, dMeta.samples, dMeta.usage);
+                }
+            }
+
             if (isScenePass && !colorIsSwapchain) {
                 if (activeRp) {
                     g_verifiedSceneRenderPass.store(activeRp, std::memory_order_release);
@@ -1686,6 +2180,36 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
 
                 auto& rtm = RenderTargetManager::Get();
                 if (rtm.AreVulkanResourcesCreated()) {
+                    // Recreate quarterDepth BEFORE recording any barriers or copies into commandBuffer if scene depth format differs (F-01)
+                    if (gameDepthImage) {
+                        const VulkanImageMetadata depthMetaPre = LookupImageMetadata(gameDepthImage);
+                        const auto& curRes = rtm.GetVulkanResources();
+                        if ((depthMetaPre.format == 124u || depthMetaPre.format == 126u ||
+                             depthMetaPre.format == 129u || depthMetaPre.format == 130u) &&
+                            curRes.quarterDepth.format != 0u &&
+                            depthMetaPre.format != curRes.quarterDepth.format) {
+                            void* activeDev = rtm.GetVulkanDevice();
+                            if (!activeDev) activeDev = g_activeDevice.load(std::memory_order_acquire);
+                            void* physDev = g_activePhysicalDevice.load(std::memory_order_acquire);
+                            CBR_LOG_INFO("Depth format mismatch (scene=%u vs quarterDepth=%u); recreating Vulkan resources & descriptors (F-01).",
+                                         depthMetaPre.format, curRes.quarterDepth.format);
+                            rtm.SetPreferredVulkanDepthFormat(depthMetaPre.format);
+                            if (activeDev && rtm.CreateVulkanResources(activeDev, physDev)) {
+                                ReconstructionPass::Get().ResetLayoutTransitions();
+                                ReconstructionPass::Get().InitializeVulkan(activeDev, physDev);
+                                const auto& newRes = rtm.GetVulkanResources();
+                                ReconstructionPass::Get().UpdateVulkanPingPongDescriptors(
+                                    newRes.quarterColor.view, newRes.quarterDepth.view,
+                                    newRes.historyColor[0].view, newRes.historyDepth[0].view,
+                                    newRes.historyColor[1].view, newRes.historyDepth[1].view,
+                                    newRes.velocity.view,
+                                    newRes.outputColor.view, newRes.outputDepth.view,
+                                    newRes.linearSampler, newRes.pointSampler
+                                );
+                            }
+                        }
+                    }
+
                     // Transition newly created images out of UNDEFINED and clear history buffers to zero before first copy/dispatch (Item C-03)
                     ReconstructionPass::Get().EnsureInitialLayoutsTransitioned(commandBuffer);
 
@@ -1728,17 +2252,14 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                         } else {
                             static std::atomic<bool> s_warnedColorCopy{ false };
                             if (!s_warnedColorCopy.exchange(true)) {
-                                CBR_LOG_WARN("vkCmdCopyImage skipped for scene color (%ux%u, samples=%u, fmt=%u): incompatible with 2x MSAA quarterColor (%ux%u).",
-                                             colorMeta.width, colorMeta.height, colorMeta.samples, colorMeta.format, dims.quarterWidth, dims.quarterHeight);
+                                CBR_LOG_WARN("vkCmdCopyImage skipped for scene color (%ux%u, samples=%u, fmt=%u, usage=0x%X): incompatible with quarterColor (%ux%u, samples=%u).",
+                                             colorMeta.width, colorMeta.height, colorMeta.samples, colorMeta.format, colorMeta.usage,
+                                             dims.quarterWidth, dims.quarterHeight, dims.msaaSamples);
                             }
                         }
                     }
                     if (gameDepthImage) {
                         const VulkanImageMetadata depthMeta = LookupImageMetadata(gameDepthImage);
-                        if ((depthMeta.format == 126u || depthMeta.format == 130u) &&
-                            res.quarterDepth.format != 0u && depthMeta.format != res.quarterDepth.format) {
-                            rtm.SetPreferredVulkanDepthFormat(depthMeta.format);
-                        }
                         if (rtm.CanCopyToQuarterDepth(depthMeta)) {
                             // Enforce aspectMask matches 2u (DEPTH_BIT) so D32_SFLOAT_S8_UINT depth aspect is isolated (VUID-VkImageCopy-aspectMask-00142)
                             const uint32_t srcDepthAspect = (depthAspect & 2u) ? 2u : depthAspect;
@@ -1759,8 +2280,8 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                         } else {
                             static std::atomic<bool> s_warnedDepthCopy{ false };
                             if (!s_warnedDepthCopy.exchange(true)) {
-                                CBR_LOG_WARN("vkCmdCopyImage skipped for scene depth (format=%u, samples=%u): incompatible with 2x MSAA D32_SFLOAT quarterDepth.",
-                                             depthMeta.format, depthMeta.samples);
+                                CBR_LOG_WARN("vkCmdCopyImage skipped for scene depth (fmt=%u, samples=%u, usage=0x%X): incompatible with quarterDepth (fmt=%u, samples=%u).",
+                                             depthMeta.format, depthMeta.samples, depthMeta.usage, res.quarterDepth.format, dims.msaaSamples);
                             }
                         }
                     }
@@ -1843,11 +2364,51 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                         // Game rendered 2x MSAA without inline resolve attachment; arm vkCmdResolveImage to intercept (Item C-02)
                         g_pendingResolveColorImage.store(gameColorImage, std::memory_order_release);
                     }
+
+                    if (!g_loggedFirstScenePassSuccess.exchange(true, std::memory_order_relaxed)) {
+                        CBR_LOG_INFO("First CBR scene pass executed! rp=%p extent=%ux%u draws=%u downscaled=%d blitSafe=%d vel=%d",
+                                     activeRp, rw, rh, draws, downscaled ? 1 : 0, blitSafe ? 1 : 0, gameVelocityImage ? 1 : 0);
+                    }
                 }
             }
         } catch (...) {
         }
     }
+}
+
+void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
+    if (!g_Original_vkCmdEndRenderPass) return;
+    HandleEndRenderPassCommon(commandBuffer, [&]() {
+        g_Original_vkCmdEndRenderPass(commandBuffer);
+    });
+}
+
+void Hooked_vkCmdEndRenderPass2(void* commandBuffer, const void* pSubpassEndInfo) {
+    if (!g_Original_vkCmdEndRenderPass2) return;
+    HandleEndRenderPassCommon(commandBuffer, [&]() {
+        g_Original_vkCmdEndRenderPass2(commandBuffer, pSubpassEndInfo);
+    });
+}
+
+void Hooked_vkCmdEndRenderPass2KHR(void* commandBuffer, const void* pSubpassEndInfo) {
+    if (!g_Original_vkCmdEndRenderPass2KHR) return;
+    HandleEndRenderPassCommon(commandBuffer, [&]() {
+        g_Original_vkCmdEndRenderPass2KHR(commandBuffer, pSubpassEndInfo);
+    });
+}
+
+void Hooked_vkCmdEndRendering(void* commandBuffer) {
+    if (!g_Original_vkCmdEndRendering) return;
+    HandleEndRenderPassCommon(commandBuffer, [&]() {
+        g_Original_vkCmdEndRendering(commandBuffer);
+    });
+}
+
+void Hooked_vkCmdEndRenderingKHR(void* commandBuffer) {
+    if (!g_Original_vkCmdEndRenderingKHR) return;
+    HandleEndRenderPassCommon(commandBuffer, [&]() {
+        g_Original_vkCmdEndRenderingKHR(commandBuffer);
+    });
 }
 
 void Hooked_vkCmdResolveImage(void* commandBuffer, void* srcImage, uint32_t srcImageLayout, void* dstImage, uint32_t dstImageLayout, uint32_t regionCount, const void* pRegions) {
@@ -1942,32 +2503,51 @@ struct VkHookEntry {
 
 inline const VkHookEntry* GetDeviceVkHooks(size_t& outCount) {
     static const VkHookEntry kEntries[] = {
-        { "vkCreateDevice",             reinterpret_cast<void*>(&Hooked_vkCreateDevice),             reinterpret_cast<void**>(&g_Original_vkCreateDevice),             true  },
-        { "vkQueuePresentKHR",          reinterpret_cast<void*>(&Hooked_vkQueuePresentKHR),          reinterpret_cast<void**>(&g_Original_vkQueuePresentKHR),          true  },
-        { "vkCreateSwapchainKHR",       reinterpret_cast<void*>(&Hooked_vkCreateSwapchainKHR),       reinterpret_cast<void**>(&g_Original_vkCreateSwapchainKHR),       true  },
-        { "vkDestroySwapchainKHR",      reinterpret_cast<void*>(&Hooked_vkDestroySwapchainKHR),      reinterpret_cast<void**>(&g_Original_vkDestroySwapchainKHR),      true  },
-        { "vkGetSwapchainImagesKHR",    reinterpret_cast<void*>(&Hooked_vkGetSwapchainImagesKHR),    reinterpret_cast<void**>(&g_Original_vkGetSwapchainImagesKHR),    true  },
-        { "vkAcquireNextImageKHR",      reinterpret_cast<void*>(&Hooked_vkAcquireNextImageKHR),      reinterpret_cast<void**>(&g_Original_vkAcquireNextImageKHR),      true  },
-        { "vkAcquireNextImage2KHR",     reinterpret_cast<void*>(&Hooked_vkAcquireNextImage2KHR),     reinterpret_cast<void**>(&g_Original_vkAcquireNextImage2KHR),     false },
-        { "vkCmdSetViewport",           reinterpret_cast<void*>(&Hooked_vkCmdSetViewport),           reinterpret_cast<void**>(&g_Original_vkCmdSetViewport),           true  },
-        { "vkCmdSetScissor",            reinterpret_cast<void*>(&Hooked_vkCmdSetScissor),            reinterpret_cast<void**>(&g_Original_vkCmdSetScissor),            true  },
-        { "vkCmdBeginRenderPass",       reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderPass),       reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderPass),       true  },
-        { "vkCmdEndRenderPass",         reinterpret_cast<void*>(&Hooked_vkCmdEndRenderPass),         reinterpret_cast<void**>(&g_Original_vkCmdEndRenderPass),         true  },
-        { "vkCmdResolveImage",          reinterpret_cast<void*>(&Hooked_vkCmdResolveImage),          reinterpret_cast<void**>(&g_Original_vkCmdResolveImage),          false },
-        { "vkCmdDraw",                  reinterpret_cast<void*>(&Hooked_vkCmdDraw),                  reinterpret_cast<void**>(&g_Original_vkCmdDraw),                  true  },
-        { "vkCmdDrawIndexed",           reinterpret_cast<void*>(&Hooked_vkCmdDrawIndexed),           reinterpret_cast<void**>(&g_Original_vkCmdDrawIndexed),           true  },
-        { "vkCmdSetSampleLocationsEXT", reinterpret_cast<void*>(&Hooked_vkCmdSetSampleLocationsEXT), reinterpret_cast<void**>(&g_Original_vkCmdSetSampleLocationsEXT), false },
-        { "vkCreateSampler",            reinterpret_cast<void*>(&Hooked_vkCreateSampler),            reinterpret_cast<void**>(&g_Original_vkCreateSampler),            true  },
-        { "vkCreateImage",              reinterpret_cast<void*>(&Hooked_vkCreateImage),              reinterpret_cast<void**>(&g_Original_vkCreateImage),              true  },
-        { "vkDestroyImage",             reinterpret_cast<void*>(&Hooked_vkDestroyImage),             reinterpret_cast<void**>(&g_Original_vkDestroyImage),             true  },
-        { "vkCreateImageView",          reinterpret_cast<void*>(&Hooked_vkCreateImageView),          reinterpret_cast<void**>(&g_Original_vkCreateImageView),          true  },
-        { "vkDestroyImageView",         reinterpret_cast<void*>(&Hooked_vkDestroyImageView),         reinterpret_cast<void**>(&g_Original_vkDestroyImageView),         true  },
-        { "vkCreateFramebuffer",        reinterpret_cast<void*>(&Hooked_vkCreateFramebuffer),        reinterpret_cast<void**>(&g_Original_vkCreateFramebuffer),        true  },
-        { "vkDestroyFramebuffer",       reinterpret_cast<void*>(&Hooked_vkDestroyFramebuffer),       reinterpret_cast<void**>(&g_Original_vkDestroyFramebuffer),       true  },
-        { "vkCreateRenderPass",         reinterpret_cast<void*>(&Hooked_vkCreateRenderPass),         reinterpret_cast<void**>(&g_Original_vkCreateRenderPass),         true  },
-        { "vkCreateRenderPass2",        reinterpret_cast<void*>(&Hooked_vkCreateRenderPass2),        reinterpret_cast<void**>(&g_Original_vkCreateRenderPass2),        true  },
-        { "vkCreateRenderPass2KHR",     reinterpret_cast<void*>(&Hooked_vkCreateRenderPass2KHR),     reinterpret_cast<void**>(&g_Original_vkCreateRenderPass2KHR),     false },
-        { "vkDestroyRenderPass",        reinterpret_cast<void*>(&Hooked_vkDestroyRenderPass),        reinterpret_cast<void**>(&g_Original_vkDestroyRenderPass),        true  }
+        { "vkCreateDevice",                     reinterpret_cast<void*>(&Hooked_vkCreateDevice),                     reinterpret_cast<void**>(&g_Original_vkCreateDevice),                     true  },
+        { "vkDestroyDevice",                    reinterpret_cast<void*>(&Hooked_vkDestroyDevice),                    reinterpret_cast<void**>(&g_Original_vkDestroyDevice),                    false },
+        { "vkQueuePresentKHR",                  reinterpret_cast<void*>(&Hooked_vkQueuePresentKHR),                  reinterpret_cast<void**>(&g_Original_vkQueuePresentKHR),                  true  },
+        { "vkCreateSwapchainKHR",               reinterpret_cast<void*>(&Hooked_vkCreateSwapchainKHR),               reinterpret_cast<void**>(&g_Original_vkCreateSwapchainKHR),               true  },
+        { "vkDestroySwapchainKHR",              reinterpret_cast<void*>(&Hooked_vkDestroySwapchainKHR),              reinterpret_cast<void**>(&g_Original_vkDestroySwapchainKHR),              true  },
+        { "vkGetSwapchainImagesKHR",            reinterpret_cast<void*>(&Hooked_vkGetSwapchainImagesKHR),            reinterpret_cast<void**>(&g_Original_vkGetSwapchainImagesKHR),            true  },
+        { "vkAcquireNextImageKHR",              reinterpret_cast<void*>(&Hooked_vkAcquireNextImageKHR),              reinterpret_cast<void**>(&g_Original_vkAcquireNextImageKHR),              true  },
+        { "vkAcquireNextImage2KHR",             reinterpret_cast<void*>(&Hooked_vkAcquireNextImage2KHR),             reinterpret_cast<void**>(&g_Original_vkAcquireNextImage2KHR),             false },
+        { "vkCmdSetViewport",                   reinterpret_cast<void*>(&Hooked_vkCmdSetViewport),                   reinterpret_cast<void**>(&g_Original_vkCmdSetViewport),                   true  },
+        { "vkCmdSetScissor",                    reinterpret_cast<void*>(&Hooked_vkCmdSetScissor),                    reinterpret_cast<void**>(&g_Original_vkCmdSetScissor),                    true  },
+        { "vkCmdSetViewportWithCount",          reinterpret_cast<void*>(&Hooked_vkCmdSetViewportWithCount),          reinterpret_cast<void**>(&g_Original_vkCmdSetViewportWithCount),          false },
+        { "vkCmdSetViewportWithCountEXT",       reinterpret_cast<void*>(&Hooked_vkCmdSetViewportWithCountEXT),       reinterpret_cast<void**>(&g_Original_vkCmdSetViewportWithCountEXT),       false },
+        { "vkCmdSetScissorWithCount",           reinterpret_cast<void*>(&Hooked_vkCmdSetScissorWithCount),           reinterpret_cast<void**>(&g_Original_vkCmdSetScissorWithCount),           false },
+        { "vkCmdSetScissorWithCountEXT",        reinterpret_cast<void*>(&Hooked_vkCmdSetScissorWithCountEXT),        reinterpret_cast<void**>(&g_Original_vkCmdSetScissorWithCountEXT),        false },
+        { "vkCmdBeginRenderPass",               reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderPass),               reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderPass),               true  },
+        { "vkCmdEndRenderPass",                 reinterpret_cast<void*>(&Hooked_vkCmdEndRenderPass),                 reinterpret_cast<void**>(&g_Original_vkCmdEndRenderPass),                 true  },
+        { "vkCmdBeginRenderPass2",              reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderPass2),              reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderPass2),              false },
+        { "vkCmdEndRenderPass2",                reinterpret_cast<void*>(&Hooked_vkCmdEndRenderPass2),                reinterpret_cast<void**>(&g_Original_vkCmdEndRenderPass2),                false },
+        { "vkCmdBeginRenderPass2KHR",           reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderPass2KHR),           reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderPass2KHR),           false },
+        { "vkCmdEndRenderPass2KHR",             reinterpret_cast<void*>(&Hooked_vkCmdEndRenderPass2KHR),             reinterpret_cast<void**>(&g_Original_vkCmdEndRenderPass2KHR),             false },
+        { "vkCmdBeginRendering",                reinterpret_cast<void*>(&Hooked_vkCmdBeginRendering),                reinterpret_cast<void**>(&g_Original_vkCmdBeginRendering),                false },
+        { "vkCmdEndRendering",                  reinterpret_cast<void*>(&Hooked_vkCmdEndRendering),                  reinterpret_cast<void**>(&g_Original_vkCmdEndRendering),                  false },
+        { "vkCmdBeginRenderingKHR",             reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderingKHR),             reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderingKHR),             false },
+        { "vkCmdEndRenderingKHR",               reinterpret_cast<void*>(&Hooked_vkCmdEndRenderingKHR),               reinterpret_cast<void**>(&g_Original_vkCmdEndRenderingKHR),               false },
+        { "vkCmdResolveImage",                  reinterpret_cast<void*>(&Hooked_vkCmdResolveImage),                  reinterpret_cast<void**>(&g_Original_vkCmdResolveImage),                  false },
+        { "vkCmdDraw",                          reinterpret_cast<void*>(&Hooked_vkCmdDraw),                          reinterpret_cast<void**>(&g_Original_vkCmdDraw),                          true  },
+        { "vkCmdDrawIndexed",                   reinterpret_cast<void*>(&Hooked_vkCmdDrawIndexed),                   reinterpret_cast<void**>(&g_Original_vkCmdDrawIndexed),                   true  },
+        { "vkCmdDrawIndirect",                  reinterpret_cast<void*>(&Hooked_vkCmdDrawIndirect),                  reinterpret_cast<void**>(&g_Original_vkCmdDrawIndirect),                  false },
+        { "vkCmdDrawIndexedIndirect",           reinterpret_cast<void*>(&Hooked_vkCmdDrawIndexedIndirect),           reinterpret_cast<void**>(&g_Original_vkCmdDrawIndexedIndirect),           false },
+        { "vkCmdDrawIndirectCount",             reinterpret_cast<void*>(&Hooked_vkCmdDrawIndirectCount),             reinterpret_cast<void**>(&g_Original_vkCmdDrawIndirectCount),             false },
+        { "vkCmdDrawIndexedIndirectCount",      reinterpret_cast<void*>(&Hooked_vkCmdDrawIndexedIndirectCount),      reinterpret_cast<void**>(&g_Original_vkCmdDrawIndexedIndirectCount),      false },
+        { "vkCmdDrawIndirectCountKHR",          reinterpret_cast<void*>(&Hooked_vkCmdDrawIndirectCountKHR),          reinterpret_cast<void**>(&g_Original_vkCmdDrawIndirectCountKHR),          false },
+        { "vkCmdDrawIndexedIndirectCountKHR",   reinterpret_cast<void*>(&Hooked_vkCmdDrawIndexedIndirectCountKHR),   reinterpret_cast<void**>(&g_Original_vkCmdDrawIndexedIndirectCountKHR),   false },
+        { "vkCmdSetSampleLocationsEXT",         reinterpret_cast<void*>(&Hooked_vkCmdSetSampleLocationsEXT),         reinterpret_cast<void**>(&g_Original_vkCmdSetSampleLocationsEXT),         false },
+        { "vkCreateSampler",                    reinterpret_cast<void*>(&Hooked_vkCreateSampler),                    reinterpret_cast<void**>(&g_Original_vkCreateSampler),                    true  },
+        { "vkCreateImage",                      reinterpret_cast<void*>(&Hooked_vkCreateImage),                      reinterpret_cast<void**>(&g_Original_vkCreateImage),                      true  },
+        { "vkDestroyImage",                     reinterpret_cast<void*>(&Hooked_vkDestroyImage),                     reinterpret_cast<void**>(&g_Original_vkDestroyImage),                     true  },
+        { "vkCreateImageView",                  reinterpret_cast<void*>(&Hooked_vkCreateImageView),                  reinterpret_cast<void**>(&g_Original_vkCreateImageView),                  true  },
+        { "vkDestroyImageView",                 reinterpret_cast<void*>(&Hooked_vkDestroyImageView),                 reinterpret_cast<void**>(&g_Original_vkDestroyImageView),                 true  },
+        { "vkCreateFramebuffer",                reinterpret_cast<void*>(&Hooked_vkCreateFramebuffer),                reinterpret_cast<void**>(&g_Original_vkCreateFramebuffer),                true  },
+        { "vkDestroyFramebuffer",               reinterpret_cast<void*>(&Hooked_vkDestroyFramebuffer),               reinterpret_cast<void**>(&g_Original_vkDestroyFramebuffer),               true  },
+        { "vkCreateRenderPass",                 reinterpret_cast<void*>(&Hooked_vkCreateRenderPass),                 reinterpret_cast<void**>(&g_Original_vkCreateRenderPass),                 true  },
+        { "vkCreateRenderPass2",                reinterpret_cast<void*>(&Hooked_vkCreateRenderPass2),                reinterpret_cast<void**>(&g_Original_vkCreateRenderPass2),                true  },
+        { "vkCreateRenderPass2KHR",             reinterpret_cast<void*>(&Hooked_vkCreateRenderPass2KHR),             reinterpret_cast<void**>(&g_Original_vkCreateRenderPass2KHR),             false },
+        { "vkDestroyRenderPass",                reinterpret_cast<void*>(&Hooked_vkDestroyRenderPass),                reinterpret_cast<void**>(&g_Original_vkDestroyRenderPass),                true  }
     };
     outCount = sizeof(kEntries) / sizeof(kEntries[0]);
     return kEntries;
@@ -1988,15 +2568,25 @@ void* Hooked_vkGetDeviceProcAddr(void* device, const char* pName) {
         return nullptr;
     }
 
+    static std::atomic<bool> s_loggedFirstDevProc{ false };
+    if (device && !s_loggedFirstDevProc.exchange(true, std::memory_order_relaxed)) {
+        CBR_LOG_INFO("Hooked_vkGetDeviceProcAddr active (first device=%p, first proc='%s').", device, pName);
+    }
+
     void* realProc = g_Original_vkGetDeviceProcAddr(device, pName);
     if (!realProc) {
         return nullptr;
+    }
+
+    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+        return reinterpret_cast<void*>(&Hooked_vkGetDeviceProcAddr);
     }
 
     size_t count = 0;
     const VkHookEntry* entries = GetDeviceVkHooks(count);
     for (size_t i = 0; i < count; ++i) {
         if (std::strcmp(pName, entries[i].name) == 0) {
+            std::lock_guard<std::mutex> lock(g_vkProcResolveMutex);
             if (!*entries[i].origSlot) {
                 *entries[i].origSlot = realProc;
             }
@@ -2016,10 +2606,23 @@ void* Hooked_vkGetInstanceProcAddr(void* instance, const char* pName) {
         return nullptr;
     }
 
+    if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) {
+        return reinterpret_cast<void*>(&Hooked_vkGetInstanceProcAddr);
+    }
+
+    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+        std::lock_guard<std::mutex> lock(g_vkProcResolveMutex);
+        if (!g_Original_vkGetDeviceProcAddr) {
+            g_Original_vkGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(realProc);
+        }
+        return reinterpret_cast<void*>(&Hooked_vkGetDeviceProcAddr);
+    }
+
     size_t devCount = 0;
     const VkHookEntry* devEntries = GetDeviceVkHooks(devCount);
     for (size_t i = 0; i < devCount; ++i) {
         if (std::strcmp(pName, devEntries[i].name) == 0) {
+            std::lock_guard<std::mutex> lock(g_vkProcResolveMutex);
             if (!*devEntries[i].origSlot) {
                 *devEntries[i].origSlot = realProc;
             }
@@ -2031,6 +2634,7 @@ void* Hooked_vkGetInstanceProcAddr(void* instance, const char* pName) {
     const VkHookEntry* instEntries = GetInstanceVkHooks(instCount);
     for (size_t i = 0; i < instCount; ++i) {
         if (std::strcmp(pName, instEntries[i].name) == 0) {
+            std::lock_guard<std::mutex> lock(g_vkProcResolveMutex);
             if (!*instEntries[i].origSlot) {
                 *instEntries[i].origSlot = realProc;
             }
@@ -2038,12 +2642,6 @@ void* Hooked_vkGetInstanceProcAddr(void* instance, const char* pName) {
         }
     }
 
-    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
-        if (!g_Original_vkGetDeviceProcAddr) {
-            g_Original_vkGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(realProc);
-        }
-        return reinterpret_cast<void*>(&Hooked_vkGetDeviceProcAddr);
-    }
     return realProc;
 }
 
@@ -2096,6 +2694,14 @@ bool HookManager::InstallVulkanHooks() {
                       reinterpret_cast<void**>(&g_Original_vkGetInstanceProcAddr),
                       true);
 
+    installExportHook("vkGetDeviceProcAddr",
+                      reinterpret_cast<void*>(&Hooked_vkGetDeviceProcAddr),
+                      reinterpret_cast<void**>(&g_Original_vkGetDeviceProcAddr),
+                      true);
+
+    RenderTargetManager::Get().SetRawVulkanDeviceProcResolver(&ResolveRawVkDeviceProc);
+    ReconstructionPass::Get().SetRawVulkanDeviceProcResolver(&ResolveRawVkDeviceProc);
+
     size_t instCount = 0;
     const VkHookEntry* instEntries = GetInstanceVkHooks(instCount);
     for (size_t i = 0; i < instCount; ++i) {
@@ -2131,6 +2737,8 @@ bool HookManager::InstallVulkanHooks() {
 void HookManager::UninstallVulkanHooks() {
     if (m_vulkanHooked.load()) {
         CBR_LOG_INFO("Restoring original Vulkan function dispatch table (scoped M-04 teardown).");
+        RenderTargetManager::Get().SetRawVulkanDeviceProcResolver(nullptr);
+        ReconstructionPass::Get().SetRawVulkanDeviceProcResolver(nullptr);
         std::lock_guard<std::mutex> lock(g_vkHookMutex);
         for (void* target : g_HookedVulkanTargets) {
             if (target) {
@@ -2146,15 +2754,34 @@ void HookManager::UninstallVulkanHooks() {
         g_Original_vkCreateSwapchainKHR = nullptr;
         g_Original_vkDestroySwapchainKHR = nullptr;
         g_Original_vkCreateDevice = nullptr;
+        g_Original_vkDestroyDevice = nullptr;
         g_Original_vkGetSwapchainImagesKHR = nullptr;
         g_Original_vkAcquireNextImageKHR = nullptr;
         g_Original_vkAcquireNextImage2KHR = nullptr;
         g_Original_vkCmdSetViewport = nullptr;
         g_Original_vkCmdSetScissor = nullptr;
+        g_Original_vkCmdSetViewportWithCount = nullptr;
+        g_Original_vkCmdSetViewportWithCountEXT = nullptr;
+        g_Original_vkCmdSetScissorWithCount = nullptr;
+        g_Original_vkCmdSetScissorWithCountEXT = nullptr;
         g_Original_vkCmdBeginRenderPass = nullptr;
         g_Original_vkCmdEndRenderPass = nullptr;
+        g_Original_vkCmdBeginRenderPass2 = nullptr;
+        g_Original_vkCmdEndRenderPass2 = nullptr;
+        g_Original_vkCmdBeginRenderPass2KHR = nullptr;
+        g_Original_vkCmdEndRenderPass2KHR = nullptr;
+        g_Original_vkCmdBeginRendering = nullptr;
+        g_Original_vkCmdEndRendering = nullptr;
+        g_Original_vkCmdBeginRenderingKHR = nullptr;
+        g_Original_vkCmdEndRenderingKHR = nullptr;
         g_Original_vkCmdDraw = nullptr;
         g_Original_vkCmdDrawIndexed = nullptr;
+        g_Original_vkCmdDrawIndirect = nullptr;
+        g_Original_vkCmdDrawIndexedIndirect = nullptr;
+        g_Original_vkCmdDrawIndirectCount = nullptr;
+        g_Original_vkCmdDrawIndexedIndirectCount = nullptr;
+        g_Original_vkCmdDrawIndirectCountKHR = nullptr;
+        g_Original_vkCmdDrawIndexedIndirectCountKHR = nullptr;
         g_Original_vkCmdSetSampleLocationsEXT = nullptr;
         g_Original_vkCreateSampler = nullptr;
         g_Original_vkCreateImage = nullptr;
@@ -2171,6 +2798,7 @@ void HookManager::UninstallVulkanHooks() {
         g_Original_vkGetPhysicalDeviceProperties = nullptr;
         g_Original_vkGetPhysicalDeviceMemoryProperties = nullptr;
         g_Original_vkCmdResolveImage = nullptr;
+        g_activeDevice.store(nullptr, std::memory_order_release);
         g_pendingResolveColorImage.store(nullptr, std::memory_order_release);
         {
             std::lock_guard<std::mutex> attLock(g_attachmentMutex);
@@ -2179,16 +2807,9 @@ void HookManager::UninstallVulkanHooks() {
             g_framebuffers.clear();
             g_renderPasses.clear();
         }
-        for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
-            g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
-            g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
-            g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
-            g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
-            g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
-            g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
-            g_passSlots[i].hasSavedScissor.store(false, std::memory_order_relaxed);
-        }
+        ResetAllPassSlots();
         g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
+        g_loggedFirstScenePassSuccess.store(false, std::memory_order_relaxed);
     }
 }
 

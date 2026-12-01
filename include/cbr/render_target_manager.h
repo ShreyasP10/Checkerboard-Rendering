@@ -80,8 +80,13 @@ public:
     void Shutdown();
 
     // Vulkan GPU resource management (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+    using RawVkDeviceProcFn = void* (*)(void* device, const char* name);
+    void SetRawVulkanDeviceProcResolver(RawVkDeviceProcFn fn) {
+        m_rawVkDeviceProcFn.store(fn, std::memory_order_release);
+    }
     bool CreateVulkanResources(void* vkDevice, void* vkPhysicalDevice);
     void DestroyVulkanResources();
+    [[nodiscard]] void* GetVulkanDevice() const { return m_vkDevice; }
     [[nodiscard]] const VulkanRenderTargetSet& GetVulkanResources() const { return m_vkResources; }
     [[nodiscard]] bool AreVulkanResourcesCreated() const { return m_vkResourcesCreated.load(); }
     void SetVulkanImageLayout(void* vkImage, uint32_t newLayout);
@@ -114,7 +119,7 @@ public:
     [[nodiscard]] bool CanCopyToQuarterDepth(const VulkanImageMetadata& srcMeta) const;
     [[nodiscard]] bool CanCopyToVelocity(const VulkanImageMetadata& srcMeta) const;
     void SetPreferredVulkanDepthFormat(uint32_t format) {
-        if (format == 126u || format == 130u) {
+        if (format == 124u || format == 126u || format == 129u || format == 130u) {
             m_preferredVulkanDepthFormat.store(format, std::memory_order_release);
         }
     }
@@ -162,6 +167,7 @@ private:
     std::atomic<bool>         m_forceHistoryReset{ false };
     std::atomic<size_t>       m_totalAllocatedVramBytes{ 0 };
     std::atomic<uint32_t>     m_preferredVulkanDepthFormat{ 130u }; // Default 130 = D32_SFLOAT_S8_UINT (RDR2); 126 = D32_SFLOAT (F-01)
+    std::atomic<RawVkDeviceProcFn> m_rawVkDeviceProcFn{ nullptr };
     std::atomic<bool>         m_initialized{ false };
 };
 
