@@ -1346,19 +1346,17 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
     bool sampleRateSupported = false;
     if (physicalDevice) {
         PFN_vkGetPhysicalDeviceFeatures pfnGetFeats = nullptr;
-        if (g_Original_vkGetInstanceProcAddr) {
+#if defined(_WIN32)
+        HMODULE mod = GetModuleHandleA("vulkan-1.dll");
+        if (mod) {
+            pfnGetFeats = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
+                reinterpret_cast<void*>(GetProcAddress(mod, "vkGetPhysicalDeviceFeatures")));
+        }
+#endif
+        if (!pfnGetFeats && g_Original_vkGetInstanceProcAddr) {
             pfnGetFeats = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
                 g_Original_vkGetInstanceProcAddr(nullptr, "vkGetPhysicalDeviceFeatures"));
         }
-#if defined(_WIN32)
-        if (!pfnGetFeats) {
-            HMODULE mod = GetModuleHandleA("vulkan-1.dll");
-            if (mod) {
-                pfnGetFeats = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
-                    reinterpret_cast<void*>(GetProcAddress(mod, "vkGetPhysicalDeviceFeatures")));
-            }
-        }
-#endif
         if (pfnGetFeats) {
             MinimalVkPhysicalDeviceFeatures supported{};
             pfnGetFeats(physicalDevice, &supported);
@@ -1424,9 +1422,13 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
                                 hasFeatures2 = true;
                                 break;
                             }
-                            const void* nxt = nullptr;
-                            std::memcpy(&nxt, reinterpret_cast<const uint8_t*>(cursor) + sizeof(uint64_t), sizeof(nxt));
-                            cursor = nxt;
+                            struct MinimalVkBaseInStructure {
+                                uint32_t    sType;
+                                const void* pNext;
+                            };
+                            MinimalVkBaseInStructure base{};
+                            std::memcpy(&base, cursor, sizeof(base));
+                            cursor = base.pNext;
                         }
                         if (!hasFeatures2) {
                             modFeatures.features[kVkFeatureSampleRateShadingIndex] = 1u;

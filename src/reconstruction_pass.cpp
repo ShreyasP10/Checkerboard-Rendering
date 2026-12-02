@@ -2235,7 +2235,7 @@ ReconstructionPushConstants BuildReconstructionPushConstants(uint32_t frameIndex
     pc.enableMotionDilation = config.enableMotionDilation ? 1u : 0u;
     pc.jitterCompensation = config.jitterCompensation;
     const bool useStrategyB = (config.samplingStrategy == SamplingStrategy::StrategyB) &&
-                              !m_forceStrategyA.load(std::memory_order_acquire);
+                              !ReconstructionPass::Get().IsForcingStrategyA();
     pc.shiftDirection = useStrategyB
         ? 0
         : ((config.jitterDirection < 0) ? -1 : 1);
@@ -2780,7 +2780,7 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     };
     preXfer[preXferCount++] = {
         gameDepthImage, depthLayout, kVkImageLayoutTransferSrcOptimal,
-        kVkAccessDepthStencilAttachmentWriteBit | kVkAccessShaderReadBit, kVkAccessTransferReadBit, depthAspect
+        kVkAccessDepthStencilReadWriteBits | kVkAccessShaderReadBit, kVkAccessTransferReadBit, depthAspect
     };
     preXfer[preXferCount++] = {
         res.quarterDepth.image, qDepthOld, kVkImageLayoutTransferDstOptimal,
@@ -2810,7 +2810,7 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     }
     TransitionImageBarriers(
         vkCommandBuffer,
-        kVkPipelineStageColorAttachmentOutputBit | kVkPipelineStageLateFragmentTestsBit |
+        kVkPipelineStageColorAttachmentOutputBit | kVkPipelineStageDepthStencilTestsBits |
         kVkPipelineStageFragmentShaderBit | kVkPipelineStageComputeShaderBit,
         kVkPipelineStageTransferBit,
         preXfer, preXferCount);
@@ -2871,8 +2871,8 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     uint32_t restoreColorStage = kVkPipelineStageColorAttachmentOutputBit;
     uint32_t restoreColorAccess = kVkAccessColorAttachmentWriteBit;
     StageAccessForLayout(colorLayout, colorAspect, restoreColorStage, restoreColorAccess);
-    uint32_t restoreDepthStage = kVkPipelineStageLateFragmentTestsBit;
-    uint32_t restoreDepthAccess = kVkAccessDepthStencilAttachmentWriteBit;
+    uint32_t restoreDepthStage = kVkPipelineStageDepthStencilTestsBits;
+    uint32_t restoreDepthAccess = kVkAccessDepthStencilReadWriteBits;
     StageAccessForLayout(depthLayout, depthAspect, restoreDepthStage, restoreDepthAccess);
     const uint32_t presOutOld = RenderTargetManager::Get().GetVulkanImageLayout(res.presentOut.image);
 
@@ -2944,6 +2944,24 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     }
     RenderTargetManager::Get().SwapHistoryBuffers();
     const uint32_t justWrittenIdx = RenderTargetManager::Get().GetCurrentHistoryIndex() & 1u;
+    const uint32_t otherIdx = 1u - justWrittenIdx;
+
+    // Stage 1 -> Stage 2 barrier: flush Stage 1 storage writes to sampled read + ensure unused historyDepth slot is GENERAL
+    const uint32_t hColOld = RenderTargetManager::Get().GetVulkanImageLayout(res.historyColor[justWrittenIdx].image);
+    const uint32_t hDepOld = RenderTargetManager::Get().GetVulkanImageLayout(res.historyDepth[justWrittenIdx].image);
+    const uint32_t oDepOld = RenderTargetManager::Get().GetVulkanImageLayout(res.historyDepth[otherIdx].image);
+    const VulkanImageTransition midStage[3] = {
+        { res.historyColor[justWrittenIdx].image, hColOld, kVkImageLayoutShaderReadOnlyOptimal,
+          kVkAccessShaderWriteBit, kVkAccessShaderReadBit, res.historyColor[justWrittenIdx].aspectMask },
+        { res.historyDepth[justWrittenIdx].image, hDepOld, kVkImageLayoutShaderReadOnlyOptimal,
+          kVkAccessShaderWriteBit, kVkAccessShaderReadBit, res.historyDepth[justWrittenIdx].aspectMask },
+        { res.historyDepth[otherIdx].image, oDepOld, kVkImageLayoutGeneral,
+          0u, kVkAccessShaderWriteBit, res.historyDepth[otherIdx].aspectMask }
+    };
+    TransitionImageBarriers(vkCommandBuffer,
+                            kVkPipelineStageComputeShaderBit,
+                            kVkPipelineStageComputeShaderBit,
+                            midStage, 3u);
 
     // Stage 2: Guided Present Composite (bind 1920x1080 Sony CBR history + graded guide -> presentOut)
     if (m_presentCameraUboMapped) {
