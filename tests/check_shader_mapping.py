@@ -21,7 +21,7 @@ def _check_coords(x: int, y: int, target_w: int, target_h: int) -> None:
     if target_w <= 0 or target_h <= 0:
         raise ValueError("target dimensions must be positive")
 
-def cpp_map_pixel_to_sample(x: int, y: int, frame_parity: int, shift_dir: int = 1, target_w: int = 0) -> Dict[str, int]:
+def cpp_map_pixel_to_sample(x: int, y: int, frame_parity: int, shift_dir: int, target_w: int) -> Dict[str, int]:
     if x < 0 or y < 0:
         raise ValueError(f"pixel coords must be >= 0, got ({x}, {y})")
     if frame_parity not in (0, 1):
@@ -130,9 +130,9 @@ def test_mapping_equivalence():
     print(f"[PASS] Verified mapping equivalence across {tested} coordinate combinations.")
 
 def test_two_frame_coverage():
-    # Verify 100% 4-quadrant coverage across 2 frames for 2x2 pixel blocks
+    # Verify 100% 4-quadrant coverage across 2 frames for interior 2x2 pixel blocks (x in [2, 62))
     for shift_dir in [1, -1, 0]:
-        for block_x in range(0, 64, 2):
+        for block_x in range(2, 62, 2):
             for block_y in range(0, 64, 2):
                 pixels = [
                     (block_x, block_y),
@@ -140,14 +140,16 @@ def test_two_frame_coverage():
                     (block_x, block_y + 1),
                     (block_x + 1, block_y + 1),
                 ]
-                f0_active = [p for p in pixels if cpp_map_pixel_to_sample(p[0], p[1], 0, shift_dir)["active"]]
-                f1_active = [p for p in pixels if cpp_map_pixel_to_sample(p[0], p[1], 1, shift_dir)["active"]]
+                f0_active = [p for p in pixels if cpp_map_pixel_to_sample(p[0], p[1], 0, shift_dir, target_w=64)["active"]]
+                f1_active = [p for p in pixels if cpp_map_pixel_to_sample(p[0], p[1], 1, shift_dir, target_w=64)["active"]]
 
                 assert len(f0_active) == 2, f"Frame 0 active count != 2 at block ({block_x}, {block_y})"
                 assert len(f1_active) == 2, f"Frame 1 active count != 2 at block ({block_x}, {block_y})"
                 assert set(f0_active).isdisjoint(set(f1_active)), f"Overlap between frame 0 and frame 1 at block ({block_x}, {block_y})"
                 assert len(set(f0_active) | set(f1_active)) == 4, f"Incomplete coverage across 2 frames at block ({block_x}, {block_y})"
 
+    assert cpp_map_pixel_to_sample(0, 1, 1, 1, 64)["active"] is False
+    assert cpp_map_pixel_to_sample(63, 0, 1, -1, 64)["active"] is False
     print("[PASS] Verified 100% 4-quadrant coverage across 2 frames.")
 
 def test_source_code_consistency():
@@ -230,6 +232,20 @@ def test_source_code_consistency():
     assert "if (qx < 0 || qx > qMax.x)" in comp_src, "M-17 boundary check missing in cbr_reconstruct.comp"
     assert "if (qx < 0 || qx > qMax.x)" in quad_src, "M-17 boundary check missing in cbr_reconstruct_quad.comp"
     assert "if (qx < 0 || qx > qMax.x)" in hlsl_src, "M-17 boundary check missing in cbr_reconstruct.hlsl"
+
+    # Verify H-NEW-01 LinearizeDepth checks infinite far (f <= 0) before denom in all 3 shaders
+    assert "if (f <= 0.0) return n / max(d, 1e-7);" in comp_src, "H-NEW-01 infinite-far check missing/misordered in cbr_reconstruct.comp"
+    assert "if (f <= 0.0) return n / max(d, 1e-7);" in quad_src, "H-NEW-01 infinite-far check missing/misordered in cbr_reconstruct_quad.comp"
+    assert "if (f <= 0.0f) return n / max(d, 1e-7f);" in hlsl_src, "H-NEW-01 infinite-far check missing/misordered in cbr_reconstruct.hlsl"
+
+    # Verify C-NEW-01: DebugView == 4 uses FetchColor (compiles cleanly with CBR_SINGLE_SAMPLE)
+    assert "g_QuarterColorMSAA.Load(qCoord, 0)" not in hlsl_src, "C-NEW-01 raw MSAA Load breaks CBR_SINGLE_SAMPLE in cbr_reconstruct.hlsl"
+    assert "FetchColor(dbg)" in hlsl_src and "FetchColor(dbg)" in comp_src and "FetchColor(dbg)" in quad_src
+
+    # Verify H-NEW-02: jitterDampener & pre-clamp offScreen synced across GLSL and HLSL
+    for label, src in (("cbr_reconstruct.comp", comp_src), ("cbr_reconstruct_quad.comp", quad_src), ("cbr_reconstruct.hlsl", hlsl_src)):
+        assert "jitterDampener" in src, f"H-NEW-02 jitterDampener missing in {label}"
+        assert "rawHistoryUV" in src and "offScreen" in src, f"H-NEW-02 pre-clamp offScreen missing in {label}"
 
     print("[PASS] Verified source code consistency across GLSL, HLSL, and C++ header.")
 

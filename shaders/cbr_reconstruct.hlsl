@@ -50,8 +50,8 @@ cbuffer CBRConstants : register(b0)
     uint   g_ColorSpace;             // 0 = YCoCg clamp, 1 = RGB clamp, 2 = ICtCp clamp (HDR10/BT.2100)
     uint   g_EnableSpatialFallback;  // 1 = cross-bilateral fallback, 0 = raw current sample
     float2 g_JitterDelta;            // subpixel projection jitter delta (jc - jp)
-        uint   g_EnableMotionDilation;  // 1 = closest-depth motion dilation over the active 3x3 neighbours
-    float  g_JitterCompensation;    // multiplier on g_JitterDelta (default 0: whole-pixel jitter is absorbed by the mapping)
+    uint   g_EnableMotionDilation;   // 1 = closest-depth motion dilation over the active 3x3 neighbours
+    float  g_JitterCompensation;     // multiplier on g_JitterDelta (default 0: whole-pixel jitter is absorbed by the mapping)
     int    g_ShiftDirection;        // odd-frame sampling-grid shift: +1 / -1 (include/cbr/checkerboard_mapping.h)
     uint   g_DepthMode;             // 0 = Standard (0 near .. 1 far), 1 = Reversed (1 near .. 0 far)
     float  g_DepthNear;             // camera near plane
@@ -202,9 +202,10 @@ float LinearizeDepth(float d) {
         float n = g_DepthNear;
         float f = g_DepthFar;
         if (g_DepthMode == 1u) {
+            if (f <= 0.0f) return n / max(d, 1e-7f);
             float denom = (n + d * (f - n));
             if (abs(denom) < 1e-7f || isnan(denom) || isinf(denom)) return asfloat(0x7fc00000u);
-            return (f > 0.0f) ? (n * f) / denom : n / max(d, 1e-7f);
+            return (n * f) / denom;
         }
         float denom = (f - d * (f - n));
         if (abs(denom) < 1e-7f || isinf(denom) || isnan(denom)) return asfloat(0x7fc00000u);
@@ -607,7 +608,11 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         // Shows the raw quarter-resolution texel without cardinal averaging
         int2 qMax = max(int2(g_TargetResolution * 0.5f) - int2(1, 1), int2(0, 0));
         int2 qCoord = clamp(pixelCoord >> 1, int2(0, 0), qMax);
-        finalColor = g_QuarterColorMSAA.Load(qCoord, 0).rgb;
+        CbrSample dbg;
+        dbg.isActive = true;
+        dbg.quarter = qCoord;
+        dbg.sampleIdx = 0;
+        finalColor = FetchColor(dbg);
     } else if (g_DebugView == 5u) {
         // Spatial baseline resolve: average of 4 cardinal samples for reconstructed pixels
         // (direct visual A/B baseline comparison against temporal CBR, matching reference Space toggle)
@@ -618,8 +623,18 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
 
     // Final defensive NaN/Inf sanitization before UAV store
     if (any(isnan(finalColor)) || any(isinf(finalColor))) {
-        float3 fallback = isCurrentSampleActive ? currentColor : cardinalColor[0];
-        finalColor = any(isnan(fallback)) || any(isinf(fallback)) ? float3(0.0f, 0.0f, 0.0f) : fallback;
+        float3 sanitized = float3(0.0f, 0.0f, 0.0f);
+        if (isCurrentSampleActive && !any(isnan(currentColor)) && !any(isinf(currentColor))) {
+            sanitized = currentColor;
+        } else {
+            for (int cIdx = 0; cIdx < 4; ++cIdx) {
+                if (!any(isnan(cardinalColor[cIdx])) && !any(isinf(cardinalColor[cIdx]))) {
+                    sanitized = cardinalColor[cIdx];
+                    break;
+                }
+            }
+        }
+        finalColor = sanitized;
     }
 
     // Write final reconstructed pixel to output storage image (alpha = 1.0 for valid history)

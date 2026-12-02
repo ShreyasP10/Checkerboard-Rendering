@@ -66,7 +66,8 @@ bool ParseBool(const std::string& val, bool defaultVal) {
     return defaultVal;
 }
 
-uint32_t ParseUInt(const std::string& val, uint32_t defaultVal, uint32_t minVal, uint32_t maxVal) {
+uint32_t ParseUInt(const std::string& val, uint32_t defaultVal, uint32_t minVal, uint32_t maxVal, bool* outClamped = nullptr) {
+    if (outClamped) *outClamped = false;
     if (val.empty()) return defaultVal;
     try {
         // Reject leading '-' (avoid unsigned wrap-around) and trailing text ("4k" -> rejected)
@@ -77,9 +78,16 @@ uint32_t ParseUInt(const std::string& val, uint32_t defaultVal, uint32_t minVal,
         if (idx == 0 || idx != val.size()) return defaultVal;
         if (result > static_cast<unsigned long long>(UINT32_MAX)) {
             result = UINT32_MAX;
+            if (outClamped) *outClamped = true;
         }
-        if (result < minVal) result = minVal;
-        if (result > maxVal) result = maxVal;
+        if (result < minVal) {
+            result = minVal;
+            if (outClamped) *outClamped = true;
+        }
+        if (result > maxVal) {
+            result = maxVal;
+            if (outClamped) *outClamped = true;
+        }
         return static_cast<uint32_t>(result);
     } catch (...) {
         return defaultVal;
@@ -100,23 +108,36 @@ uint64_t ParseUInt64(const std::string& val, uint64_t defaultVal) {
     }
 }
 
-float ParseFloat(const std::string& val, float defaultVal, float minVal, float maxVal) {
+float ParseFloat(const std::string& val, float defaultVal, float minVal, float maxVal, bool* outClamped = nullptr) {
+    if (outClamped) *outClamped = false;
     if (val.empty()) return defaultVal;
     float result = defaultVal;
     // Locale-independent float parsing (Item 71)
     auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), result);
     if (ec == std::errc() && ptr == val.data() + val.size()) {
         if (std::isnan(result) || std::isinf(result)) return defaultVal;
-        if (result < minVal) result = minVal;
-        if (result > maxVal) result = maxVal;
+        if (result < minVal) {
+            result = minVal;
+            if (outClamped) *outClamped = true;
+        }
+        if (result > maxVal) {
+            result = maxVal;
+            if (outClamped) *outClamped = true;
+        }
         return result;
     }
     try {
         size_t idx = 0;
         result = std::stof(val, &idx);
         if (idx == 0 || idx != val.size() || std::isnan(result) || std::isinf(result)) return defaultVal;
-        if (result < minVal) result = minVal;
-        if (result > maxVal) result = maxVal;
+        if (result < minVal) {
+            result = minVal;
+            if (outClamped) *outClamped = true;
+        }
+        if (result > maxVal) {
+            result = maxVal;
+            if (outClamped) *outClamped = true;
+        }
         return result;
     } catch (...) {
         return defaultVal;
@@ -182,6 +203,22 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
 
     CBRConfig parsed = GetConfig(); // start from current settings
     std::vector<std::string> warnings;
+    auto parseClampedUInt = [&](const std::string& k, const std::string& v, uint32_t defVal, uint32_t minVal, uint32_t maxVal) -> uint32_t {
+        bool clamped = false;
+        const uint32_t res = ParseUInt(v, defVal, minVal, maxVal, &clamped);
+        if (clamped) {
+            warnings.emplace_back("Clamped " + k + " '" + v + "' to range [" + std::to_string(minVal) + ", " + std::to_string(maxVal) + "].");
+        }
+        return res;
+    };
+    auto parseClampedFloat = [&](const std::string& k, const std::string& v, float defVal, float minVal, float maxVal) -> float {
+        bool clamped = false;
+        const float res = ParseFloat(v, defVal, minVal, maxVal, &clamped);
+        if (clamped) {
+            warnings.emplace_back("Clamped " + k + " '" + v + "' to valid range.");
+        }
+        return res;
+    };
     std::string line;
     std::string currentSection;
     size_t lineCount = 0;
@@ -213,9 +250,9 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
             if (key == "Enabled") {
                 parsed.enabled = ParseBool(val, parsed.enabled);
             } else if (key == "TargetWidth") {
-                parsed.targetWidth = MakeEvenUp(ParseUInt(val, parsed.targetWidth, kMinTargetWidth, kMaxTargetWidth));
+                parsed.targetWidth = MakeEvenUp(parseClampedUInt(key, val, parsed.targetWidth, kMinTargetWidth, kMaxTargetWidth));
             } else if (key == "TargetHeight") {
-                parsed.targetHeight = MakeEvenUp(ParseUInt(val, parsed.targetHeight, kMinTargetHeight, kMaxTargetHeight));
+                parsed.targetHeight = MakeEvenUp(parseClampedUInt(key, val, parsed.targetHeight, kMinTargetHeight, kMaxTargetHeight));
             } else if (key == "PreferredApi") {
                 std::string apiUpper = ToUpper(val);
                 if (apiUpper == "VULKAN") parsed.preferredApi = GraphicsApi::Vulkan;
@@ -230,9 +267,9 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                     warnings.emplace_back("Invalid MsaaSamples '" + val + "' (must be 1 or 2); keeping previous.");
                 }
             } else if (key == "MipLodBias") {
-                parsed.mipLodBias = ParseFloat(val, parsed.mipLodBias, -4.0f, 4.0f);
+                parsed.mipLodBias = parseClampedFloat(key, val, parsed.mipLodBias, -4.0f, 4.0f);
             } else if (key == "DepthTolerance") {
-                parsed.depthTolerance = ParseFloat(val, parsed.depthTolerance, 0.0001f, 1.0f);
+                parsed.depthTolerance = parseClampedFloat(key, val, parsed.depthTolerance, 0.0001f, 1.0f);
             } else if (key == "EnableColorClamping") {
                 parsed.enableColorClamping = ParseBool(val, parsed.enableColorClamping);
             } else if (key == "ColorSpace") {
@@ -245,7 +282,7 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                     parsed.colorSpace = ColorSpace::YCoCg;
                 }
             } else if (key == "HistoryWeight") {
-                parsed.historyWeight = ParseFloat(val, parsed.historyWeight, 0.0f, 1.0f);
+                parsed.historyWeight = parseClampedFloat(key, val, parsed.historyWeight, 0.0f, 1.0f);
             } else if (key == "EnableSpatialFallback") {
                 parsed.enableSpatialFallback = ParseBool(val, parsed.enableSpatialFallback);
             } else if (key == "EnableMotionDilation") {
@@ -256,11 +293,11 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                 else if (dc == "REVERSED") parsed.depthConvention = DepthConvention::Reversed;
                 else warnings.emplace_back("Unknown DepthConvention '" + val + "'; keeping previous.");
             } else if (key == "DepthNear") {
-                parsed.depthNear = ParseFloat(val, parsed.depthNear, 0.001f, 100.0f);
+                parsed.depthNear = parseClampedFloat(key, val, parsed.depthNear, 0.001f, 100.0f);
             } else if (key == "DepthFar") {
-                parsed.depthFar = ParseFloat(val, parsed.depthFar, 0.0f, 1000000.0f);
+                parsed.depthFar = parseClampedFloat(key, val, parsed.depthFar, 0.0f, 1000000.0f);
             } else if (key == "SharpeningStrength") {
-                parsed.sharpeningStrength = ParseFloat(val, parsed.sharpeningStrength, 0.0f, 1.0f);
+                parsed.sharpeningStrength = parseClampedFloat(key, val, parsed.sharpeningStrength, 0.0f, 1.0f);
             } else if (key == "EnableCameraMotionFallback") {
                 parsed.enableCameraMotionFallback = ParseBool(val, parsed.enableCameraMotionFallback);
             } else if (key == "JitterPattern") {
@@ -269,7 +306,7 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                 }
                 parsed.jitterPattern = JitterPattern::Checkerboard;
             } else if (key == "JitterScale") {
-                parsed.jitterScale = ParseFloat(val, parsed.jitterScale, 0.1f, 4.0f);
+                parsed.jitterScale = parseClampedFloat(key, val, parsed.jitterScale, 0.1f, 4.0f);
                 if (parsed.jitterScale != 1.0f) {
                     warnings.emplace_back("JitterScale != 1.0 is ignored for 2x MSAA checkerboard geometry.");
                 }
@@ -288,7 +325,7 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                     warnings.emplace_back("Invalid ProjectionJitterSign '" + val + "'; keeping previous.");
                 }
             } else if (key == "JitterCompensation") {
-                parsed.jitterCompensation = ParseFloat(val, parsed.jitterCompensation, -1.0f, 1.0f);
+                parsed.jitterCompensation = parseClampedFloat(key, val, parsed.jitterCompensation, -1.0f, 1.0f);
             } else if (key == "CameraMatrixVerified") {
                 parsed.cameraMatrixVerified = ParseBool(val, parsed.cameraMatrixVerified);
             } else if (key == "EnableProjectionJitterWrite") {
@@ -305,7 +342,7 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                     warnings.emplace_back("Invalid SamplingStrategy '" + val + "'; keeping previous.");
                 }
             } else if (key == "DebugView") {
-                parsed.debugView = ParseUInt(val, parsed.debugView, 0, 5);
+                parsed.debugView = parseClampedUInt(key, val, parsed.debugView, 0, 5);
             } else if (key == "ShowOverlay") {
                 parsed.showOverlay = ParseBool(val, parsed.showOverlay);
             } else if (key == "LogToFile") {

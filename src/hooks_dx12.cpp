@@ -49,6 +49,7 @@ PFN_D3D12SetComputeRootSignature g_Original_D3D12SetComputeRootSignature = nullp
 PFN_D3D12SetGraphicsRootSignature g_Original_D3D12SetGraphicsRootSignature = nullptr;
 
 std::mutex         g_dx12HookMutex;
+std::mutex         g_dx12InitMutex;
 std::vector<void*> g_HookedDX12Targets;
 std::atomic<void*> g_liveD3D12Device{ nullptr };
 
@@ -83,6 +84,7 @@ struct DX12CmdListSlot {
     std::atomic<void*>    lastPipelineState{ nullptr };
     std::atomic<void*>    lastGraphicsRootSig{ nullptr };
     std::atomic<void*>    lastComputeRootSig{ nullptr };
+    std::atomic<bool>     hasHeapState{ false };
     std::mutex            heapMutex;
     uint32_t              lastNumDescriptorHeaps{ 0 };
     void*                 lastDescriptorHeaps[8]{ nullptr };
@@ -109,7 +111,7 @@ inline DX12CmdListSlot* GetOrCreateDX12Slot(void* cmdList) {
             g_dx12Slots[idx].lastPipelineState.store(nullptr, std::memory_order_relaxed);
             g_dx12Slots[idx].lastGraphicsRootSig.store(nullptr, std::memory_order_relaxed);
             g_dx12Slots[idx].lastComputeRootSig.store(nullptr, std::memory_order_relaxed);
-            {
+            if (g_dx12Slots[idx].hasHeapState.exchange(false, std::memory_order_acq_rel)) {
                 std::lock_guard<std::mutex> lock(g_dx12Slots[idx].heapMutex);
                 g_dx12Slots[idx].lastNumDescriptorHeaps = 0;
                 for (size_t j = 0; j < 8; ++j) g_dx12Slots[idx].lastDescriptorHeaps[j] = nullptr;
@@ -140,7 +142,7 @@ inline void ReleaseDX12Slot(void* cmdList) {
         slot->lastPipelineState.store(nullptr, std::memory_order_relaxed);
         slot->lastGraphicsRootSig.store(nullptr, std::memory_order_relaxed);
         slot->lastComputeRootSig.store(nullptr, std::memory_order_relaxed);
-        {
+        if (slot->hasHeapState.exchange(false, std::memory_order_acq_rel)) {
             std::lock_guard<std::mutex> lock(slot->heapMutex);
             slot->lastNumDescriptorHeaps = 0;
             for (size_t i = 0; i < 8; ++i) slot->lastDescriptorHeaps[i] = nullptr;
@@ -279,6 +281,7 @@ namespace D3D12Vmt {
         constexpr size_t SetComputeRootSignature          = 29;
         constexpr size_t SetGraphicsRootSignature         = 30;
         constexpr size_t SetComputeRootDescriptorTable    = 31;
+        // Invoked by ReconstructionPass::DispatchDX12 (vmt[35]); not detoured while kDx12AttachmentCaptureReady is false (M-03).
         constexpr size_t SetComputeRoot32BitConstants     = 35;
         constexpr size_t SetComputeRootConstantBufferView = 37;
         constexpr size_t OMSetRenderTargets               = 46;
@@ -326,23 +329,24 @@ inline ULONG ReleaseCom(void* obj) {
 void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int numCommandLists, void* const* ppCommandLists) {
     if (commandQueue && CBREngine::Get().IsEnabled()) {
         try {
-            // Capture the live ID3D12Device from the game's command queue on first execution (Item H-02 / M-03)
+            // Capture the live ID3D12Device from the game's command queue on first execution (Item H-02 / H-03)
             if (!g_liveD3D12Device.load(std::memory_order_acquire) || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
-                static const GUID kIID_ID3D12Device =
-                    { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
-                void* liveDev = nullptr;
-                typedef HRESULT (__stdcall *PFN_GetDevice)(void*, const GUID*, void**);
-                if (SUCCEEDED(CallVmt<PFN_GetDevice>(commandQueue, D3D12Vmt::CommandQueue::GetDevice, &kIID_ID3D12Device, &liveDev)) && liveDev) {
-                    void* prevDev = g_liveD3D12Device.load(std::memory_order_acquire);
-                    if (prevDev != liveDev || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
-                        if (g_liveD3D12Device.exchange(liveDev, std::memory_order_acq_rel) != liveDev ||
-                            !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
+                std::lock_guard<std::mutex> initLock(g_dx12InitMutex);
+                if (!g_liveD3D12Device.load(std::memory_order_acquire) || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
+                    static const GUID kIID_ID3D12Device =
+                        { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
+                    void* liveDev = nullptr;
+                    typedef HRESULT (__stdcall *PFN_GetDevice)(void*, const GUID*, void**);
+                    if (SUCCEEDED(CallVmt<PFN_GetDevice>(commandQueue, D3D12Vmt::CommandQueue::GetDevice, &kIID_ID3D12Device, &liveDev)) && liveDev) {
+                        void* prevDev = g_liveD3D12Device.load(std::memory_order_acquire);
+                        if (prevDev != liveDev || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
+                            g_liveD3D12Device.store(liveDev, std::memory_order_release);
                             if (RenderTargetManager::Get().CreateDX12Resources(liveDev)) {
                                 ReconstructionPass::Get().InitializeDX12(liveDev);
                             }
                         }
+                        ReleaseCom(liveDev);
                     }
-                    ReleaseCom(liveDev);
                 }
             }
 
@@ -404,6 +408,11 @@ void __stdcall Hooked_D3D12RSSetViewports(void* commandList, unsigned int numVie
 
         g_Original_D3D12RSSetViewports(commandList, 1, &firstVp);
         return;
+    } else if (numViewports > 1) {
+        static std::atomic<bool> s_warnedMultiVp{ false };
+        if (!s_warnedMultiVp.exchange(true, std::memory_order_relaxed)) {
+            CBR_LOG_WARN("HooksDX12: multi-viewport RSSetViewports(%u) skipped (M-04).", numViewports);
+        }
     }
 
     g_Original_D3D12RSSetViewports(commandList, numViewports, pViewports);
@@ -456,6 +465,7 @@ void __stdcall Hooked_D3D12SetDescriptorHeaps(void* commandList, unsigned int nu
             for (uint32_t i = 0; i < count; ++i) {
                 slot->lastDescriptorHeaps[i] = ppDescriptorHeaps ? ppDescriptorHeaps[i] : nullptr;
             }
+            slot->hasHeapState.store(count > 0u, std::memory_order_release);
         }
     }
     if (g_Original_D3D12SetDescriptorHeaps) {
@@ -726,7 +736,12 @@ bool HookManager::InstallDX12Hooks() {
 
     if (hooked) {
         m_dx12Hooked.store(true);
-        CBR_LOG_INFO("D3D12 graphics interception is now ACTIVE.");
+        if (!kDx12AttachmentCaptureReady) {
+            CBR_LOG_WARN("D3D12 interception installed, but attachment capture/blit-back is not yet implemented "
+                         "(kDx12AttachmentCaptureReady = false). No reconstruction will occur on D3D12.");
+        } else {
+            CBR_LOG_INFO("D3D12 graphics interception is now ACTIVE.");
+        }
         return true;
     }
 

@@ -327,9 +327,15 @@ void RenderTargetManager::Initialize(uint32_t width, uint32_t height) {
     size_t qDepth = static_cast<size_t>(dims.quarterWidth) * dims.quarterHeight * 4 * dims.msaaSamples;
     size_t histColor = static_cast<size_t>(dims.fullWidth) * dims.fullHeight * 8 * 2;
     size_t histDepth = static_cast<size_t>(dims.fullWidth) * dims.fullHeight * 4 * 2;
+    size_t presentGuideBytes = 0u;
+    if (dims.msaaSamples == 1u) {
+        // R16G16B16A16_SFLOAT swapchainGuide (quarter) + presentOut (full) used by 1x native-scale composite (M-NEW-10)
+        presentGuideBytes = (static_cast<size_t>(dims.quarterWidth) * dims.quarterHeight * 8u) +
+                            (static_cast<size_t>(dims.fullWidth) * dims.fullHeight * 8u);
+    }
     // Item M-06: Auxiliary output storage color and depth are omitted because reconstruction writes directly
     // to alternating history targets; saves ~95 MiB at 4K.
-    const size_t total = qColor + qDepth + histColor + histDepth;
+    const size_t total = qColor + qDepth + histColor + histDepth + presentGuideBytes;
     {
         std::unique_lock<std::shared_mutex> lock(m_mutex);
         m_dims = dims;
@@ -473,8 +479,6 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
         }
 
         // Support true depth aspect mask if a native depth format is requested
-        constexpr uint32_t kVkFormatD16Unorm = 124;
-        constexpr uint32_t kVkFormatD24UnormS8Uint = 129;
         if (format == kVkFormatD16Unorm || format == kVkFormatD32Sfloat ||
             format == kVkFormatD24UnormS8Uint || format == kVkFormatD32SfloatS8Uint) {
             aspectMask = kVkImageAspectDepthBit;

@@ -120,8 +120,14 @@ public:
     [[nodiscard]] bool CanCopyToQuarterColor(const VulkanImageMetadata& srcMeta) const;
     [[nodiscard]] bool CanCopyToQuarterDepth(const VulkanImageMetadata& srcMeta) const;
     [[nodiscard]] bool CanCopyToVelocity(const VulkanImageMetadata& srcMeta) const;
+    static constexpr uint32_t kVkFormatD16Unorm        = 124u;
+    static constexpr uint32_t kVkFormatD32Sfloat       = 126u;
+    static constexpr uint32_t kVkFormatD24UnormS8Uint  = 129u;
+    static constexpr uint32_t kVkFormatD32SfloatS8Uint = 130u;
+
     void SetPreferredVulkanDepthFormat(uint32_t format) {
-        if (format == 124u || format == 126u || format == 129u || format == 130u) {
+        if (format == kVkFormatD16Unorm || format == kVkFormatD32Sfloat ||
+            format == kVkFormatD24UnormS8Uint || format == kVkFormatD32SfloatS8Uint) {
             m_preferredVulkanDepthFormat.store(format, std::memory_order_release);
         }
     }

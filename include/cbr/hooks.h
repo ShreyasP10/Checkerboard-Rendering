@@ -30,6 +30,7 @@ private:
     HookManager() = default;
     ~HookManager() = default;
 
+    std::atomic<bool> m_ownsMinHook{ false };
     std::atomic<bool> m_vulkanHooked{ false };
     std::atomic<bool> m_dx12Hooked{ false };
 };

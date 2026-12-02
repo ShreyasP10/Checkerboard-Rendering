@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -61,8 +62,8 @@ public:
         m_rawVkDeviceProcFn.store(fn, std::memory_order_release);
     }
 
-    // Dispatch compute shader
-    void DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex);
+    // Dispatch compute shader (returns true only when work was actually submitted)
+    bool DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex);
     void DispatchVulkanTonemapPresent(void* vkCommandBuffer, uint32_t frameIndex,
                                       uint32_t justWrittenHistoryIdx,
                                       bool hasGuide, bool encodeSrgb);
@@ -71,7 +72,7 @@ public:
                                            uint32_t colorLayout, bool colorNeedsFormatBlit,
                                            void* swapchainImage, uint32_t swapchainInitialLayout,
                                            bool hasGuide, bool encodeSrgb);
-    void DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
+    bool DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
 
     // Updates descriptor set with active Vulkan image views and samplers
     bool UpdateVulkanDescriptors(void* quarterColorView, void* quarterDepthView,
@@ -151,7 +152,10 @@ public:
     void* GetPipelineLayout() const { return m_pipelineLayout; }
     void* GetDescriptorSetLayout() const { return m_descriptorSetLayout; }
     void* GetDescriptorPool() const { return m_descriptorPool; }
-    void* GetDescriptorSet(uint32_t index = 0) const { return m_descriptorSets[index < 2 ? index : 0]; }
+    void* GetDescriptorSet(uint32_t index = 0) const {
+        assert(index < 2u);
+        return m_descriptorSets[index < 2u ? index : 0u];
+    }
     void* GetDX12RootSignature() const { return m_d3d12RootSignature; }
     void* GetDX12PipelineState() const { return m_d3d12PipelineState; }
 

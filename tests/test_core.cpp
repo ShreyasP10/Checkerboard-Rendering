@@ -142,6 +142,28 @@ static void TestConfigHardening(const fs::path& dir) {
     });
 }
 
+static void TestConfigClampWarnings(const fs::path& dir) {
+    // Section 6 #6 / M-01: Numeric out-of-range clamping must emit explicit log warnings
+    const fs::path clampIni = dir / "clamp_warn.ini";
+    const fs::path clampLog = dir / "clamp_warn.log";
+    WriteFile(clampIni,
+        "[General]\nTargetWidth = 100\n"
+        "[Reconstruction]\nDepthTolerance = -5\nHistoryWeight = 999\n");
+    Logger::Get().SetMinLevel(LogLevel::Warning);
+    Logger::Get().Initialize(clampLog);
+    CHECK(ConfigManager::Get().Load(clampIni));
+    Logger::Get().Shutdown();
+    const auto& clamped = ConfigManager::Get().GetConfig();
+    CHECK(clamped.targetWidth == 720);
+    CHECK(std::fabs(clamped.depthTolerance - 0.0001f) < 1e-6f);
+    CHECK(clamped.historyWeight == 1.0f);
+    const std::string logText = ReadFile(clampLog);
+    CHECK(logText.find("Clamped TargetWidth") != std::string::npos);
+    CHECK(logText.find("Clamped DepthTolerance") != std::string::npos);
+    CHECK(logText.find("Clamped HistoryWeight") != std::string::npos);
+    ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
+}
+
 static void TestConfigMissingFileAndRoundTrip(const fs::path& dir) {
     CHECK(!ConfigManager::Get().Load(dir / "does_not_exist.ini"));
 
@@ -272,6 +294,15 @@ static void TestJitter() {
     j.Update(2);
     j.ApplyJitterToProjection(persistent, true);
     CHECK(std::fabs(persistent[8] - orig[8]) < 1e-7f);
+
+    // M-NEW-08: JitterManager::GetQuarterViewportShiftX must match checkerboard_mapping.h::GetQuarterViewportShiftX
+    for (int dir : { 1, -1 }) {
+        ConfigManager::Get().Modify([dir](CBRConfig& c) { c.jitterDirection = dir; });
+        for (uint32_t frame : { 0u, 1u, 2u, 3u }) {
+            CHECK(std::fabs(j.GetQuarterViewportShiftX(frame) - cbr::GetQuarterViewportShiftX(frame, dir)) < 1e-6f);
+        }
+    }
+    ConfigManager::Get().Modify([](CBRConfig& c) { c.jitterDirection = 1; });
 }
 
 // Geometric simulation of 2x MSAA checkerboard coverage, driven by the REAL JitterManager output.
@@ -303,7 +334,7 @@ static void TestCheckerboardGeometry() {
                         if (tx < 0 || tx >= kW || ty < 0 || ty >= kH) continue;
                         ++coverage[ty][tx];
 
-                        const CheckerboardSample m = MapPixelToSample(tx, ty, parity, dir);
+                        const CheckerboardSample m = MapPixelToSample(tx, ty, parity, dir, kW);
                         CHECK(m.active);
                         CHECK(m.quarterX == qx && m.quarterY == qy && m.sample == s);
                     }
@@ -319,13 +350,19 @@ static void TestCheckerboardGeometry() {
         }
         CHECK(wrong == 0);
 
-        // Parity bookkeeping: exactly half of all pixels are active in each frame
+        // Parity bookkeeping: even frames cover half of all pixels; odd frames exclude shifted out-of-bounds edge pixels (H-NEW-03)
         for (uint32_t parity = 0; parity < 2; ++parity) {
             int active = 0;
             for (int y = 0; y < kH; ++y)
                 for (int x = 0; x < kW; ++x)
-                    if (MapPixelToSample(x, y, parity, dir).active) ++active;
-            CHECK(active == kW * kH / 2);
+                    if (MapPixelToSample(x, y, parity, dir, kW).active) ++active;
+            const int expectedActive = (parity == 0u) ? (kW * kH / 2) : (kW * kH / 2 - kH / 2);
+            CHECK(active == expectedActive);
+        }
+        if (dir > 0) {
+            CHECK(!MapPixelToSample(0, 1, 1, 1, kW).active);
+        } else {
+            CHECK(!MapPixelToSample(kW - 1, 0, 1, -1, kW).active);
         }
     }
     ConfigManager::Get().Modify([](CBRConfig& c) { c.jitterDirection = 1; });
@@ -346,7 +383,7 @@ static void TestCheckerboardGeometry() {
                         if (tx < 0 || tx >= kW || ty < 0 || ty >= kH) continue;
                         ++coverage[ty][tx];
 
-                        const CheckerboardSample m = MapPixelToSample(tx, ty, parity, 0);
+                        const CheckerboardSample m = MapPixelToSample(tx, ty, parity, 0, kW);
                         CHECK(m.active);
                         CHECK(m.quarterX == qx && m.quarterY == qy && m.sample == s);
                     }
@@ -365,7 +402,7 @@ static void TestCheckerboardGeometry() {
             int active = 0;
             for (int y = 0; y < kH; ++y)
                 for (int x = 0; x < kW; ++x)
-                    if (MapPixelToSample(x, y, parity, 0).active) ++active;
+                    if (MapPixelToSample(x, y, parity, 0, kW).active) ++active;
             CHECK(active == kW * kH / 2);
         }
     }
@@ -406,6 +443,11 @@ static void TestDepthConvention() {
         // Test near-zero denominator edge cases
         CHECK(!std::isfinite(LinearizeDepth(1.0f, DepthConvention::Standard, 0.0f, 0.0f)));
         CHECK(!std::isfinite(LinearizeDepth(0.0f, DepthConvention::Reversed, 0.0f, 0.0f)));
+        // H-NEW-01: Reversed-Z infinite far plane near camera (d ~= 1.0) must yield zNear (0.1), never NaN
+        const float zNearInf1 = LinearizeDepth(1.0f, DepthConvention::Reversed, 0.1f, 0.0f);
+        const float zNearInfClose = LinearizeDepth(0.9999999f, DepthConvention::Reversed, 0.1f, 0.0f);
+        CHECK(std::isfinite(zNearInf1) && std::fabs(zNearInf1 - 0.1f) < 1e-6f);
+        CHECK(std::isfinite(zNearInfClose) && std::fabs(zNearInfClose - 0.1f) < 1e-5f);
     }
     // Round trip: project a view-space distance to device depth, linearize it back.
     for (double z : { 0.2, 1.0, 10.0, 100.0, 1000.0, 5000.0 }) {
@@ -551,14 +593,14 @@ static void TestRenderTargets() {
     r.Initialize(1920, 1080);
     CHECK(r.GetTotalAllocatedVramBytes() == 62208000u);
 
-    // Single-sample 1x ASO mode (APU mode):
+    // Single-sample 1x ASO mode (includes SwapchainGuide + PresentOut native-scale buffers, M-NEW-10):
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 1; });
     r.Initialize(3840, 2160);
-    CHECK(r.GetTotalAllocatedVramBytes() == 223948800u);
+    CHECK(r.GetTotalAllocatedVramBytes() == 306892800u);
 
     // 720p 1x ASO mode:
     r.Initialize(1280, 720);
-    CHECK(r.GetTotalAllocatedVramBytes() == 24883200u);
+    CHECK(r.GetTotalAllocatedVramBytes() == 34099200u);
 
     // Reset back to 2x MSAA for subsequent tests
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 2; });
@@ -762,7 +804,8 @@ static void TestReconstructionPass(const fs::path& dir) {
     // 4. Safe dispatch, barrier transition, copy, and blit with null command buffer
     pass.ResetLayoutTransitions();
     pass.EnsureInitialLayoutsTransitioned(nullptr);
-    pass.DispatchVulkan(nullptr, 0);
+    CHECK(!pass.DispatchVulkan(nullptr, 0));
+    CHECK(!pass.DispatchDX12(nullptr, 0));
     pass.TransitionImageLayout(nullptr, nullptr, 0, 1, 0, 0, 0, 0);
     pass.CopyImageRegion(nullptr, nullptr, nullptr, 0, 0, 0, 0, 1920, 1080, 1, 2, 5, 2, 5, 1);
     pass.BlitToImage(nullptr, nullptr, nullptr, 1920, 1080, 3840, 2160, 2, 1, 2);
@@ -906,6 +949,7 @@ int main() {
     TestConfigHardening(dir);
     TestConfigMissingFileAndRoundTrip(dir);
     TestLoggerBufferingAndLevel(dir);
+    TestConfigClampWarnings(dir);
     TestJitter();
     TestCheckerboardGeometry();
     TestDepthConvention();

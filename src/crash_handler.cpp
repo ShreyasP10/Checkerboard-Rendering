@@ -1,10 +1,15 @@
 #include "cbr/crash_handler.h"
 #include "cbr/logger.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -17,7 +22,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <psapi.h>
+#include <tlhelp32.h>
 
 namespace cbr {
 
@@ -42,6 +47,50 @@ typedef BOOL(WINAPI* PFN_MiniDumpWriteDump)(
 
 HMODULE                      g_hDbgHelp = nullptr;
 PFN_MiniDumpWriteDump        g_pfnMiniDumpWriteDump = nullptr;
+
+struct CachedModuleEntry {
+    uintptr_t base{ 0 };
+    uintptr_t end{ 0 };
+    char      name[64]{};
+};
+constexpr size_t             kMaxCachedModules = 256;
+std::mutex                   g_moduleCacheMutex;
+CachedModuleEntry            g_moduleCache[2][kMaxCachedModules]{};
+std::atomic<size_t>          g_moduleCacheCount[2]{};
+std::atomic<uint32_t>        g_activeModuleCacheIdx{ 0 };
+
+void PopulateModuleCacheSafe() {
+    std::lock_guard<std::mutex> lock(g_moduleCacheMutex);
+    const uint32_t curIdx = g_activeModuleCacheIdx.load(std::memory_order_acquire) & 1u;
+    const uint32_t nextIdx = 1u - curIdx;
+    size_t count = 0;
+
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (hSnap != INVALID_HANDLE_VALUE) {
+        MODULEENTRY32W me{};
+        me.dwSize = sizeof(me);
+        if (Module32FirstW(hSnap, &me)) {
+            do {
+                if (count >= kMaxCachedModules) break;
+                auto& dst = g_moduleCache[nextIdx][count];
+                dst.base = reinterpret_cast<uintptr_t>(me.modBaseAddr);
+                dst.end = dst.base + static_cast<uintptr_t>(me.modBaseSize);
+                dst.name[0] = '\0';
+                const int written = WideCharToMultiByte(
+                    CP_UTF8, 0, me.szModule, -1, dst.name,
+                    static_cast<int>(sizeof(dst.name)), nullptr, nullptr);
+                if (written <= 0) {
+                    std::snprintf(dst.name, sizeof(dst.name), "module");
+                }
+                ++count;
+            } while (Module32NextW(hSnap, &me));
+        }
+        CloseHandle(hSnap);
+    }
+
+    g_moduleCacheCount[nextIdx].store(count, std::memory_order_release);
+    g_activeModuleCacheIdx.store(nextIdx, std::memory_order_release);
+}
 
 const char* GetExceptionCodeString(DWORD code) {
     switch (code) {
@@ -69,7 +118,7 @@ const char* GetExceptionCodeString(DWORD code) {
     }
 }
 
-// Low-level, stack-only address resolver (async-signal-safe: no heap allocation)
+// Low-level, stack-only address resolver (async-signal-safe & loader-lock-free: pure range scan, H-04)
 void FormatModuleAndOffset(void* address, char* outBuf, size_t outSize) {
     if (!outBuf || outSize == 0) return;
     if (!address) {
@@ -77,29 +126,19 @@ void FormatModuleAndOffset(void* address, char* outBuf, size_t outSize) {
         return;
     }
 
-    HMODULE hModule = nullptr;
-    if (GetModuleHandleExA(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCSTR>(address),
-        &hModule) && hModule) {
-
-        char modPath[MAX_PATH] = { 0 };
-        GetModuleFileNameA(hModule, modPath, MAX_PATH);
-
-        const char* modName = modPath;
-        for (const char* p = modPath; *p; ++p) {
-            if (*p == '\\' || *p == '/') modName = p + 1;
+    const uintptr_t targetAddr = reinterpret_cast<uintptr_t>(address);
+    const uint32_t idx = g_activeModuleCacheIdx.load(std::memory_order_acquire) & 1u;
+    const size_t count = g_moduleCacheCount[idx].load(std::memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& mod = g_moduleCache[idx][i];
+        if (targetAddr >= mod.base && targetAddr < mod.end) {
+            const uintptr_t offset = targetAddr - mod.base;
+            std::snprintf(outBuf, outSize, "%s + 0x%zX [Base: 0x%zX]", mod.name, offset, mod.base);
+            return;
         }
-
-        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(hModule);
-        const uintptr_t targetAddr = reinterpret_cast<uintptr_t>(address);
-        const uintptr_t offset = targetAddr - baseAddr;
-
-        std::snprintf(outBuf, outSize, "%s + 0x%zX [Base: 0x%zX]", modName, offset, baseAddr);
-        return;
     }
 
-    std::snprintf(outBuf, outSize, "0x%zX (unmapped)", reinterpret_cast<uintptr_t>(address));
+    std::snprintf(outBuf, outSize, "0x%zX (unmapped)", targetAddr);
 }
 
 void WriteMinidump(EXCEPTION_POINTERS* pEx, const wchar_t* dumpPath) {
@@ -112,7 +151,7 @@ void WriteMinidump(EXCEPTION_POINTERS* pEx, const wchar_t* dumpPath) {
         HANDLE hFile = CreateFileW(
             dumpPath,
             GENERIC_WRITE,
-            0,
+            FILE_SHARE_READ,
             nullptr,
             CREATE_ALWAYS,
             FILE_ATTRIBUTE_NORMAL,
@@ -160,7 +199,7 @@ void WriteMinidump(EXCEPTION_POINTERS* pEx, const wchar_t* dumpPath) {
     }
 }
 
-// Stack report builder appending helper (no heap allocations)
+// Stack report builder appending helper (no heap allocations; static MSVC CRT avoids dynamic locale loading)
 void AppendToReport(char* buf, size_t bufSize, size_t& offset, const char* format, ...) {
     if (offset >= bufSize - 1) return;
     va_list args;
@@ -314,12 +353,34 @@ void CrashHandler::Install(const std::filesystem::path& logDirectory) {
     const std::filesystem::path crashLog = logDirectory / "cbr_crash.log";
     g_hCrashLogFile = CreateFileW(crashLog.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                   nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (g_hCrashLogFile == INVALID_HANDLE_VALUE) {
+        CBR_LOG_WARN("CrashHandler: could not pre-open cbr_crash.log in %s (err=%lu).",
+                     logDirectory.string().c_str(), GetLastError());
+    }
 
     const std::filesystem::path mainLog = logDirectory / "cbr.log";
     g_hMainLogFile = CreateFileW(mainLog.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                 nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (g_hMainLogFile == INVALID_HANDLE_VALUE) {
+        CBR_LOG_WARN("CrashHandler: could not pre-open cbr.log mirror handle (err=%lu).", GetLastError());
+    }
 
-    const std::filesystem::path dumpPath = logDirectory / "cbr_crash.dmp";
+    std::filesystem::path dumpPath = logDirectory / "cbr_crash.dmp";
+    const std::filesystem::path probePath = logDirectory / ".cbr_dump_probe";
+    HANDLE hProbe = CreateFileW(probePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (hProbe == INVALID_HANDLE_VALUE) {
+        wchar_t tempDirW[MAX_PATH]{};
+        const DWORD tempLen = GetTempPathW(MAX_PATH, tempDirW);
+        if (tempLen > 0 && tempLen < MAX_PATH) {
+            dumpPath = std::filesystem::path(tempDirW) / "cbr_crash.dmp";
+            CBR_LOG_WARN("CrashHandler: log directory not writable for minidumps (err=%lu); falling back to %s.",
+                         GetLastError(), dumpPath.string().c_str());
+        }
+    } else {
+        CloseHandle(hProbe);
+    }
+
     const auto& nativeDump = dumpPath.native();
     const size_t copyLen = (std::min)(nativeDump.size(), kMaxCrashDumpPathLength - 1);
     std::copy_n(nativeDump.c_str(), copyLen, g_dumpPathW);
@@ -335,14 +396,23 @@ void CrashHandler::Install(const std::filesystem::path& logDirectory) {
             reinterpret_cast<void*>(GetProcAddress(g_hDbgHelp, "MiniDumpWriteDump")));
     }
 
+    PopulateModuleCacheSafe();
+
     g_previousFilter = SetUnhandledExceptionFilter(CBRUnhandledExceptionFilter);
     CBR_LOG_INFO("CrashHandler installed. Unhandled exceptions & crash telemetry will be logged to cbr_crash.log.");
+}
+
+void CrashHandler::RefreshModuleCache() {
+    PopulateModuleCacheSafe();
 }
 
 void CrashHandler::Uninstall() {
     if (!m_installed.exchange(false, std::memory_order_acq_rel)) return;
     SetUnhandledExceptionFilter(g_previousFilter);
     g_previousFilter = nullptr;
+
+    g_moduleCacheCount[0].store(0, std::memory_order_release);
+    g_moduleCacheCount[1].store(0, std::memory_order_release);
 
     g_pfnMiniDumpWriteDump = nullptr;
     if (g_hDbgHelp) {
@@ -422,6 +492,9 @@ CrashHandler& CrashHandler::Get() {
 void CrashHandler::Install(const std::filesystem::path& logDirectory) {
     m_logDirectory = logDirectory;
     m_installed = true;
+}
+
+void CrashHandler::RefreshModuleCache() {
 }
 
 void CrashHandler::Uninstall() {

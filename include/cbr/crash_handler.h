@@ -14,6 +14,10 @@ public:
     void Install(const std::filesystem::path& logDirectory);
     void Uninstall();
 
+    // Refreshes lock-free module address table outside exception handling so crashes
+    // under the PEB loader lock resolve modules via pure address range scan (H-04).
+    static void RefreshModuleCache();
+
     bool IsInstalled() const { return m_installed.load(std::memory_order_acquire); }
 
     // Logs detailed system and game runtime telemetry to cbr.log

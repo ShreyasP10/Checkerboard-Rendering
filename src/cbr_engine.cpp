@@ -63,7 +63,10 @@ bool CBREngine::Initialize() {
         CBR_LOG_INFO("Initializing CBREngine for Red Dead Redemption 2...");
 
         // 2a. Anti-Cheat & Online Safety Verification: refuse execution if anti-cheat or online DLLs are detected
-        if (CheckAntiCheatModules()) {
+        const bool blocked = CheckAntiCheatModules();
+        m_antiCheatBlocked.store(blocked, std::memory_order_release);
+        m_startupAntiCheatChecked.store(true, std::memory_order_release);
+        if (blocked) {
             CBR_LOG_ERROR("CRITICAL: CBREngine initialization refused due to detected anti-cheat / online security modules.");
             m_initialized.store(false);
             return;
@@ -120,18 +123,26 @@ bool CBREngine::Initialize() {
 bool CBREngine::TryInstallHooks() {
     if (!m_initialized.load()) return false;
 
-    // Refuse hook installation if anti-cheat or online multiplayer modules/arguments are present (Section 4)
-    if (CheckAntiCheatModules()) {
-        CBR_LOG_ERROR("CRITICAL: Refusing to install graphics hooks due to detected anti-cheat / online security modules.");
+    const uint32_t attempt = m_pollAttempt.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if (m_antiCheatBlocked.load(std::memory_order_acquire)) {
         m_enabled.store(false);
         return false;
     }
 
-    static uint32_t s_pollAttempt = 0;
-    ++s_pollAttempt;
-    if (s_pollAttempt == 1 || s_pollAttempt % 40 == 0) {
+    // Refuse hook installation if anti-cheat or online multiplayer modules/arguments appear (M-09: avoid walking
+    // all loaded modules on every 250ms retry; Initialize() already checked once, re-verify every 40 attempts).
+    if (!m_startupAntiCheatChecked.exchange(true, std::memory_order_acq_rel) || (attempt % 40u) == 0u) {
+        if (CheckAntiCheatModules()) {
+            CBR_LOG_ERROR("CRITICAL: Refusing to install graphics hooks due to detected anti-cheat / online security modules.");
+            m_antiCheatBlocked.store(true, std::memory_order_release);
+            m_enabled.store(false);
+            return false;
+        }
+    }
+
+    if (attempt == 1 || attempt % 40 == 0) {
         CBR_LOG_INFO("Polling graphics hooks (attempt %u)... Vulkan loaded: %s, D3D12 loaded: %s",
-            s_pollAttempt,
+            attempt,
             HookManager::Get().DetectLoadedApi() == GraphicsApi::Vulkan ? "Yes" : "No",
             HookManager::Get().DetectLoadedApi() == GraphicsApi::D3D12 ? "Yes" : "No");
     }
@@ -152,9 +163,19 @@ bool CBREngine::TryInstallHooks() {
     }
 
     if (m_activeApi.load() == GraphicsApi::Vulkan) {
-        return HookManager::Get().IsVulkanHooked() || HookManager::Get().InstallVulkanHooks();
+        if (HookManager::Get().IsVulkanHooked()) return true;
+        if (HookManager::Get().InstallVulkanHooks()) {
+            CrashHandler::RefreshModuleCache();
+            return true;
+        }
+        return false;
     }
-    return HookManager::Get().IsDX12Hooked() || HookManager::Get().InstallDX12Hooks();
+    if (HookManager::Get().IsDX12Hooked()) return true;
+    if (HookManager::Get().InstallDX12Hooks()) {
+        CrashHandler::RefreshModuleCache();
+        return true;
+    }
+    return false;
 }
 
 void CBREngine::Shutdown(bool isProcessExit) {
@@ -215,26 +236,30 @@ void CBREngine::OnPostRender() {
 void CBREngine::OnScenePassEnd(void* cmdBufferOrContext) {
     if (!m_enabled.load()) return;
 
+    // At most one reconstruction attempt per frame (TryClaimFrameDispatch prevents duplicate dispatches).
+    if (!TryClaimFrameDispatch()) return;
+
     const uint32_t currentFrame = m_frameIndex.load();
 
-    // At most one reconstruction (and one history swap) per frame. exchange() makes this race-free
-    // if the hook ever fires from more than one thread.
-    if (m_lastDispatchedFrame.exchange(currentFrame) == currentFrame) return;
+    // Mid-frame dispatch: reconstruct immediately when the quarter-resolution 2x MSAA
+    // geometry pass finishes, before post-processing and UI are composited.
+    const auto dispatchStart = std::chrono::steady_clock::now();
+    bool dispatched = false;
+    if (m_activeApi.load() == GraphicsApi::Vulkan) {
+        dispatched = ReconstructionPass::Get().DispatchVulkan(cmdBufferOrContext, currentFrame);
+    } else {
+        dispatched = ReconstructionPass::Get().DispatchDX12(cmdBufferOrContext, currentFrame);
+    }
+    const auto dispatchEnd = std::chrono::steady_clock::now();
+
+    if (!dispatched) {
+        return;
+    }
 
     static std::atomic<bool> s_firstPassLogged{ false };
     if (!s_firstPassLogged.exchange(true)) {
         CBR_LOG_INFO("First scene render pass intercepted mid-frame (%p). Ready for reconstruction dispatch.", cmdBufferOrContext);
     }
-
-    // Mid-frame dispatch: reconstruct immediately when the quarter-resolution 2x MSAA
-    // geometry pass finishes, before post-processing and UI are composited.
-    const auto dispatchStart = std::chrono::steady_clock::now();
-    if (m_activeApi.load() == GraphicsApi::Vulkan) {
-        ReconstructionPass::Get().DispatchVulkan(cmdBufferOrContext, currentFrame);
-    } else {
-        ReconstructionPass::Get().DispatchDX12(cmdBufferOrContext, currentFrame);
-    }
-    const auto dispatchEnd = std::chrono::steady_clock::now();
 
     const float passDurationMs = ReconstructionPass::Get().GetLastDispatchDurationMs();
     if (passDurationMs > 0.0f) {
@@ -244,7 +269,7 @@ void CBREngine::OnScenePassEnd(void* cmdBufferOrContext) {
         m_lastReconDurationMs.store(cpuElapsedMs > 0.001f ? cpuElapsedMs : 0.001f, std::memory_order_release);
     }
 
-    // Swap history buffers (ping-pong double buffer)
+    // Swap history buffers only when reconstruction actually dispatched (M-NEW-06)
     RenderTargetManager::Get().SwapHistoryBuffers();
 }
 
