@@ -252,8 +252,7 @@ bool InBounds(ivec2 p, ivec2 size) {
 }
 
 #ifdef CBR_SINGLE_SAMPLE
-shared vec4 s_easuFilmic[144];
-shared vec4 s_easuBias[144];
+shared vec4 s_easuSrgb[144];
 shared vec4 s_rcasTile[256];
 
 vec3 SrgbFastToLinear(vec3 c) {
@@ -273,9 +272,17 @@ vec3 LinearToSrgbFast(vec3 c) {
     return mix(lo, hi, greaterThan(s, vec3(0.0031308)));
 }
 
-vec3 AcesFilmApprox(vec3 x) {
-    vec3 v = max(x, vec3(0.0));
-    return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), vec3(0.0), vec3(1.0));
+vec3 FilmicLuminanceToneMap(vec3 hdr) {
+    const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
+    vec3 scaled = max(hdr, vec3(0.0));
+    float lum = max(dot(scaled, kLuma), 1e-5);
+    float mappedLum = clamp((lum * (2.51 * lum + 0.03)) / (lum * (2.43 * lum + 0.59) + 0.14), 0.0, 1.0);
+    vec3 mapped = scaled * (mappedLum / lum);
+    float peak = max(mapped.r, max(mapped.g, mapped.b));
+    if (peak > 1.0) {
+        mapped = mix(vec3(mappedLum), mapped / peak, 1.0 / peak);
+    }
+    return clamp(mapped, vec3(0.0), vec3(1.0));
 }
 
 float EasuLuma(vec3 c) {
@@ -366,31 +373,18 @@ void RunGuidedTonemapPresent() {
     uint tid = gl_LocalInvocationIndex;
     if (tid < 144u) {
         ivec2 qCoord = clamp(qEasuOrigin + ivec2(int(tid % 12u), int(tid / 12u)), ivec2(0), qMax);
-        vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
-        if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
-
         if (hasGuide) {
+            // Guide holds RDR2's final graded SDR frame; keep EASU + RCAS in perceptual sRGB
+            // to preserve Rockstar's exact color grading and saturation without ACES bias clipping.
             vec3 gRaw = max(texelFetch(u_Velocity, qCoord, 0).rgb, vec3(0.0));
             if (any(isnan(gRaw)) || any(isinf(gRaw))) gRaw = vec3(0.0);
-            vec3 gLin = encodeSrgb ? SrgbFastToLinear(gRaw) : clamp(gRaw, vec3(0.0), vec3(1.0));
-
-            const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
-            float yG = clamp(dot(gLin, kLuma), 1e-4, 0.96);
-            float yL = max(dot(hdr, kLuma), 1e-4);
-
-            float aCoeff = 2.43 * yG - 2.51;
-            float bCoeff = 0.59 * yG - 0.03;
-            float cCoeff = 0.14 * yG;
-            float disc = max(bCoeff * bCoeff - 4.0 * aCoeff * cCoeff, 0.0);
-            float xEst = (-bCoeff - sqrt(disc)) / (2.0 * aCoeff);
-            float exposure = clamp(xEst / yL, 0.02, 16.0);
-
-            vec3 filmic = AcesFilmApprox(hdr * exposure);
-            s_easuFilmic[tid] = vec4(filmic, 1.0);
-            s_easuBias[tid]   = vec4(gLin - filmic, 0.0);
+            gRaw = clamp(gRaw, vec3(0.0), vec3(1.0));
+            vec3 gSrgb = encodeSrgb ? gRaw : LinearToSrgbFast(gRaw);
+            s_easuSrgb[tid] = vec4(gSrgb, 1.0);
         } else {
-            s_easuFilmic[tid] = vec4(AcesFilmApprox(hdr * 1.15), 1.0);
-            s_easuBias[tid]   = vec4(0.0);
+            vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
+            if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
+            s_easuSrgb[tid] = vec4(LinearToSrgbFast(FilmicLuminanceToneMap(hdr * 1.15)), 1.0);
         }
     }
     memoryBarrierShared();
@@ -403,27 +397,21 @@ void RunGuidedTonemapPresent() {
         ivec2 baseOff = ivec2(fpF) - qEasuOrigin;
         int i0 = clamp(baseOff.y, 1, 9) * 12 + clamp(baseOff.x, 1, 9);
 
-        vec3 b = s_easuFilmic[uint(i0 - 12)].rgb;
-        vec3 c = s_easuFilmic[uint(i0 - 11)].rgb;
-        vec3 e = s_easuFilmic[uint(i0 -  1)].rgb;
-        vec3 f = s_easuFilmic[uint(i0     )].rgb;
-        vec3 g = s_easuFilmic[uint(i0 +  1)].rgb;
-        vec3 h = s_easuFilmic[uint(i0 +  2)].rgb;
-        vec3 i = s_easuFilmic[uint(i0 + 11)].rgb;
-        vec3 j = s_easuFilmic[uint(i0 + 12)].rgb;
-        vec3 k = s_easuFilmic[uint(i0 + 13)].rgb;
-        vec3 l = s_easuFilmic[uint(i0 + 14)].rgb;
-        vec3 n = s_easuFilmic[uint(i0 + 24)].rgb;
-        vec3 o = s_easuFilmic[uint(i0 + 25)].rgb;
+        vec3 b = s_easuSrgb[uint(i0 - 12)].rgb;
+        vec3 c = s_easuSrgb[uint(i0 - 11)].rgb;
+        vec3 e = s_easuSrgb[uint(i0 -  1)].rgb;
+        vec3 f = s_easuSrgb[uint(i0     )].rgb;
+        vec3 g = s_easuSrgb[uint(i0 +  1)].rgb;
+        vec3 h = s_easuSrgb[uint(i0 +  2)].rgb;
+        vec3 i = s_easuSrgb[uint(i0 + 11)].rgb;
+        vec3 j = s_easuSrgb[uint(i0 + 12)].rgb;
+        vec3 k = s_easuSrgb[uint(i0 + 13)].rgb;
+        vec3 l = s_easuSrgb[uint(i0 + 14)].rgb;
+        vec3 n = s_easuSrgb[uint(i0 + 24)].rgb;
+        vec3 o = s_easuSrgb[uint(i0 + 25)].rgb;
 
-        vec3 easuCol = EasuFilter12(b, c, e, f, g, h, i, j, k, l, n, o, fxy);
-        vec3 bf = s_easuBias[uint(i0     )].rgb;
-        vec3 bg = s_easuBias[uint(i0 +  1)].rgb;
-        vec3 bj = s_easuBias[uint(i0 + 12)].rgb;
-        vec3 bk = s_easuBias[uint(i0 + 13)].rgb;
-        vec3 biasBil = mix(mix(bf, bg, fxy.x), mix(bj, bk, fxy.x), fxy.y);
-        vec3 composited = clamp(easuCol + clamp(biasBil, vec3(-0.25), vec3(0.25)), vec3(0.0), vec3(1.0));
-        s_rcasTile[tid] = vec4(composited, 1.0);
+        vec3 easuSrgb = clamp(EasuFilter12(b, c, e, f, g, h, i, j, k, l, n, o, fxy), vec3(0.0), vec3(1.0));
+        s_rcasTile[tid] = vec4(easuSrgb, 1.0);
     }
     memoryBarrierShared();
     barrier();
@@ -432,7 +420,7 @@ void RunGuidedTonemapPresent() {
         return;
     }
 
-    mediump vec3 outLin = s_rcasTile[tid].rgb;
+    mediump vec3 outSrgb = s_rcasTile[tid].rgb;
     if (cam.u_SharpeningStrength > 0.0 && pc.u_DebugView == 0u) {
         ivec2 validMax = min(ivec2(15), targetSize - ivec2(1) - ivec2(gl_WorkGroupID.xy) * 16);
         int lx = int(gl_LocalInvocationID.x);
@@ -443,18 +431,19 @@ void RunGuidedTonemapPresent() {
         mediump vec3 re = s_rcasTile[uint(ly * 16 + min(lx + 1, validMax.x))].rgb;
         mediump vec3 mn4 = min(min(rn, rs), min(rw, re));
         mediump vec3 mx4 = max(max(rn, rs), max(rw, re));
-        mediump vec3 mn5 = min(mn4, outLin);
-        mediump vec3 mx5 = max(mx4, outLin);
-        mediump vec3 amp = sqrt(clamp(min(max(mn5, vec3(0.0)), max(mx5 - mn5, vec3(0.0))) / max(mx5, vec3(1e-5)),
+        mediump vec3 mn5 = min(mn4, outSrgb);
+        mediump vec3 mx5 = max(mx4, outSrgb);
+        mediump vec3 headroom = min(max(mn5, vec3(0.0)), max(vec3(1.0) - mx5, vec3(0.0)));
+        mediump vec3 amp = sqrt(clamp(min(headroom, max(mx5 - mn5, vec3(0.0))) / max(mx5, vec3(1e-5)),
                                       vec3(0.0), vec3(1.0)));
         mediump float w = max(-0.1875 * clamp(cam.u_SharpeningStrength, 0.0, 1.0) * min(amp.r, min(amp.g, amp.b)), -0.1875);
-        mediump vec3 sharp = clamp((outLin + w * (rn + rs + rw + re)) / max(1.0 + 4.0 * w, 1e-4), vec3(0.0), vec3(1.0));
+        mediump vec3 sharp = clamp((outSrgb + w * (rn + rs + rw + re)) / max(1.0 + 4.0 * w, 1e-4), vec3(0.0), vec3(1.0));
         if (!any(isnan(vec3(sharp))) && !any(isinf(vec3(sharp)))) {
-            outLin = sharp;
+            outSrgb = sharp;
         }
     }
 
-    vec3 outCol = encodeSrgb ? LinearToSrgbFast(vec3(outLin)) : vec3(outLin);
+    vec3 outCol = encodeSrgb ? outSrgb : SrgbFastToLinear(outSrgb);
     if (any(isnan(outCol)) || any(isinf(outCol))) {
         outCol = vec3(0.0);
     }
