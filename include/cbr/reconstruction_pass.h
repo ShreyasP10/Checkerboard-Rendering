@@ -72,6 +72,15 @@ public:
                                            uint32_t colorLayout, bool colorNeedsFormatBlit,
                                            void* swapchainImage, uint32_t swapchainInitialLayout,
                                            bool hasGuide, bool encodeSrgb);
+    bool ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffer, uint32_t frameIndex,
+                                            void* gameColorImage, uint32_t colorAspect,
+                                            uint32_t colorLayout,
+                                            void* gameDepthImage, uint32_t depthAspect,
+                                            uint32_t depthLayout,
+                                            void* gameVelocityImage, uint32_t velocityAspect,
+                                            uint32_t velocityLayout,
+                                            void* swapchainImage, uint32_t swapchainInitialLayout,
+                                            bool hasGuide, bool encodeSrgb);
     bool DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
 
     // Updates descriptor set with active Vulkan image views and samplers
@@ -139,6 +148,8 @@ public:
 
     void SetShaderDirectory(const std::filesystem::path& dir) { m_shaderDir = dir; }
     const std::filesystem::path& GetShaderDirectory() const { return m_shaderDir; }
+    void SetForceStrategyA(bool force) { m_forceStrategyA.store(force, std::memory_order_release); }
+    bool IsForcingStrategyA() const { return m_forceStrategyA.load(std::memory_order_acquire); }
 
     // Camera-only depth unprojection matrices (Section 5.4)
     bool SetCameraMatrices(const float* currViewProj4x4, const float* prevViewProj4x4 = nullptr);
@@ -178,10 +189,13 @@ private:
     std::atomic<bool>     m_presentDescriptorsBound{ false };
     std::atomic<bool>     m_isVulkan{ true };
     std::atomic<bool>     m_initialLayoutsTransitioned{ false };
+    std::atomic<bool>     m_forceStrategyA{ false };
     std::filesystem::path m_shaderDir;
 
     void* m_device{ nullptr };
     void* m_pipeline{ nullptr };
+    void* m_presentPipeline{ nullptr };
+    bool  m_ownsPresentPipeline{ false };
     void* m_pipelineLayout{ nullptr };
     void* m_descriptorSetLayout{ nullptr };
     void* m_descriptorPool{ nullptr };

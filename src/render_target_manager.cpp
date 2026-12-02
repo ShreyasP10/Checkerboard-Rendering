@@ -572,7 +572,7 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
     // history targets (Item M-06), saving ~95 MiB of device-local VRAM at 4K.
     m_vkResources.outputColor = {};
     m_vkResources.outputDepth = {};
-    if (dims.msaaSamples == 1u) {
+    if (dims.msaaSamples == 1u || dims.fullWidth >= 640u) {
         if (!createTexture(dims.quarterWidth, dims.quarterHeight, kVkFormatR16G16B16A16Sfloat,
                            colorUsage, kVkImageAspectColorBit, m_vkResources.swapchainGuide)) {
             CBR_LOG_ERROR("Failed to allocate device-local SwapchainGuide buffer");

@@ -252,8 +252,9 @@ bool InBounds(ivec2 p, ivec2 size) {
 }
 
 #ifdef CBR_SINGLE_SAMPLE
-shared vec4 s_easuSrgb[144];
-shared vec4 s_rcasTile[256];
+shared vec4  s_easuSrgb[144];
+shared float s_easuHdrLum[144];
+shared vec4  s_rcasTile[256];
 
 vec3 SrgbFastToLinear(vec3 c) {
     vec3 s = max(c, vec3(0.0));
@@ -367,6 +368,7 @@ void RunGuidedTonemapPresent() {
 
     bool hasGuide = (cam.u_CameraReserved & 2u) != 0u;
     bool encodeSrgb = (cam.u_CameraReserved & 4u) != 0u;
+    bool hasCbrHistory = (cam.u_CameraReserved & 8u) != 0u;
 
     ivec2 qMax = max((targetSize >> 1) - ivec2(1), ivec2(0));
     ivec2 qEasuOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
@@ -381,10 +383,19 @@ void RunGuidedTonemapPresent() {
             gRaw = clamp(gRaw, vec3(0.0), vec3(1.0));
             vec3 gSrgb = encodeSrgb ? gRaw : LinearToSrgbFast(gRaw);
             s_easuSrgb[tid] = vec4(gSrgb, 1.0);
+            if (!hasCbrHistory) {
+                vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
+                if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
+                float lumH = max(dot(hdr, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+                s_easuHdrLum[tid] = sqrt(clamp(lumH / (1.0 + lumH), 0.0, 1.0));
+            } else {
+                s_easuHdrLum[tid] = 0.0;
+            }
         } else {
             vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
             if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
             s_easuSrgb[tid] = vec4(LinearToSrgbFast(FilmicLuminanceToneMap(hdr * 1.15)), 1.0);
+            s_easuHdrLum[tid] = 0.0;
         }
     }
     memoryBarrierShared();
@@ -411,6 +422,57 @@ void RunGuidedTonemapPresent() {
         vec3 o = s_easuSrgb[uint(i0 + 25)].rgb;
 
         vec3 easuSrgb = clamp(EasuFilter12(b, c, e, f, g, h, i, j, k, l, n, o, fxy), vec3(0.0), vec3(1.0));
+        if (hasGuide) {
+            const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
+            float detail = 0.0;
+            if (hasCbrHistory) {
+                ivec2 maxP = targetSize - ivec2(1);
+                vec3 hC = max(texelFetch(u_HistoryColor, pixelCoord, 0).rgb, vec3(0.0));
+                vec3 hL = max(texelFetch(u_HistoryColor, clamp(pixelCoord + ivec2(-1,  0), ivec2(0), maxP), 0).rgb, vec3(0.0));
+                vec3 hR = max(texelFetch(u_HistoryColor, clamp(pixelCoord + ivec2( 1,  0), ivec2(0), maxP), 0).rgb, vec3(0.0));
+                vec3 hU = max(texelFetch(u_HistoryColor, clamp(pixelCoord + ivec2( 0, -1), ivec2(0), maxP), 0).rgb, vec3(0.0));
+                vec3 hD = max(texelFetch(u_HistoryColor, clamp(pixelCoord + ivec2( 0,  1), ivec2(0), maxP), 0).rgb, vec3(0.0));
+                float yC = dot(hC, kLuma);
+                float yL = dot(hL, kLuma);
+                float yR = dot(hR, kLuma);
+                float yU = dot(hU, kLuma);
+                float yD = dot(hD, kLuma);
+                float pC = sqrt(clamp(yC / (1.0 + yC), 0.0, 1.0));
+                float pBlur = 0.25 * (
+                    sqrt(clamp(yL / (1.0 + yL), 0.0, 1.0)) +
+                    sqrt(clamp(yR / (1.0 + yR), 0.0, 1.0)) +
+                    sqrt(clamp(yU / (1.0 + yU), 0.0, 1.0)) +
+                    sqrt(clamp(yD / (1.0 + yD), 0.0, 1.0)));
+                if (!isnan(pC) && !isnan(pBlur)) {
+                    detail = clamp((pC - pBlur) * 0.90, -0.20, 0.20);
+                }
+            } else {
+                float hB = s_easuHdrLum[uint(i0 - 12)];
+                float hC = s_easuHdrLum[uint(i0 - 11)];
+                float hE = s_easuHdrLum[uint(i0 -  1)];
+                float hF = s_easuHdrLum[uint(i0     )];
+                float hG = s_easuHdrLum[uint(i0 +  1)];
+                float hH = s_easuHdrLum[uint(i0 +  2)];
+                float hI = s_easuHdrLum[uint(i0 + 11)];
+                float hJ = s_easuHdrLum[uint(i0 + 12)];
+                float hK = s_easuHdrLum[uint(i0 + 13)];
+                float hL = s_easuHdrLum[uint(i0 + 14)];
+                float hN = s_easuHdrLum[uint(i0 + 24)];
+                float hO = s_easuHdrLum[uint(i0 + 25)];
+                float lapF = hF - 0.25 * (hB + hE + hG + hJ);
+                float lapG = hG - 0.25 * (hC + hF + hH + hK);
+                float lapJ = hJ - 0.25 * (hF + hI + hK + hN);
+                float lapK = hK - 0.25 * (hG + hJ + hL + hO);
+                float gLumRange = dot(max(max(f, g), max(j, k)) - min(min(f, g), min(j, k)), kLuma);
+                float fogMismatch = max(dot(f, kLuma) - hF, 0.0);
+                float fogGate = (1.0 - smoothstep(0.18, 0.42, fogMismatch)) * smoothstep(0.004, 0.035, gLumRange + 0.012);
+                detail = clamp(mix(mix(lapF, lapG, fxy.x), mix(lapJ, lapK, fxy.x), fxy.y) * 1.35 * fogGate, -0.15, 0.15);
+            }
+            float curL = max(dot(easuSrgb, kLuma), 1e-4);
+            float scaleL = clamp((curL + detail) / curL, 0.55, 1.75);
+            float shadowMix = 0.12 * (1.0 - smoothstep(0.02, 0.16, curL));
+            easuSrgb = clamp(mix(easuSrgb * scaleL, easuSrgb + vec3(detail), shadowMix), vec3(0.0), vec3(1.0));
+        }
         s_rcasTile[tid] = vec4(easuSrgb, 1.0);
     }
     memoryBarrierShared();
@@ -506,9 +568,10 @@ void main() {
     float closestCardinalLin = 1e9;      // closest foreground depth (preserves alpha-to-coverage hair/moss)
 
     // The 4 cardinal neighbours of a reconstructed pixel are always natively shaded (mirrored at borders).
-    ivec2 cardinalCoord[4] = ivec2[](ivec2(0), ivec2(0), ivec2(0), ivec2(0));
-    float cardinalDepth[4] = float[](0.0, 0.0, 0.0, 0.0);
-    vec3  cardinalColor[4] = vec3[](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+    ivec2 cardinalCoord[4]  = ivec2[](ivec2(0), ivec2(0), ivec2(0), ivec2(0));
+    float cardinalDepth[4]  = float[](0.0, 0.0, 0.0, 0.0);
+    float cardinalLinear[4] = float[](1000.0, 1000.0, 1000.0, 1000.0);
+    vec3  cardinalColor[4]  = vec3[](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
 
     if (isCurrentSampleActive) {
         currentColor = FetchColor(self);
@@ -542,6 +605,7 @@ void main() {
             float raw = cardinalDepth[i];
             float lin = LinearizeDepth(raw);
             if (!isnan(raw) && !isinf(raw) && !isnan(lin) && !isinf(lin)) {
+                cardinalLinear[i] = lin;
                 sumRaw += raw;
                 sumLin += lin;
                 validCount += 1.0;
@@ -552,6 +616,11 @@ void main() {
             currentDepth = sumRaw / validCount;
             currentLinear = sumLin / validCount;
             closestCardinalLin = minCardLin;
+            for (int i = 0; i < 4; ++i) {
+                if (cardinalLinear[i] >= 999.0) {
+                    cardinalLinear[i] = currentLinear;
+                }
+            }
         } else {
             currentDepth = (pc.u_DepthMode == 1u) ? 0.0 : 1.0;
             currentLinear = 1000.0;
@@ -650,7 +719,11 @@ void main() {
         bool depthBad = isinf(currentLinear) || isnan(currentLinear) || isinf(prevLin) || isnan(prevLin);
         float deltaAvg = depthBad ? 10.0 : abs(currentLinear - prevLin) / max(currentLinear, 1e-5);
         float deltaClosest = depthBad ? 10.0 : abs(closestCardinalLin - prevLin) / max(closestCardinalLin, 1e-5);
-        depthDelta = isCurrentSampleActive ? deltaAvg : min(deltaAvg, deltaClosest);
+        float coplanarLin = (abs(cardinalLinear[0] - cardinalLinear[1]) < abs(cardinalLinear[2] - cardinalLinear[3]))
+            ? (0.5 * (cardinalLinear[0] + cardinalLinear[1]))
+            : (0.5 * (cardinalLinear[2] + cardinalLinear[3]));
+        float deltaCoplanar = depthBad ? 10.0 : abs(coplanarLin - prevLin) / max(coplanarLin, 1e-5);
+        depthDelta = isCurrentSampleActive ? deltaAvg : min(min(deltaAvg, deltaClosest), deltaCoplanar);
         float dynamicTolerance = pc.u_DepthTolerance * max(1.0, 1.0 + 0.0005 * currentLinear);
         if (depthDelta > dynamicTolerance) {
             isDisoccluded = true;
@@ -737,9 +810,10 @@ void main() {
 
     if (isCurrentSampleActive) {
         if (!isDisoccluded && historyColor.a > 0.0) {
-            // Blend with history for temporal stability (damp static pause / weapon-wheel shimmer with higher weight, Gotcha 15)
-            float effectiveWeight = isStatic ? max(pc.u_HistoryWeight, 0.96) : pc.u_HistoryWeight;
-            finalColor = mix(currentColor, historyColor.rgb, effectiveWeight);
+            // Sony / Khronos CHECKERBOARD.md: pass real natively shaded samples cleanly to output;
+            // apply only subtle static temporal stabilization so real pixels stay crisp.
+            float activeHistoryWeight = isStatic ? min(pc.u_HistoryWeight * 0.15, 0.15) : 0.0;
+            finalColor = mix(currentColor, historyColor.rgb, activeHistoryWeight);
         } else {
             finalColor = currentColor;
         }
@@ -753,7 +827,7 @@ void main() {
                 finalColor = cardinalColor[0];
                 spatialDepth = cardinalDepth[0];
             } else {
-                // Directional gradient weights: prefer interpolating along edge contours (Decima tangent resolve)
+                // Sony / Decima contour-directed edge resolve: combine luminance gradient and linear-depth boundary proxy
                 mediump vec3 c0m = cardinalColor[0];
                 mediump vec3 c1m = cardinalColor[1];
                 mediump vec3 c2m = cardinalColor[2];
@@ -763,12 +837,13 @@ void main() {
                 mediump vec3 kDirLuma  = vec3(0.299, 0.587, 0.114);
                 mediump float horizGrad = dot(horizDiff, kDirLuma);
                 mediump float vertGrad  = dot(vertDiff,  kDirLuma);
-                mediump float dirBias[4] = float[](
-                    1.0 / (1.0 + horizGrad * 8.0), // Left
-                    1.0 / (1.0 + horizGrad * 8.0), // Right
-                    1.0 / (1.0 + vertGrad  * 8.0), // Up
-                    1.0 / (1.0 + vertGrad  * 8.0)  // Down
-                );
+                mediump float depthGradH = abs(cardinalLinear[0] - cardinalLinear[1]) / max(min(cardinalLinear[0], cardinalLinear[1]), 1e-5);
+                mediump float depthGradV = abs(cardinalLinear[2] - cardinalLinear[3]) / max(min(cardinalLinear[2], cardinalLinear[3]), 1e-5);
+                mediump float horizEdge = horizGrad + clamp(depthGradH, 0.0, 2.0);
+                mediump float vertEdge  = vertGrad  + clamp(depthGradV, 0.0, 2.0);
+                mediump float wH = 1.0 / (1.0 + horizEdge * horizEdge * 64.0);
+                mediump float wV = 1.0 / (1.0 + vertEdge  * vertEdge  * 64.0);
+                mediump float dirBias[4] = float[](wH, wH, wV, wV);
 
                 vec3 accumColor = vec3(0.0);
                 float accumDepth = 0.0;

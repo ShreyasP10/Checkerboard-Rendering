@@ -917,7 +917,47 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     m_pipelineLayout = pipelineLayout;
     m_descriptorSetLayout = descriptorSetLayout;
 
-    // Create descriptor pool and allocate 4 descriptor sets (2 ping-pong Pass-1 sets + 2 Pass-2 composite sets)
+    // Optional Stage-2 guided present composite pipeline (cbr_reconstruct_1x.spv) when running 2x MSAA Sony CBR
+    if (useSingleSample) {
+        m_presentPipeline = pipeline;
+        m_ownsPresentPipeline = false;
+    } else {
+        std::vector<std::filesystem::path> presentPaths;
+        if (!m_shaderDir.empty()) presentPaths.push_back(m_shaderDir / "cbr_reconstruct_1x.spv");
+        if (!modDir.empty()) {
+            presentPaths.push_back(modDir / "shaders" / "cbr_reconstruct_1x.spv");
+            presentPaths.push_back(modDir / "cbr_reconstruct_1x.spv");
+        }
+        presentPaths.push_back("shaders/cbr_reconstruct_1x.spv");
+        presentPaths.push_back("shaders/spv/cbr_reconstruct_1x.spv");
+        presentPaths.push_back("package/rdr2-cbr/shaders/cbr_reconstruct_1x.spv");
+
+        for (const auto& pPath : presentPaths) {
+            std::error_code ec;
+            if (!std::filesystem::exists(pPath, ec)) continue;
+            const std::vector<uint32_t> pSpv = LoadSpvFile(pPath);
+            if (pSpv.empty()) continue;
+
+            MinimalVkShaderModuleCreateInfo pSmInfo{};
+            pSmInfo.sType = kVkStructureTypeShaderModuleCreateInfo;
+            pSmInfo.codeSize = pSpv.size() * sizeof(uint32_t);
+            pSmInfo.pCode = pSpv.data();
+            void* pSm = nullptr;
+            if (pfnCreateShaderModule(m_device, &pSmInfo, nullptr, &pSm) == 0 && pSm) {
+                MinimalVkComputePipelineCreateInfo pPipeInfo = pipelineInfo;
+                pPipeInfo.stage.module = pSm;
+                void* pPipe = nullptr;
+                if (pfnCreateComputePipelines(m_device, nullptr, 1, &pPipeInfo, nullptr, &pPipe) == 0 && pPipe) {
+                    m_presentPipeline = pPipe;
+                    m_ownsPresentPipeline = true;
+                    CBR_LOG_INFO("Loaded Stage-2 Guided Present SPIR-V shader: %s (%zu bytes)",
+                                 pPath.string().c_str(), pSpv.size() * sizeof(uint32_t));
+                }
+                pfnDestroyShaderModule(m_device, pSm, nullptr);
+            }
+            break;
+        }
+    }
     auto pfnCreateDescriptorPool = reinterpret_cast<PFN_vkCreateDescriptorPool>(resolveDeviceFunc("vkCreateDescriptorPool"));
     auto pfnAllocateDescriptorSets = reinterpret_cast<PFN_vkAllocateDescriptorSets>(resolveDeviceFunc("vkAllocateDescriptorSets"));
     void* descriptorPool = nullptr;
@@ -1175,6 +1215,11 @@ void ReconstructionPass::DestroyVulkanPipeline() {
         m_presentDescriptorSets[0] = nullptr;
         m_presentDescriptorSets[1] = nullptr;
     }
+    if (m_ownsPresentPipeline && m_presentPipeline && pfnDestroyPipeline) {
+        pfnDestroyPipeline(m_device, m_presentPipeline, nullptr);
+    }
+    m_presentPipeline = nullptr;
+    m_ownsPresentPipeline = false;
     if (m_pipeline && pfnDestroyPipeline) {
         pfnDestroyPipeline(m_device, m_pipeline, nullptr);
         m_pipeline = nullptr;
@@ -1549,6 +1594,8 @@ void ReconstructionPass::Shutdown() {
     m_device = nullptr;
     m_vkPhysicalDevice = nullptr;
     m_pipeline = nullptr;
+    m_presentPipeline = nullptr;
+    m_ownsPresentPipeline = false;
     m_pipelineLayout = nullptr;
     m_descriptorSetLayout = nullptr;
     m_descriptorPool = nullptr;
@@ -2187,7 +2234,9 @@ ReconstructionPushConstants BuildReconstructionPushConstants(uint32_t frameIndex
     pc.jitterDelta[1] = jitterDelta.y;
     pc.enableMotionDilation = config.enableMotionDilation ? 1u : 0u;
     pc.jitterCompensation = config.jitterCompensation;
-    pc.shiftDirection = (config.samplingStrategy == SamplingStrategy::StrategyB)
+    const bool useStrategyB = (config.samplingStrategy == SamplingStrategy::StrategyB) &&
+                              !m_forceStrategyA.load(std::memory_order_acquire);
+    pc.shiftDirection = useStrategyB
         ? 0
         : ((config.jitterDirection < 0) ? -1 : 1);
     const DepthRange range = SanitizeDepthRange(config.depthConvention, config.depthNear, config.depthFar);
@@ -2636,6 +2685,303 @@ bool ReconstructionPass::ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer
                     1u, &finalBlit, 0u /* VK_FILTER_NEAREST */);
 
     // Batched Barrier #4: Restore swapchainImage -> initialLayout & presentOut -> GENERAL ready for next frame compute write
+    uint32_t restoreSwpStage = kVkPipelineStageColorAttachmentOutputBit;
+    uint32_t restoreSwpAccess = kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit;
+    StageAccessForLayout(swapchainInitialLayout, kVkImageAspectColorBit, restoreSwpStage, restoreSwpAccess);
+    const VulkanImageTransition postFinal[2] = {
+        { swapchainImage, kVkImageLayoutTransferDstOptimal, swapchainInitialLayout,
+          kVkAccessTransferWriteBit, restoreSwpAccess, kVkImageAspectColorBit },
+        { res.presentOut.image, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutGeneral,
+          kVkAccessTransferReadBit, kVkAccessShaderWriteBit, res.presentOut.aspectMask }
+    };
+    TransitionImageBarriers(vkCommandBuffer,
+                            kVkPipelineStageTransferBit,
+                            restoreSwpStage | kVkPipelineStageComputeShaderBit,
+                            postFinal, 2u);
+    return true;
+}
+
+bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffer, uint32_t frameIndex,
+                                                             void* gameColorImage, uint32_t colorAspect,
+                                                             uint32_t colorLayout,
+                                                             void* gameDepthImage, uint32_t depthAspect,
+                                                             uint32_t depthLayout,
+                                                             void* gameVelocityImage, uint32_t velocityAspect,
+                                                             uint32_t velocityLayout,
+                                                             void* swapchainImage, uint32_t swapchainInitialLayout,
+                                                             bool hasGuide, bool encodeSrgb) {
+    if (!m_initialized.load() || !vkCommandBuffer || !m_pipeline || !m_presentPipeline || !m_pipelineLayout ||
+        !m_descriptorsBound.load(std::memory_order_acquire) ||
+        !m_presentDescriptorsBound.load(std::memory_order_acquire) ||
+        !RenderTargetManager::Get().AreVulkanResourcesCreated() ||
+        !gameColorImage || !gameDepthImage || !swapchainImage) {
+        return false;
+    }
+
+    EnsureInitialLayoutsTransitioned(vkCommandBuffer);
+
+    const auto& res = RenderTargetManager::Get().GetVulkanResources();
+    const auto dims = RenderTargetManager::Get().GetDimensions();
+    if (!res.quarterColor.image || !res.quarterDepth.image || !res.velocity.image || !res.presentOut.image ||
+        !m_presentDescriptorSets[0] || dims.msaaSamples != 2u ||
+        dims.quarterWidth == 0u || dims.quarterHeight == 0u || dims.fullWidth == 0u || dims.fullHeight == 0u) {
+        return false;
+    }
+    if (hasGuide && !res.swapchainGuide.image) {
+        hasGuide = false;
+    }
+
+    auto pfnCmdCopyImage = m_pfnCmdCopyImage;
+    auto pfnCmdBlitImage = m_pfnCmdBlitImage;
+    auto pfnCmdClearColorImage = m_pfnCmdClearColorImage;
+    auto pfnCmdBindPipeline = m_pfnCmdBindPipeline;
+    auto pfnCmdBindDescriptorSets = m_pfnCmdBindDescriptorSets;
+    auto pfnCmdPushConstants = m_pfnCmdPushConstants;
+    auto pfnCmdDispatch = m_pfnCmdDispatch;
+    if (!pfnCmdCopyImage || !pfnCmdBlitImage || !pfnCmdBindPipeline ||
+        !pfnCmdBindDescriptorSets || !pfnCmdPushConstants || !pfnCmdDispatch) {
+        void* vulkanModule = GetVulkanLoaderModule();
+        if (vulkanModule) {
+            if (!pfnCmdCopyImage) pfnCmdCopyImage = reinterpret_cast<PFN_CmdCopyImage>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdCopyImage"));
+            if (!pfnCmdBlitImage) pfnCmdBlitImage = reinterpret_cast<PFN_CmdBlitImage>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdBlitImage"));
+            if (!pfnCmdClearColorImage) pfnCmdClearColorImage = reinterpret_cast<PFN_CmdClearColorImage>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdClearColorImage"));
+            if (!pfnCmdBindPipeline) pfnCmdBindPipeline = reinterpret_cast<PFN_CmdBindPipeline>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdBindPipeline"));
+            if (!pfnCmdBindDescriptorSets) pfnCmdBindDescriptorSets = reinterpret_cast<PFN_CmdBindDescriptorSets>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdBindDescriptorSets"));
+            if (!pfnCmdPushConstants) pfnCmdPushConstants = reinterpret_cast<PFN_CmdPushConstants>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdPushConstants"));
+            if (!pfnCmdDispatch) pfnCmdDispatch = reinterpret_cast<PFN_CmdDispatch>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdDispatch"));
+            m_pfnCmdCopyImage = pfnCmdCopyImage;
+            m_pfnCmdBlitImage = pfnCmdBlitImage;
+            m_pfnCmdClearColorImage = pfnCmdClearColorImage;
+            m_pfnCmdBindPipeline = pfnCmdBindPipeline;
+            m_pfnCmdBindDescriptorSets = pfnCmdBindDescriptorSets;
+            m_pfnCmdPushConstants = pfnCmdPushConstants;
+            m_pfnCmdDispatch = pfnCmdDispatch;
+        }
+    }
+    if (!pfnCmdCopyImage || !pfnCmdBlitImage || !pfnCmdBindPipeline ||
+        !pfnCmdBindDescriptorSets || !pfnCmdPushConstants || !pfnCmdDispatch) {
+        return false;
+    }
+
+    // Batched Barrier #1: Capture 960x540 2x MSAA color + depth + velocity + optional swapchainGuide
+    const uint32_t qColorOld = RenderTargetManager::Get().GetVulkanImageLayout(res.quarterColor.image);
+    const uint32_t qDepthOld = RenderTargetManager::Get().GetVulkanImageLayout(res.quarterDepth.image);
+    const uint32_t velOld    = RenderTargetManager::Get().GetVulkanImageLayout(res.velocity.image);
+    const uint32_t guideOld  = hasGuide ? RenderTargetManager::Get().GetVulkanImageLayout(res.swapchainGuide.image) : 0u;
+    VulkanImageTransition preXfer[8]{};
+    size_t preXferCount = 0u;
+    preXfer[preXferCount++] = {
+        gameColorImage, colorLayout, kVkImageLayoutTransferSrcOptimal,
+        kVkAccessColorAttachmentWriteBit | kVkAccessShaderReadBit, kVkAccessTransferReadBit, colorAspect
+    };
+    preXfer[preXferCount++] = {
+        res.quarterColor.image, qColorOld, kVkImageLayoutTransferDstOptimal,
+        0u, kVkAccessTransferWriteBit, res.quarterColor.aspectMask
+    };
+    preXfer[preXferCount++] = {
+        gameDepthImage, depthLayout, kVkImageLayoutTransferSrcOptimal,
+        kVkAccessDepthStencilAttachmentWriteBit | kVkAccessShaderReadBit, kVkAccessTransferReadBit, depthAspect
+    };
+    preXfer[preXferCount++] = {
+        res.quarterDepth.image, qDepthOld, kVkImageLayoutTransferDstOptimal,
+        0u, kVkAccessTransferWriteBit, res.quarterDepth.aspectMask
+    };
+    if (gameVelocityImage) {
+        preXfer[preXferCount++] = {
+            gameVelocityImage, velocityLayout, kVkImageLayoutTransferSrcOptimal,
+            kVkAccessColorAttachmentWriteBit | kVkAccessShaderReadBit, kVkAccessTransferReadBit, velocityAspect
+        };
+    }
+    if (gameVelocityImage || pfnCmdClearColorImage) {
+        preXfer[preXferCount++] = {
+            res.velocity.image, velOld, kVkImageLayoutTransferDstOptimal,
+            0u, kVkAccessTransferWriteBit, res.velocity.aspectMask
+        };
+    }
+    if (hasGuide) {
+        preXfer[preXferCount++] = {
+            swapchainImage, swapchainInitialLayout, kVkImageLayoutTransferSrcOptimal,
+            kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit, kVkAccessTransferReadBit, kVkImageAspectColorBit
+        };
+        preXfer[preXferCount++] = {
+            res.swapchainGuide.image, guideOld, kVkImageLayoutTransferDstOptimal,
+            0u, kVkAccessTransferWriteBit, res.swapchainGuide.aspectMask
+        };
+    }
+    TransitionImageBarriers(
+        vkCommandBuffer,
+        kVkPipelineStageColorAttachmentOutputBit | kVkPipelineStageLateFragmentTestsBit |
+        kVkPipelineStageFragmentShaderBit | kVkPipelineStageComputeShaderBit,
+        kVkPipelineStageTransferBit,
+        preXfer, preXferCount);
+
+    // 1. Copy 2x MSAA quarter color
+    MinimalVkImageCopy cRegion{};
+    cRegion.srcSubresource = { colorAspect, 0u, 0u, 1u };
+    cRegion.dstSubresource = { res.quarterColor.aspectMask, 0u, 0u, 1u };
+    cRegion.extent = { dims.quarterWidth, dims.quarterHeight, 1u };
+    pfnCmdCopyImage(vkCommandBuffer,
+                    gameColorImage, kVkImageLayoutTransferSrcOptimal,
+                    res.quarterColor.image, kVkImageLayoutTransferDstOptimal,
+                    1u, &cRegion);
+
+    // 2. Copy 2x MSAA quarter depth
+    const uint32_t srcDepthCopyAspect = (depthAspect & 2u) ? 2u : depthAspect;
+    const uint32_t dstDepthCopyAspect = (res.quarterDepth.aspectMask & 2u) ? 2u : res.quarterDepth.aspectMask;
+    MinimalVkImageCopy dRegion{};
+    dRegion.srcSubresource = { srcDepthCopyAspect, 0u, 0u, 1u };
+    dRegion.dstSubresource = { dstDepthCopyAspect, 0u, 0u, 1u };
+    dRegion.extent = { dims.quarterWidth, dims.quarterHeight, 1u };
+    pfnCmdCopyImage(vkCommandBuffer,
+                    gameDepthImage, kVkImageLayoutTransferSrcOptimal,
+                    res.quarterDepth.image, kVkImageLayoutTransferDstOptimal,
+                    1u, &dRegion);
+
+    // 3. Copy RDR2 RG16F velocity buffer (or zero clear so camera fallback runs cleanly)
+    if (gameVelocityImage) {
+        MinimalVkImageCopy vRegion{};
+        vRegion.srcSubresource = { velocityAspect, 0u, 0u, 1u };
+        vRegion.dstSubresource = { res.velocity.aspectMask, 0u, 0u, 1u };
+        vRegion.extent = { dims.quarterWidth, dims.quarterHeight, 1u };
+        pfnCmdCopyImage(vkCommandBuffer,
+                        gameVelocityImage, kVkImageLayoutTransferSrcOptimal,
+                        res.velocity.image, kVkImageLayoutTransferDstOptimal,
+                        1u, &vRegion);
+    } else if (pfnCmdClearColorImage) {
+        const float zeroVel[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+        MinimalVkImageSubresourceRange vRange{ res.velocity.aspectMask, 0u, 1u, 0u, 1u };
+        pfnCmdClearColorImage(vkCommandBuffer, res.velocity.image, kVkImageLayoutTransferDstOptimal,
+                              zeroVel, 1u, &vRange);
+    }
+
+    // 4. Downsample swapchain SDR color guide (if readable)
+    if (hasGuide) {
+        MinimalVkImageBlit gBlit{};
+        gBlit.srcSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+        gBlit.srcOffsets[1] = { static_cast<int32_t>(dims.fullWidth), static_cast<int32_t>(dims.fullHeight), 1 };
+        gBlit.dstSubresource = { res.swapchainGuide.aspectMask, 0u, 0u, 1u };
+        gBlit.dstOffsets[1] = { static_cast<int32_t>(dims.quarterWidth), static_cast<int32_t>(dims.quarterHeight), 1 };
+        pfnCmdBlitImage(vkCommandBuffer,
+                        swapchainImage, kVkImageLayoutTransferSrcOptimal,
+                        res.swapchainGuide.image, kVkImageLayoutTransferDstOptimal,
+                        1u, &gBlit, kVkFilterLinear);
+    }
+
+    // Batched Barrier #2: Post-transfer -> compute read + restore game resources + swapchain -> TRANSFER_DST
+    uint32_t restoreColorStage = kVkPipelineStageColorAttachmentOutputBit;
+    uint32_t restoreColorAccess = kVkAccessColorAttachmentWriteBit;
+    StageAccessForLayout(colorLayout, colorAspect, restoreColorStage, restoreColorAccess);
+    uint32_t restoreDepthStage = kVkPipelineStageLateFragmentTestsBit;
+    uint32_t restoreDepthAccess = kVkAccessDepthStencilAttachmentWriteBit;
+    StageAccessForLayout(depthLayout, depthAspect, restoreDepthStage, restoreDepthAccess);
+    const uint32_t presOutOld = RenderTargetManager::Get().GetVulkanImageLayout(res.presentOut.image);
+
+    VulkanImageTransition postXfer[8]{};
+    size_t postXferCount = 0u;
+    postXfer[postXferCount++] = {
+        gameColorImage, kVkImageLayoutTransferSrcOptimal, colorLayout,
+        kVkAccessTransferReadBit, restoreColorAccess, colorAspect
+    };
+    postXfer[postXferCount++] = {
+        res.quarterColor.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+        kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.quarterColor.aspectMask
+    };
+    postXfer[postXferCount++] = {
+        gameDepthImage, kVkImageLayoutTransferSrcOptimal, depthLayout,
+        kVkAccessTransferReadBit, restoreDepthAccess, depthAspect
+    };
+    postXfer[postXferCount++] = {
+        res.quarterDepth.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+        kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.quarterDepth.aspectMask
+    };
+    if (gameVelocityImage) {
+        uint32_t restoreVelStage = kVkPipelineStageColorAttachmentOutputBit;
+        uint32_t restoreVelAccess = kVkAccessColorAttachmentWriteBit;
+        StageAccessForLayout(velocityLayout, velocityAspect, restoreVelStage, restoreVelAccess);
+        postXfer[postXferCount++] = {
+            gameVelocityImage, kVkImageLayoutTransferSrcOptimal, velocityLayout,
+            kVkAccessTransferReadBit, restoreVelAccess, velocityAspect
+        };
+    }
+    if (gameVelocityImage || pfnCmdClearColorImage) {
+        postXfer[postXferCount++] = {
+            res.velocity.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+            kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.velocity.aspectMask
+        };
+    }
+    if (hasGuide) {
+        postXfer[postXferCount++] = {
+            swapchainImage, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutTransferDstOptimal,
+            kVkAccessTransferReadBit, kVkAccessTransferWriteBit, kVkImageAspectColorBit
+        };
+        postXfer[postXferCount++] = {
+            res.swapchainGuide.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+            kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.swapchainGuide.aspectMask
+        };
+    } else {
+        postXfer[postXferCount++] = {
+            swapchainImage, swapchainInitialLayout, kVkImageLayoutTransferDstOptimal,
+            kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit, kVkAccessTransferWriteBit, kVkImageAspectColorBit
+        };
+    }
+    TransitionImageBarriers(
+        vkCommandBuffer,
+        kVkPipelineStageTransferBit,
+        kVkPipelineStageComputeShaderBit | kVkPipelineStageTransferBit | restoreColorStage | restoreDepthStage,
+        postXfer, postXferCount);
+
+    if (presOutOld != kVkImageLayoutGeneral) {
+        const VulkanImageTransition presPre{
+            res.presentOut.image, presOutOld, kVkImageLayoutGeneral,
+            0u, kVkAccessShaderWriteBit, res.presentOut.aspectMask
+        };
+        TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageTopOfPipeBit, kVkPipelineStageComputeShaderBit, &presPre, 1u);
+    }
+
+    // Stage 1: True 2-frame Sony Checkerboard Temporal Resolve (960x540 2x MSAA -> 1920x1080 historyColor[writeIdx])
+    if (!DispatchVulkan(vkCommandBuffer, frameIndex)) {
+        return false;
+    }
+    RenderTargetManager::Get().SwapHistoryBuffers();
+    const uint32_t justWrittenIdx = RenderTargetManager::Get().GetCurrentHistoryIndex() & 1u;
+
+    // Stage 2: Guided Present Composite (bind 1920x1080 Sony CBR history + graded guide -> presentOut)
+    if (m_presentCameraUboMapped) {
+        CBRCameraUniforms camUniforms = BuildCameraUniforms();
+        camUniforms.reservedPad = 1u | (hasGuide ? 2u : 0u) | (encodeSrgb ? 4u : 0u) | 8u /* hasCbrHistory */;
+        std::memcpy(m_presentCameraUboMapped, &camUniforms, sizeof(camUniforms));
+    }
+
+    const ReconstructionPushConstants pushConstants = BuildReconstructionPushConstants(frameIndex);
+    const uint32_t groupCountX = (dims.fullWidth + kWorkgroupSizeX - 1u) / kWorkgroupSizeX;
+    const uint32_t groupCountY = (dims.fullHeight + kWorkgroupSizeY - 1u) / kWorkgroupSizeY;
+
+    pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_presentPipeline);
+    void* activePresentSet = m_presentDescriptorSets[justWrittenIdx] ? m_presentDescriptorSets[justWrittenIdx] : m_presentDescriptorSets[0];
+    const void* const descriptorSets[] = { activePresentSet };
+    pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipelineLayout, 0, 1, descriptorSets, 0, nullptr);
+    pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
+    pfnCmdDispatch(vkCommandBuffer, groupCountX, groupCountY, 1u);
+
+    // Barrier #3: presentOut GENERAL -> TRANSFER_SRC_OPTIMAL
+    const VulkanImageTransition preFinalBlit{
+        res.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutTransferSrcOptimal,
+        kVkAccessShaderWriteBit, kVkAccessTransferReadBit, res.presentOut.aspectMask
+    };
+    TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, &preFinalBlit, 1u);
+
+    // Final Blit: presentOut -> swapchainImage (exact 1080p, FILTER_NEAREST)
+    MinimalVkImageBlit finalBlit{};
+    finalBlit.srcSubresource = { res.presentOut.aspectMask, 0u, 0u, 1u };
+    finalBlit.srcOffsets[1] = { static_cast<int32_t>(dims.fullWidth), static_cast<int32_t>(dims.fullHeight), 1 };
+    finalBlit.dstSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+    finalBlit.dstOffsets[1] = { static_cast<int32_t>(dims.fullWidth), static_cast<int32_t>(dims.fullHeight), 1 };
+    pfnCmdBlitImage(vkCommandBuffer,
+                    res.presentOut.image, kVkImageLayoutTransferSrcOptimal,
+                    swapchainImage, kVkImageLayoutTransferDstOptimal,
+                    1u, &finalBlit, 0u /* VK_FILTER_NEAREST */);
+
+    // Batched Barrier #4: Restore swapchainImage -> initialLayout & presentOut -> GENERAL
     uint32_t restoreSwpStage = kVkPipelineStageColorAttachmentOutputBit;
     uint32_t restoreSwpAccess = kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit;
     StageAccessForLayout(swapchainInitialLayout, kVkImageAspectColorBit, restoreSwpStage, restoreSwpAccess);

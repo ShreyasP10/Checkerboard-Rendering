@@ -252,6 +252,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
     // The 4 cardinal neighbours of a reconstructed pixel are always natively shaded (mirrored at borders).
     int2 cardinalCoord[4] = { int2(0, 0), int2(0, 0), int2(0, 0), int2(0, 0) };
     float cardinalDepth[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float cardinalLinear[4] = { 1000.0f, 1000.0f, 1000.0f, 1000.0f };
     float3 cardinalColor[4] = { float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f) };
 
     if (isCurrentSampleActive) {
@@ -286,6 +287,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
             float raw = cardinalDepth[i];
             float lin = LinearizeDepth(raw);
             if (!isnan(raw) && !isinf(raw) && !isnan(lin) && !isinf(lin)) {
+                cardinalLinear[i] = lin;
                 sumRaw += raw;
                 sumLin += lin;
                 validCount += 1.0f;
@@ -296,6 +298,9 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
             currentDepth = sumRaw / validCount;
             currentLinear = sumLin / validCount;
             closestCardinalLin = minCardLin;
+            for (int i = 0; i < 4; ++i) {
+                if (cardinalLinear[i] >= 999.0f) cardinalLinear[i] = currentLinear;
+            }
         } else {
             currentDepth = (g_DepthMode == 1u) ? 0.0f : 1.0f;
             currentLinear = 1000.0f;
@@ -389,7 +394,11 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         bool depthBad = isinf(currentLinear) || isnan(currentLinear) || isinf(prevLin) || isnan(prevLin);
         float deltaAvg = depthBad ? 10.0f : abs(currentLinear - prevLin) / max(currentLinear, 1e-5f);
         float deltaClosest = depthBad ? 10.0f : abs(closestCardinalLin - prevLin) / max(closestCardinalLin, 1e-5f);
-        depthDelta = isCurrentSampleActive ? deltaAvg : min(deltaAvg, deltaClosest);
+        float coplanarLin = (abs(cardinalLinear[0] - cardinalLinear[1]) < abs(cardinalLinear[2] - cardinalLinear[3]))
+            ? (0.5f * (cardinalLinear[0] + cardinalLinear[1]))
+            : (0.5f * (cardinalLinear[2] + cardinalLinear[3]));
+        float deltaCoplanar = depthBad ? 10.0f : abs(coplanarLin - prevLin) / max(coplanarLin, 1e-5f);
+        depthDelta = isCurrentSampleActive ? deltaAvg : min(min(deltaAvg, deltaClosest), deltaCoplanar);
         float dynamicTolerance = g_DepthTolerance * max(1.0f, 1.0f + 0.0005f * currentLinear);
         if (depthDelta > dynamicTolerance) {
             isDisoccluded = true;
@@ -476,9 +485,10 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
 
     if (isCurrentSampleActive) {
         if (!isDisoccluded && historyColor.a > 0.0f) {
-            // Blend with history for temporal stability (damp static pause / weapon-wheel shimmer with higher weight, Gotcha 15)
-            float effectiveWeight = isStatic ? max(g_HistoryWeight, 0.96f) : g_HistoryWeight;
-            finalColor = lerp(currentColor, historyColor.rgb, effectiveWeight);
+            // Sony / Khronos CHECKERBOARD.md: pass real natively shaded samples cleanly to output;
+            // apply only subtle static temporal stabilization so real pixels stay crisp.
+            float activeHistoryWeight = isStatic ? min(g_HistoryWeight * 0.15f, 0.15f) : 0.0f;
+            finalColor = lerp(currentColor, historyColor.rgb, activeHistoryWeight);
         } else {
             finalColor = currentColor;
         }
@@ -492,17 +502,18 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
                 finalColor = cardinalColor[0];
                 spatialDepth = cardinalDepth[0];
             } else {
-                // Directional gradient weights: prefer interpolating along edge contours (Decima tangent resolve)
+                // Sony / Decima contour-directed edge resolve: combine luminance gradient and linear-depth boundary proxy
                 float3 horizDiff = abs(cardinalColor[0] - cardinalColor[1]);
                 float3 vertDiff  = abs(cardinalColor[2] - cardinalColor[3]);
                 float horizGrad = dot(horizDiff, float3(0.299f, 0.587f, 0.114f));
                 float vertGrad  = dot(vertDiff,  float3(0.299f, 0.587f, 0.114f));
-                float dirBias[4] = {
-                    1.0f / (1.0f + horizGrad * 8.0f), // Left
-                    1.0f / (1.0f + horizGrad * 8.0f), // Right
-                    1.0f / (1.0f + vertGrad  * 8.0f), // Up
-                    1.0f / (1.0f + vertGrad  * 8.0f)  // Down
-                };
+                float depthGradH = abs(cardinalLinear[0] - cardinalLinear[1]) / max(min(cardinalLinear[0], cardinalLinear[1]), 1e-5f);
+                float depthGradV = abs(cardinalLinear[2] - cardinalLinear[3]) / max(min(cardinalLinear[2], cardinalLinear[3]), 1e-5f);
+                float horizEdge = horizGrad + clamp(depthGradH, 0.0f, 2.0f);
+                float vertEdge  = vertGrad  + clamp(depthGradV, 0.0f, 2.0f);
+                float wH = 1.0f / (1.0f + horizEdge * horizEdge * 64.0f);
+                float wV = 1.0f / (1.0f + vertEdge  * vertEdge  * 64.0f);
+                float dirBias[4] = { wH, wH, wV, wV };
 
                 float3 accumColor = float3(0.0f, 0.0f, 0.0f);
                 float accumDepth = 0.0f;
