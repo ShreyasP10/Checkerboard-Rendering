@@ -87,6 +87,9 @@ private:
     std::atomic<uint32_t>      m_lastDispatchedFrame{ kNoFrame };
     // PreferredApi = Auto and no runtime was loaded yet: re-detect on each hook attempt
     std::atomic<bool>          m_apiPending{ false };
+    std::atomic<uint32_t>      m_pollAttempt{ 0 };
+    std::atomic<bool>          m_startupAntiCheatChecked{ false };
+    std::atomic<bool>          m_antiCheatBlocked{ false };
     std::atomic<void*>         m_activeCandidateCmdBuffer{ nullptr };
     std::atomic<float>         m_lastReconDurationMs{ 0.0f };
     std::atomic<GraphicsApi>   m_activeApi{ GraphicsApi::Vulkan };

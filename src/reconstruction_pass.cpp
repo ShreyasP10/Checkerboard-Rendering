@@ -2223,9 +2223,9 @@ static void TransitionTextureForCompute(void* vkCommandBuffer,
         tex.aspectMask);
 }
 
-void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex) {
+bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex) {
     if (!m_initialized.load() || !vkCommandBuffer) {
-        return;
+        return false;
     }
 
     if (!m_pipeline || !m_pipelineLayout) {
@@ -2233,7 +2233,7 @@ void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
         if (!s_warned.exchange(true)) {
             CBR_LOG_WARN("DispatchVulkan: compute pipeline not loaded; skipping dispatch.");
         }
-        return;
+        return false;
     }
 
     if (!m_descriptorsBound.load()) {
@@ -2241,7 +2241,7 @@ void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
         if (!s_warnedDescriptors.exchange(true)) {
             CBR_LOG_WARN("DispatchVulkan deferred: descriptor set not yet bound with active image views.");
         }
-        return;
+        return false;
     }
 
     // Item C-03: Transition all 7 CBR images out of VK_IMAGE_LAYOUT_UNDEFINED before first dispatch
@@ -2265,7 +2265,7 @@ void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
     }
 
     if (!pfnCmdBindPipeline || !pfnCmdPushConstants || !pfnCmdDispatch) {
-        return;
+        return false;
     }
 
     if (m_cameraUboMapped) {
@@ -2368,6 +2368,7 @@ void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
                                   0, 1, &barrier, 0, nullptr, 0, nullptr);
         }
     }
+    return true;
 }
 
 void ReconstructionPass::RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint32_t frameIndex,
@@ -2721,11 +2722,11 @@ void ReconstructionPass::DispatchVulkanTonemapPresent(void* vkCommandBuffer, uin
     RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY);
 }
 
-void ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex) {
+bool ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex) {
     if (!m_initialized.load() || !d3d12GraphicsCommandList) {
         static std::atomic<bool> s_warned{ false };
         if (!s_warned.exchange(true)) CBR_LOG_WARN("DispatchDX12 dropped: ReconstructionPass not initialized or null command list.");
-        return;
+        return false;
     }
 
     const ReconstructionPushConstants pushConstants = BuildReconstructionPushConstants(frameIndex);
@@ -2826,6 +2827,7 @@ void ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t f
             if (postCount > 0) {
                 pfnBarrier(d3d12GraphicsCommandList, postCount, postBarriers);
             }
+            return true;
         }
     }
 #else
@@ -2833,6 +2835,7 @@ void ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t f
     (void)groupCountX;
     (void)groupCountY;
 #endif
+    return false;
 }
 
 } // namespace cbr

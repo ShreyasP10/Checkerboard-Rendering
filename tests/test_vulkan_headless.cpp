@@ -870,7 +870,11 @@ int main() {
         const uint32_t writtenIdx = 1u - activeSetIdx;
 
         // Dispatch CBR reconstruction compute shader
-        pass.DispatchVulkan(cmdBuf, frame);
+        if (!pass.DispatchVulkan(cmdBuf, frame)) {
+            std::cerr << "[FAIL] DispatchVulkan returned false on frame " << frame << ".\n";
+            failed = true;
+            break;
+        }
         rtm.SwapHistoryBuffers();
 
         // Read back just-written history color buffer into staging buffer
@@ -992,7 +996,10 @@ int main() {
                 beginInfo.flags = kVkCommandBufferUsageOneTimeSubmitBit;
                 pfnBeginCmdBuf(cmdBuf, &beginInfo);
 
-                pass.DispatchVulkan(cmdBuf, 0u);
+                if (!pass.DispatchVulkan(cmdBuf, 0u)) {
+                    std::cerr << "[FAIL] 1x APU DispatchVulkan returned false.\n";
+                    failed = true;
+                }
                 const uint32_t writtenIdx1x = rtm.GetPreviousHistoryIndex();
                 void* readImg1x = res1x.historyColor[writtenIdx1x].image;
                 cbr::ReconstructionPass::TransitionImageLayout(

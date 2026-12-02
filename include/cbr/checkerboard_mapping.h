@@ -88,9 +88,9 @@ struct CheckerboardSample {
 // Maps a target pixel (x, y >= 0) to the MSAA sample that shaded it.
 // For inactive pixels the returned location is the (meaningless) sample that would be there if
 // the pixel were active; callers must check `active`.
-// quarterX may fall outside the render target at the left/right screen edge; callers must clamp.
-// If targetWidth > 0, boundary pixels with unclamped qx outside [0, (targetWidth >> 1) - 1] are marked inactive (Item M-17).
-constexpr CheckerboardSample MapPixelToSample(int32_t x, int32_t y, uint32_t frameParity, int32_t shiftDir = 1, int32_t targetWidth = 0) noexcept {
+// targetWidth is required (>= 2) so boundary columns whose shifted sample falls outside
+// [0, (targetWidth >> 1) - 1] are marked inactive and clamped identically to GPU shaders (H-NEW-03).
+constexpr CheckerboardSample MapPixelToSample(int32_t x, int32_t y, uint32_t frameParity, int32_t shiftDir, int32_t targetWidth) noexcept {
     const int32_t yBit = y & 1;
     bool active = ((static_cast<uint32_t>(x ^ y) & 1u) == (frameParity & 1u));
     // Strategy B branch (P-05 / H-01): hardware sample locations (u_StrategyB / u_SamplingStrategyB / strategyB)
@@ -105,16 +105,11 @@ constexpr CheckerboardSample MapPixelToSample(int32_t x, int32_t y, uint32_t fra
         // -1 px shift
         qx = (x + 1 - yBit) >> 1;
     }
-    // Item M-17 & Section 6: When targetWidth is specified, unclamped qx outside [0, (targetWidth >> 1) - 1]
-    // has no hardware sample; mark inactive so callers know it's not natively shaded,
-    // and clamp qx to [0, qMaxX] to match GPU compute shader texelFetch clamp.
-    if (targetWidth > 0) {
-        const int32_t qMaxX = (targetWidth >> 1) - 1;
-        if (qx < 0 || qx > qMaxX) {
-            active = false;
-        }
-        qx = (qx < 0) ? 0 : ((qx > qMaxX) ? qMaxX : qx);
+    const int32_t qMaxX = (targetWidth >= 2) ? ((targetWidth >> 1) - 1) : 0;
+    if (qx < 0 || qx > qMaxX) {
+        active = false;
     }
+    qx = (qx < 0) ? 0 : ((qx > qMaxX) ? qMaxX : qx);
     return { active, qx, y >> 1, static_cast<uint32_t>(1 - yBit) };
 }
 

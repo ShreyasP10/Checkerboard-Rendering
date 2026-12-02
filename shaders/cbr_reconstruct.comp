@@ -233,9 +233,10 @@ float LinearizeDepth(float d) {
     float n = pc.u_DepthNear;
     float f = pc.u_DepthFar;
     if (pc.u_DepthMode == 1u) {
+        if (f <= 0.0) return n / max(d, 1e-7);
         float denom = (n + d * (f - n));
         if (abs(denom) < 1e-7 || isnan(denom) || isinf(denom)) return uintBitsToFloat(0x7fc00000u);
-        return (f > 0.0) ? (n * f) / denom : n / max(d, 1e-7);
+        return (n * f) / denom;
     }
     float denom = (f - d * (f - n));
     if (abs(denom) < 1e-7 || isinf(denom) || isnan(denom)) return uintBitsToFloat(0x7fc00000u);
@@ -889,7 +890,11 @@ void main() {
         // Mode 4: Quarter-resolution raw color nearest-upsampled (Item M-03)
         // Shows the raw quarter-resolution texel without cardinal averaging
         ivec2 qCoord = clamp(pixelCoord >> 1, ivec2(0), max(ivec2(pc.u_TargetResolution * 0.5) - ivec2(1), ivec2(0)));
-        finalColor = texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb;
+        CbrSample dbg;
+        dbg.isActive = true;
+        dbg.quarter = qCoord;
+        dbg.sampleIdx = 0;
+        finalColor = FetchColor(dbg);
     } else if (pc.u_DebugView == 5u) {
         // Spatial baseline resolve: average of 4 cardinal samples for reconstructed pixels
         // (direct visual A/B baseline comparison against temporal CBR, matching reference Space toggle)
@@ -900,8 +905,18 @@ void main() {
 
     // Final defensive NaN/Inf sanitization before imageStore
     if (any(isnan(finalColor)) || any(isinf(finalColor))) {
-        vec3 fallback = isCurrentSampleActive ? currentColor : cardinalColor[0];
-        finalColor = any(isnan(fallback)) || any(isinf(fallback)) ? vec3(0.0) : fallback;
+        vec3 sanitized = vec3(0.0);
+        if (isCurrentSampleActive && !any(isnan(currentColor)) && !any(isinf(currentColor))) {
+            sanitized = currentColor;
+        } else {
+            for (int cIdx = 0; cIdx < 4; ++cIdx) {
+                if (!any(isnan(cardinalColor[cIdx])) && !any(isinf(cardinalColor[cIdx]))) {
+                    sanitized = cardinalColor[cIdx];
+                    break;
+                }
+            }
+        }
+        finalColor = sanitized;
     }
 
     // Write final reconstructed pixel to output storage image (alpha = 1.0 for valid history)
