@@ -568,6 +568,23 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
     // history targets (Item M-06), saving ~95 MiB of device-local VRAM at 4K.
     m_vkResources.outputColor = {};
     m_vkResources.outputDepth = {};
+    if (dims.msaaSamples == 1u) {
+        if (!createTexture(dims.quarterWidth, dims.quarterHeight, kVkFormatR16G16B16A16Sfloat,
+                           colorUsage, kVkImageAspectColorBit, m_vkResources.swapchainGuide)) {
+            CBR_LOG_ERROR("Failed to allocate device-local SwapchainGuide buffer");
+            DestroyVulkanResources();
+            return false;
+        }
+        if (!createTexture(dims.fullWidth, dims.fullHeight, kVkFormatR16G16B16A16Sfloat,
+                           colorUsage, kVkImageAspectColorBit, m_vkResources.presentOut)) {
+            CBR_LOG_ERROR("Failed to allocate device-local PresentOut buffer");
+            DestroyVulkanResources();
+            return false;
+        }
+    } else {
+        m_vkResources.swapchainGuide = {};
+        m_vkResources.presentOut = {};
+    }
 
     // 5. Create Linear & Point Samplers (Clamp-to-Edge)
     MinimalVkSamplerCreateInfo samplerInfo{};
@@ -664,6 +681,8 @@ void RenderTargetManager::DestroyVulkanResources() {
     }
     destroyTexture(m_vkResources.outputColor);
     destroyTexture(m_vkResources.outputDepth);
+    destroyTexture(m_vkResources.swapchainGuide);
+    destroyTexture(m_vkResources.presentOut);
 
     if (pfnDestroySampler) {
         if (m_vkResources.linearSampler) {
@@ -694,7 +713,9 @@ void RenderTargetManager::SetVulkanImageLayout(void* vkImage, uint32_t newLayout
         &m_vkResources.historyDepth[0],
         &m_vkResources.historyDepth[1],
         &m_vkResources.outputColor,
-        &m_vkResources.outputDepth
+        &m_vkResources.outputDepth,
+        &m_vkResources.swapchainGuide,
+        &m_vkResources.presentOut
     };
     for (VulkanTextureResource* tex : targets) {
         if (tex->image == vkImage) {
@@ -715,7 +736,9 @@ uint32_t RenderTargetManager::GetVulkanImageLayout(void* vkImage) const {
         &m_vkResources.historyDepth[0],
         &m_vkResources.historyDepth[1],
         &m_vkResources.outputColor,
-        &m_vkResources.outputDepth
+        &m_vkResources.outputDepth,
+        &m_vkResources.swapchainGuide,
+        &m_vkResources.presentOut
     };
     for (const VulkanTextureResource* tex : targets) {
         if (tex->image == vkImage) {

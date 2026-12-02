@@ -44,6 +44,8 @@ struct VulkanRenderTargetSet {
     VulkanTextureResource historyDepth[2];
     VulkanTextureResource outputColor;
     VulkanTextureResource outputDepth;
+    VulkanTextureResource swapchainGuide;
+    VulkanTextureResource presentOut;
     void*                 linearSampler{ nullptr };
     void*                 pointSampler{ nullptr };
 };
