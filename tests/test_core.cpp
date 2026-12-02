@@ -140,28 +140,28 @@ static void TestConfigHardening(const fs::path& dir) {
         cfg.sharpeningStrength = 0.0f;
         cfg.enableCameraMotionFallback = false;
     });
+}
 
+static void TestConfigClampWarnings(const fs::path& dir) {
     // Section 6 #6 / M-01: Numeric out-of-range clamping must emit explicit log warnings
-    {
-        const fs::path clampIni = dir / "clamp_warn.ini";
-        const fs::path clampLog = dir / "clamp_warn.log";
-        WriteFile(clampIni,
-            "[General]\nTargetWidth = 100\n"
-            "[Reconstruction]\nDepthTolerance = -5\nHistoryWeight = 999\n");
-        Logger::Get().SetMinLevel(LogLevel::Warning);
-        Logger::Get().Initialize(clampLog);
-        CHECK(ConfigManager::Get().Load(clampIni));
-        Logger::Get().Shutdown();
-        const auto& clamped = ConfigManager::Get().GetConfig();
-        CHECK(clamped.targetWidth == 720);
-        CHECK(std::fabs(clamped.depthTolerance - 0.0001f) < 1e-6f);
-        CHECK(clamped.historyWeight == 1.0f);
-        const std::string logText = ReadFile(clampLog);
-        CHECK(logText.find("Clamped TargetWidth") != std::string::npos);
-        CHECK(logText.find("Clamped DepthTolerance") != std::string::npos);
-        CHECK(logText.find("Clamped HistoryWeight") != std::string::npos);
-        ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
-    }
+    const fs::path clampIni = dir / "clamp_warn.ini";
+    const fs::path clampLog = dir / "clamp_warn.log";
+    WriteFile(clampIni,
+        "[General]\nTargetWidth = 100\n"
+        "[Reconstruction]\nDepthTolerance = -5\nHistoryWeight = 999\n");
+    Logger::Get().SetMinLevel(LogLevel::Warning);
+    Logger::Get().Initialize(clampLog);
+    CHECK(ConfigManager::Get().Load(clampIni));
+    Logger::Get().Shutdown();
+    const auto& clamped = ConfigManager::Get().GetConfig();
+    CHECK(clamped.targetWidth == 720);
+    CHECK(std::fabs(clamped.depthTolerance - 0.0001f) < 1e-6f);
+    CHECK(clamped.historyWeight == 1.0f);
+    const std::string logText = ReadFile(clampLog);
+    CHECK(logText.find("Clamped TargetWidth") != std::string::npos);
+    CHECK(logText.find("Clamped DepthTolerance") != std::string::npos);
+    CHECK(logText.find("Clamped HistoryWeight") != std::string::npos);
+    ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
 }
 
 static void TestConfigMissingFileAndRoundTrip(const fs::path& dir) {
@@ -593,14 +593,14 @@ static void TestRenderTargets() {
     r.Initialize(1920, 1080);
     CHECK(r.GetTotalAllocatedVramBytes() == 62208000u);
 
-    // Single-sample 1x ASO mode (APU mode):
+    // Single-sample 1x ASO mode (includes SwapchainGuide + PresentOut native-scale buffers, M-NEW-10):
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 1; });
     r.Initialize(3840, 2160);
-    CHECK(r.GetTotalAllocatedVramBytes() == 223948800u);
+    CHECK(r.GetTotalAllocatedVramBytes() == 306892800u);
 
     // 720p 1x ASO mode:
     r.Initialize(1280, 720);
-    CHECK(r.GetTotalAllocatedVramBytes() == 24883200u);
+    CHECK(r.GetTotalAllocatedVramBytes() == 34099200u);
 
     // Reset back to 2x MSAA for subsequent tests
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 2; });
@@ -949,6 +949,7 @@ int main() {
     TestConfigHardening(dir);
     TestConfigMissingFileAndRoundTrip(dir);
     TestLoggerBufferingAndLevel(dir);
+    TestConfigClampWarnings(dir);
     TestJitter();
     TestCheckerboardGeometry();
     TestDepthConvention();
