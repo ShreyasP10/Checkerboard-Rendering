@@ -699,6 +699,14 @@ static void TestRenderTargets() {
     CHECK(!r.CanCopyToVelocity(validColor)); // 2x samples != 1x velocity buffer
     const VulkanImageMetadata vel32bpp{ 1920, 1080, 37, 1, 0x11 };
     CHECK(r.CanCopyToVelocity(vel32bpp)); // 1x color velocity buffer converted via BlitToImage to R16G16_SFLOAT (C-05/C-06)
+    const VulkanImageMetadata msaa2xVel{ 1920, 1080, 83, 2, 0x17 };
+    const VulkanImageMetadata msaa4xVel{ 1920, 1080, 83, 4, 0x17 };
+    const VulkanImageMetadata msaaVelNoSrc{ 1920, 1080, 83, 2, 0x10 };
+    CHECK(r.CanResolveToVelocity(msaa2xVel));    // C-02: MSAA G-buffer velocity resolved to 1x R16G16_SFLOAT
+    CHECK(r.CanResolveToVelocity(msaa4xVel));
+    CHECK(!r.CanResolveToVelocity(validVel));    // 1x source uses copy/blit, not resolve
+    CHECK(!r.CanResolveToVelocity(validColor));  // mismatched format (97 != 83) rejected
+    CHECK(!r.CanResolveToVelocity(msaaVelNoSrc)); // missing TRANSFER_SRC_BIT rejected
 
     const int fakeImg = 1;
     // Item H-07: Verify VK_IMAGE_USAGE_TRANSFER_DST_BIT validation

@@ -753,6 +753,7 @@ struct NativeQuarterFrameState {
     uint32_t velocityFinalLayout{ 5 };
     uint32_t colorFormat{ 0 };
     uint32_t depthFormat{ 0 };
+    uint32_t velocityFormat{ 0 };
     uint32_t colorSamples{ 1 };
     uint32_t depthSamples{ 1 };
     uint32_t frameIndex{ 0 };
@@ -766,6 +767,7 @@ struct FrameVelocityCache {
     void*    image{ nullptr };
     uint32_t aspect{ 1 };
     uint32_t layout{ 5 };
+    uint32_t format{ 0 };
     uint32_t frameIndex{ 0 };
 };
 FrameVelocityCache g_frameVelocity{};
@@ -882,6 +884,7 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
     }
 
     // Check swapchain membership outside g_attachmentMutex to preserve strict lock hierarchy
+    bool velocityMatchedFormat = false;
     for (const auto& c : candidates) {
         const int32_t effectiveFormat = (c.format != 0) ? c.format : static_cast<int32_t>(c.meta.format);
         const bool isDepth = RenderTargetManager::IsVulkanDepthFormat(effectiveFormat) || ((c.aspectMask & 2u) != 0u);
@@ -926,11 +929,12 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
             resolved.colorLoadOp = c.loadOp;
             resolved.colorMeta = c.meta;
             resolved.colorIsSwapchain = false;
-        } else if (isVelFormat && !resolved.velocityImage) {
+        } else if (isVelFormat && (!resolved.velocityImage || !velocityMatchedFormat || (effectiveFormat == 83 && resolved.velocityMeta.format != 83u))) {
             resolved.velocityImage = c.image;
             resolved.velocityAspect = (c.aspectMask != 0u) ? c.aspectMask : 1u;
             resolved.velocityFinalLayout = attLayout;
             resolved.velocityMeta = c.meta;
+            velocityMatchedFormat = true;
         } else if (c.meta.samples <= 1u && !resolved.resolveColorImage && resolved.colorMeta.samples > 1u) {
             // Track 1x single-sample resolved offscreen color attachment separately from MSAA capture source (Item C-04)
             resolved.resolveColorImage = c.image;
@@ -1458,8 +1462,17 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
         g_extSampleLocationsActive.store(extSampleLocationsFound, std::memory_order_release);
         g_sampleRateShadingActive.store(sampleRateShadingEnabled, std::memory_order_release);
         ReconstructionPass::Get().SetForceStrategyA(!extSampleLocationsFound);
-        CBR_LOG_INFO("vkCreateDevice succeeded: device=%p (physDev=%p, sampleRateShading=%d, extSampleLocations=%d).",
-                     *pDevice, physicalDevice, sampleRateShadingEnabled ? 1 : 0, extSampleLocationsFound ? 1 : 0);
+        const auto& devCfg = ConfigManager::Get().GetConfig();
+        const char* reqStrat = (devCfg.samplingStrategy == SamplingStrategy::StrategyB) ? "StrategyB" : "StrategyA";
+        const char* effStrat = (devCfg.samplingStrategy == SamplingStrategy::StrategyB && extSampleLocationsFound)
+                                   ? "StrategyB"
+                                   : "StrategyA";
+        CBR_LOG_INFO("vkCreateDevice succeeded: device=%p (physDev=%p, sampleRateShading=%d, extSampleLocations=%d, requestedStrategy=%s, effectiveStrategy=%s).",
+                     *pDevice, physicalDevice, sampleRateShadingEnabled ? 1 : 0, extSampleLocationsFound ? 1 : 0,
+                     reqStrat, effStrat);
+        if (devCfg.samplingStrategy == SamplingStrategy::StrategyB && !extSampleLocationsFound) {
+            CBR_LOG_WARN("SamplingStrategy = StrategyB requested, but VK_EXT_sample_locations is absent on device (extSampleLocations=0). Effective strategy: StrategyA (viewport shift).");
+        }
     }
     return res;
 }
@@ -2349,11 +2362,24 @@ inline bool PrepareAndCopyQuarterInputs(void* commandBuffer,
                     res.velocity.aspectMask
                 );
             }
+        } else if (rtm.CanResolveToVelocity(velMeta)) {
+            ReconstructionPass::ResolveImageRegion(
+                commandBuffer,
+                gameVelocityImage, res.velocity.image,
+                0, 0, 0, 0,
+                dims.quarterWidth, dims.quarterHeight,
+                velocityAspect,
+                velocityFinalLayout,
+                rtm.GetVulkanImageLayout(res.velocity.image),
+                velocityFinalLayout,
+                5 /* SHADER_READ_ONLY_OPTIMAL */,
+                res.velocity.aspectMask
+            );
         } else {
             static std::atomic<bool> s_warnedVelCopy{ false };
             if (!s_warnedVelCopy.exchange(true)) {
-                CBR_LOG_WARN("vkCmdCopyImage skipped for scene velocity (%ux%u, samples=%u): incompatible with 1x velocity buffer.",
-                             velMeta.width, velMeta.height, velMeta.samples);
+                CBR_LOG_WARN("vkCmdCopyImage/Resolve skipped for scene velocity (%ux%u, fmt=%u, samples=%u, usage=0x%X): incompatible with 1x R16G16F velocity buffer.",
+                             velMeta.width, velMeta.height, velMeta.format, velMeta.samples, velMeta.usage);
             }
         }
     }
@@ -2441,10 +2467,18 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
             uint32_t velAsp = snap.velocityAspect;
             uint32_t velLay = snap.velocityFinalLayout;
             uint32_t velFmt = 0u;
+            uint32_t velSamples = 0u;
+            bool velResolve = false;
+            bool velBlit = false;
             if (velImg) {
                 const auto velMeta = LookupImageMetadata(velImg);
                 velFmt = velMeta.format;
-                if (!rtm.CanCopyToVelocity(velMeta)) {
+                velSamples = velMeta.samples;
+                if (rtm.CanCopyToVelocity(velMeta)) {
+                    velBlit = (velMeta.format != 0u && velMeta.format != 83u);
+                } else if (rtm.CanResolveToVelocity(velMeta)) {
+                    velResolve = true;
+                } else {
                     velImg = nullptr;
                 }
             }
@@ -2459,7 +2493,9 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                     velImg, velAsp, velLay,
                     resolved.colorImage, resolved.colorInitialLayout,
                     hasGuide,
-                    encodeSrgb)) {
+                    encodeSrgb,
+                    velResolve,
+                    velBlit)) {
                 return;
             }
             CBREngine::Get().SetLastReconstructionDurationMs(
@@ -2467,11 +2503,11 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
 
             static std::atomic<bool> s_loggedNative2xCbr{ false };
             if (!s_loggedNative2xCbr.exchange(true, std::memory_order_relaxed)) {
-                CBR_LOG_INFO("Sony 2x MSAA Checkerboard active! %ux%u->%ux%u hdrColor=%p(fmt=%u,s=%u) depth=%p(fmt=%u,s=%u) vel=%p(fmt=%u) strat=%s sampleShading=%d guide=%d srgb=%d",
+                CBR_LOG_INFO("Sony 2x MSAA Checkerboard active! %ux%u->%ux%u hdrColor=%p(fmt=%u,s=%u) depth=%p(fmt=%u,s=%u) vel=%p(fmt=%u,s=%u,resolve=%d) strat=%s sampleShading=%d guide=%d srgb=%d",
                              dims.quarterWidth, dims.quarterHeight, dims.fullWidth, dims.fullHeight,
                              snap.colorImage, snap.colorFormat, colorMeta.samples,
                              snap.depthImage, snap.depthFormat, depthMeta.samples,
-                             velImg, velFmt,
+                             velImg, velFmt, velSamples, velResolve ? 1 : 0,
                              ReconstructionPass::Get().IsForcingStrategyA() ? "StrategyA" : "Config",
                              g_sampleRateShadingActive.load() ? 1 : 0,
                              hasGuide ? 1 : 0, encodeSrgb ? 1 : 0);
@@ -3270,18 +3306,26 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                     void* velCandidate = nullptr;
                     uint32_t velCandAspect = velocityAspect;
                     uint32_t velCandLayout = velocityFinalLayout;
-                    if (gameVelocityImage && IsVelocityCandidateFormat(static_cast<int32_t>(vMeta.format)) && vMeta.samples <= 1u) {
+                    uint32_t velCandFormat = 0u;
+                    auto isAllowedVelSource = [&](const VulkanImageMetadata& vm) -> bool {
+                        if (vm.samples <= 1u) return true;
+                        return (nqDims.msaaSamples == 2u && vm.format == 83u && (vm.samples == 2u || vm.samples == 4u));
+                    };
+                    if (gameVelocityImage && IsVelocityCandidateFormat(static_cast<int32_t>(vMeta.format)) && isAllowedVelSource(vMeta)) {
                         velCandidate = gameVelocityImage;
-                    } else if (effectiveColor && IsVelocityCandidateFormat(static_cast<int32_t>(cMeta.format)) && cMeta.samples <= 1u) {
+                        velCandFormat = vMeta.format;
+                    } else if (effectiveColor && IsVelocityCandidateFormat(static_cast<int32_t>(cMeta.format)) && isAllowedVelSource(cMeta)) {
                         velCandidate = effectiveColor;
                         velCandAspect = colorAspect;
                         velCandLayout = effectiveColorLayout;
+                        velCandFormat = cMeta.format;
                     } else if (gameResolveColorImage) {
                         const VulkanImageMetadata rMeta = LookupImageMetadata(gameResolveColorImage);
-                        if (IsVelocityCandidateFormat(static_cast<int32_t>(rMeta.format)) && rMeta.samples <= 1u) {
+                        if (IsVelocityCandidateFormat(static_cast<int32_t>(rMeta.format)) && isAllowedVelSource(rMeta)) {
                             velCandidate = gameResolveColorImage;
                             velCandAspect = colorAspect;
                             velCandLayout = resolveFinalLayout;
+                            velCandFormat = rMeta.format;
                         }
                     }
 
@@ -3292,10 +3336,12 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                             g_nativeQuarterFrame = {};
                             g_nativeQuarterFrame.frameIndex = curFrame;
                         }
-                        if (velCandidate) {
+                        if (velCandidate &&
+                            (g_frameVelocity.frameIndex != curFrame || g_frameVelocity.format != 83u || velCandFormat == 83u)) {
                             g_frameVelocity.image = velCandidate;
                             g_frameVelocity.aspect = velCandAspect;
                             g_frameVelocity.layout = velCandLayout;
+                            g_frameVelocity.format = velCandFormat;
                             g_frameVelocity.frameIndex = curFrame;
                         }
                         if (!g_nativeQuarterFrame.consumed) {
@@ -3312,10 +3358,12 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                                 g_nativeQuarterFrame.depthSamples = dMeta.samples;
                                 g_nativeQuarterFrame.hasScenePass = true;
                             }
-                            if (velCandidate) {
+                            if (velCandidate &&
+                                (!g_nativeQuarterFrame.velocityImage || g_nativeQuarterFrame.velocityFormat != 83u || velCandFormat == 83u)) {
                                 g_nativeQuarterFrame.velocityImage = velCandidate;
                                 g_nativeQuarterFrame.velocityAspect = velCandAspect;
                                 g_nativeQuarterFrame.velocityFinalLayout = velCandLayout;
+                                g_nativeQuarterFrame.velocityFormat = velCandFormat;
                             }
                         }
                     }

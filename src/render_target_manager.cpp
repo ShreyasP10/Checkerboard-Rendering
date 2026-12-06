@@ -1169,6 +1169,26 @@ bool RenderTargetManager::CanCopyToVelocity(const VulkanImageMetadata& srcMeta) 
     return ValidateImageTransfer(srcMeta, dstMeta, useBlit);
 }
 
+bool RenderTargetManager::CanResolveToVelocity(const VulkanImageMetadata& srcMeta) const {
+    if (!m_initialized.load()) return false;
+    const TargetDimensions dims = GetDimensions();
+    if (dims.quarterWidth == 0u || dims.quarterHeight == 0u) return false;
+    if (srcMeta.usage != 0u && (srcMeta.usage & kVkImageUsageTransferSrcBit) == 0u) {
+        return false;
+    }
+    if (srcMeta.samples <= kVkSampleCount1Bit) {
+        return false;
+    }
+    if (srcMeta.width > 0u && srcMeta.width < dims.quarterWidth) {
+        return false;
+    }
+    if (srcMeta.height > 0u && srcMeta.height < dims.quarterHeight) {
+        return false;
+    }
+    // vkCmdResolveImage requires matching format with the 1x R16G16_SFLOAT velocity target
+    return (srcMeta.format == 0u || srcMeta.format == kVkFormatR16G16Sfloat);
+}
+
 bool RenderTargetManager::ShouldBlitReconstructionToSceneColor(const void* gameColorImage,
                                                                bool isSwapchainBackbuffer,
                                                                uint32_t passWidth,

@@ -11,6 +11,7 @@
 #include <cctype>
 #include <chrono>
 #include <cwchar>
+#include <fstream>
 #include <string>
 
 #if defined(_WIN32)
@@ -36,6 +37,103 @@ LogLevel ParseLogLevel(const std::string& name) {
     if (s == "error")                   return LogLevel::Error;
     return LogLevel::Info;
 }
+
+#if defined(_WIN32)
+void LogRageSettingsDiagnostics(const CBRConfig& cfg) {
+    std::filesystem::path xmlPath;
+    auto checkCandidate = [&](const std::filesystem::path& docsDir) {
+        if (!xmlPath.empty() || docsDir.empty()) return;
+        const std::filesystem::path p = docsDir / L"Rockstar Games" / L"Red Dead Redemption 2" / L"Settings" / L"system.xml";
+        std::error_code ec;
+        if (std::filesystem::exists(p, ec)) {
+            xmlPath = p;
+        }
+    };
+
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+                      0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        wchar_t rawPath[MAX_PATH]{};
+        DWORD type = 0;
+        DWORD size = sizeof(rawPath);
+        if (RegQueryValueExW(hKey, L"Personal", nullptr, &type, reinterpret_cast<LPBYTE>(rawPath), &size) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ)) {
+            wchar_t expanded[MAX_PATH]{};
+            if (ExpandEnvironmentStringsW(rawPath, expanded, MAX_PATH) > 0) {
+                checkCandidate(std::filesystem::path(expanded));
+            } else {
+                checkCandidate(std::filesystem::path(rawPath));
+            }
+        }
+        RegCloseKey(hKey);
+    }
+
+    if (xmlPath.empty()) {
+        wchar_t userProf[MAX_PATH]{};
+        const DWORD profLen = GetEnvironmentVariableW(L"USERPROFILE", userProf, MAX_PATH);
+        if (profLen > 0 && profLen < MAX_PATH) {
+            const std::filesystem::path base(userProf);
+            checkCandidate(base / L"OneDrive" / L"Documents");
+            checkCandidate(base / L"Documents");
+        }
+    }
+
+    if (xmlPath.empty()) return;
+
+    std::ifstream in(xmlPath, std::ios::binary);
+    if (!in.is_open()) return;
+    std::string xml(65536u, '\0');
+    in.read(xml.data(), static_cast<std::streamsize>(xml.size()));
+    xml.resize(static_cast<size_t>(in.gcount()));
+    if (xml.empty()) return;
+
+    auto extractTagText = [&](const std::string& tag) -> std::string {
+        const std::string open = "<" + tag + ">";
+        const std::string close = "</" + tag + ">";
+        const size_t p0 = xml.find(open);
+        if (p0 == std::string::npos) return {};
+        const size_t start = p0 + open.size();
+        const size_t p1 = xml.find(close, start);
+        if (p1 == std::string::npos) return {};
+        return xml.substr(start, p1 - start);
+    };
+    auto extractAttrVal = [&](const std::string& tag) -> std::string {
+        const std::string prefix = "<" + tag + " ";
+        const size_t p0 = xml.find(prefix);
+        if (p0 == std::string::npos) return {};
+        const size_t valPos = xml.find("value=\"", p0);
+        if (valPos == std::string::npos || valPos - p0 > 64u) return {};
+        const size_t start = valPos + 7u;
+        const size_t end = xml.find('"', start);
+        if (end == std::string::npos) return {};
+        return xml.substr(start, end - start);
+    };
+
+    const std::string taa = extractTagText("taa");
+    if (!taa.empty() && taa != "kSettingLevel_Off") {
+        CBR_LOG_WARN("RDR2 system.xml has TAA enabled (%s): RAGE TAA blurs sub-pixel detail before CBR runs. Set TAA = Off in-game for sharpest reconstruction.",
+                     taa.c_str());
+    }
+
+    const std::string msaaStr = extractAttrVal("msaa");
+    if (!msaaStr.empty()) {
+        if (msaaStr == "0" && cfg.msaaSamples == 2u) {
+            CBR_LOG_WARN("Config mismatch: cbr.ini has MsaaSamples=2, but RDR2 system.xml has msaa=0 (Off). Enable 2x MSAA in-game or set MsaaSamples=1.");
+        } else if (msaaStr == "2" && cfg.msaaSamples == 1u) {
+            CBR_LOG_WARN("Config mismatch: cbr.ini has MsaaSamples=1, but RDR2 system.xml has msaa=2 (2x MSAA). Set MsaaSamples=2 in cbr.ini for true Sony 2x CBR.");
+        } else if (msaaStr != "0" && msaaStr != "2") {
+            CBR_LOG_WARN("RDR2 system.xml has msaa=%s (4x/8x MSAA), which exceeds CBR's 2x sample budget and bypasses quarter capture.",
+                         msaaStr.c_str());
+        }
+    }
+
+    const std::string hdrStr = extractAttrVal("hdr");
+    if (hdrStr == "true") {
+        CBR_LOG_INFO("RDR2 system.xml has HDR enabled (<hdr value=\"true\"/>); ensure Windows HDR is on or turn RDR2 HDR Off to avoid SDR fade/tonemap mismatches.");
+    }
+}
+#endif
 
 } // namespace
 
@@ -112,6 +210,13 @@ bool CBREngine::Initialize() {
         } else {
             ReconstructionPass::Get().InitializeDX12(nullptr);
         }
+
+        if (config.msaaSamples == 1u) {
+            CBR_LOG_WARN("MsaaSamples = 1 configured: active path is single-sample 1x spatial upscale (EASU+RCAS); alternating even/odd checkerboard reconstruction is inactive. Set MsaaSamples = 2 (with in-game 2x MSAA) for true Sony CBR.");
+        }
+#if defined(_WIN32)
+        LogRageSettingsDiagnostics(config);
+#endif
 
         m_initialized.store(true);
         CBR_LOG_INFO("CBREngine initialized successfully. Waiting for graphics hooks.");
@@ -300,7 +405,7 @@ void CBREngine::OnPostPresent(void* presentTarget) {
             m_lastReconDurationMs.store(0.0f, std::memory_order_release);
         }
 
-        // Section 4: Periodic late-loaded anti-cheat & online security check (every 300 frames, ~5s at 60 FPS)
+        // Section 4: Periodic late-loaded anti-cheat & crash module cache check (every 300 frames, ~5s at 60 FPS)
         if ((currentFrame % 300u) == 0u && m_enabled.load()) {
             if (CheckAntiCheatModules()) {
                 CBR_LOG_ERROR("CRITICAL: Late-loaded anti-cheat / online security module detected during gameplay! Self-disabling CBR immediately to protect account standing.");
@@ -308,6 +413,7 @@ void CBREngine::OnPostPresent(void* presentTarget) {
                 RenderTargetManager::Get().ResetHistory();
                 return;
             }
+            CrashHandler::RefreshModuleCache();
         }
 
         OnBeginFrame();

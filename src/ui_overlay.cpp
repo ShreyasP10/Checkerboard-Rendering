@@ -210,7 +210,7 @@ std::string UIOverlay::GetFormattedTelemetry() const {
     const auto m = GetCurrentMetrics();
     const auto& config = ConfigManager::Get().GetConfig();
     const uint32_t msaa = RenderTargetManager::Get().GetDimensions().msaaSamples;
-    const char* activeLabel = (msaa == 1u) ? "ACTIVE (Checkerboard 1x ASO)" : "ACTIVE (Checkerboard 2x MSAA)";
+    const char* activeLabel = (msaa == 1u) ? "ACTIVE (1x Spatial EASU+RCAS; No CBR)" : "ACTIVE (Checkerboard 2x MSAA)";
     char buf[576];
     std::snprintf(buf, sizeof(buf),
                   "=== RDR2 CBR Telemetry Overlay ===\n"

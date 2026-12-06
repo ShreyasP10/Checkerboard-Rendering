@@ -80,7 +80,9 @@ public:
                                             void* gameVelocityImage, uint32_t velocityAspect,
                                             uint32_t velocityLayout,
                                             void* swapchainImage, uint32_t swapchainInitialLayout,
-                                            bool hasGuide, bool encodeSrgb);
+                                            bool hasGuide, bool encodeSrgb,
+                                            bool velocityNeedsResolve = false,
+                                            bool velocityNeedsBlit = false);
     bool DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
 
     // Updates descriptor set with active Vulkan image views and samplers
@@ -139,6 +141,16 @@ public:
                                 uint32_t srcFinalLayout = 2 /* VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL */,
                                 uint32_t dstFinalLayout = 5 /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */,
                                 uint32_t dstAspectMask = 0 /* 0 => match aspectMask */);
+
+    // Helper function to resolve an MSAA color image into a 1x destination image (e.g. 2x/4x MSAA velocity -> 1x R16G16_SFLOAT)
+    static void ResolveImageRegion(void* vkCommandBuffer, void* srcImage, void* dstImage,
+                                   uint32_t width, uint32_t height,
+                                   uint32_t aspectMask = 1,
+                                   uint32_t srcOldLayout = 2 /* VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL */,
+                                   uint32_t dstOldLayout = 5 /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */,
+                                   uint32_t srcFinalLayout = 2 /* VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL */,
+                                   uint32_t dstFinalLayout = 5 /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */,
+                                   uint32_t dstAspectMask = 0 /* 0 => match aspectMask */);
 
     void EnsureInitialLayoutsTransitioned(void* vkCommandBuffer);
     void ResetLayoutTransitions() { m_initialLayoutsTransitioned.store(false, std::memory_order_release); }
@@ -216,8 +228,10 @@ private:
     PFN_CmdPipelineBarrier    m_pfnCmdPipelineBarrier{ nullptr };
     PFN_CmdBlitImage          m_pfnCmdBlitImage{ nullptr };
     using PFN_CmdCopyImage = void (*)(void*, void*, uint32_t, void*, uint32_t, uint32_t, const void*);
+    using PFN_CmdResolveImage = void (*)(void*, void*, uint32_t, void*, uint32_t, uint32_t, const void*);
     using PFN_CmdClearColorImage = void (*)(void*, void*, uint32_t, const void*, uint32_t, const void*);
     PFN_CmdCopyImage          m_pfnCmdCopyImage{ nullptr };
+    PFN_CmdResolveImage       m_pfnCmdResolveImage{ nullptr };
     PFN_CmdClearColorImage    m_pfnCmdClearColorImage{ nullptr };
     PFN_CmdBindPipeline       m_pfnCmdBindPipeline{ nullptr };
     PFN_CmdBindDescriptorSets m_pfnCmdBindDescriptorSets{ nullptr };

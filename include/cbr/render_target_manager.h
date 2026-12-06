@@ -120,6 +120,7 @@ public:
     [[nodiscard]] bool CanCopyToQuarterColor(const VulkanImageMetadata& srcMeta) const;
     [[nodiscard]] bool CanCopyToQuarterDepth(const VulkanImageMetadata& srcMeta) const;
     [[nodiscard]] bool CanCopyToVelocity(const VulkanImageMetadata& srcMeta) const;
+    [[nodiscard]] bool CanResolveToVelocity(const VulkanImageMetadata& srcMeta) const;
     static constexpr uint32_t kVkFormatD16Unorm        = 124u;
     static constexpr uint32_t kVkFormatD32Sfloat       = 126u;
     static constexpr uint32_t kVkFormatD24UnormS8Uint  = 129u;
