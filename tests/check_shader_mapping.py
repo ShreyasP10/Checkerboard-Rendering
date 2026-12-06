@@ -246,6 +246,24 @@ def test_source_code_consistency():
     for label, src in (("cbr_reconstruct.comp", comp_src), ("cbr_reconstruct_quad.comp", quad_src), ("cbr_reconstruct.hlsl", hlsl_src)):
         assert "jitterDampener" in src, f"H-NEW-02 jitterDampener missing in {label}"
         assert "rawHistoryUV" in src and "offScreen" in src, f"H-NEW-02 pre-clamp offScreen missing in {label}"
+        assert "LinearizeDepth(cardinalDepth" not in src, f"Redundant Step-5 LinearizeDepth still present in {label}"
+
+    # Verify ICtCp specialization constant dead-stripping in GLSL reconstruction shaders
+    for label, src in (("cbr_reconstruct.comp", comp_src), ("cbr_reconstruct_quad.comp", quad_src)):
+        assert "layout(constant_id = 0) const uint kEnableICtCp" in src, f"kEnableICtCp spec constant missing in {label}"
+
+    # Verify Stage 2 is cleanly split into cbr_guided_present.comp with 18x18 RCAS tile & DebugView passthrough
+    assert "RunGuidedTonemapPresent" not in comp_src and "s_rcasTile" not in comp_src, (
+        "Stage-2 guided present code must remain split out of cbr_reconstruct.comp"
+    )
+    guided_path = os.path.join(repo_root, "shaders", "cbr_guided_present.comp")
+    assert os.path.isfile(guided_path), f"Missing {guided_path}"
+    with open(guided_path, "r", encoding="utf-8") as f:
+        guided_src = f.read()
+    assert "shared vec4 s_rcasTile[324];" in guided_src, "18x18 seam-free s_rcasTile[324] missing in cbr_guided_present.comp"
+    assert "(ly - 1) * 18 + lx" in guided_src, "18x18 apron RCAS indexing missing in cbr_guided_present.comp"
+    assert "pc.u_DebugView != 0u && hasCbrHistory" in guided_src, "DebugView passthrough missing in cbr_guided_present.comp"
+    assert "rawRatio" in guided_src and "chromaDelta" in guided_src, "Guided HDR-to-SDR ratio + chroma transfer missing"
 
     print("[PASS] Verified source code consistency across GLSL, HLSL, and C++ header.")
 

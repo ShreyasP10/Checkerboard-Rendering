@@ -132,14 +132,16 @@ vec3 ICtCptoRGB(vec3 ictcp) {
     return max(vec3(0.0), rgb);
 }
 
+layout(constant_id = 0) const uint kEnableICtCp = 0u;
+
 vec3 ToClampSpace(vec3 rgb)  {
     if (pc.u_ColorSpace == 0u) return RGBtoYCoCg(rgb);
-    if (pc.u_ColorSpace == 2u) return RGBtoICtCp(rgb);
+    if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return RGBtoICtCp(rgb);
     return rgb;
 }
 vec3 FromClampSpace(vec3 c)  {
     if (pc.u_ColorSpace == 0u) return YCoCgtoRGB(c);
-    if (pc.u_ColorSpace == 2u) return ICtCptoRGB(c);
+    if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return ICtCptoRGB(c);
     return c;
 }
 
@@ -251,278 +253,10 @@ bool InBounds(ivec2 p, ivec2 size) {
     return p.x >= 0 && p.y >= 0 && p.x < size.x && p.y < size.y;
 }
 
-#ifdef CBR_SINGLE_SAMPLE
-shared vec4  s_easuSrgb[144];
-shared float s_easuHdrLum[144];
-shared vec4  s_rcasTile[256];
-
-vec3 SrgbFastToLinear(vec3 c) {
-    vec3 s = max(c, vec3(0.0));
-    vec3 lo = s / 12.92;
-    vec3 hi = s * (s * (s * 0.305306011 + 0.682171111) + 0.012522878);
-    return mix(lo, hi, greaterThan(s, vec3(0.04045)));
-}
-
-vec3 LinearToSrgbFast(vec3 c) {
-    vec3 s = clamp(c, vec3(0.0), vec3(1.0));
-    vec3 lo = s * 12.92;
-    vec3 s1 = sqrt(s);
-    vec3 s2 = sqrt(s1);
-    vec3 s3 = sqrt(s2);
-    vec3 hi = clamp(0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3, vec3(0.0), vec3(1.0));
-    return mix(lo, hi, greaterThan(s, vec3(0.0031308)));
-}
-
-vec3 FilmicLuminanceToneMap(vec3 hdr) {
-    const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
-    vec3 scaled = max(hdr, vec3(0.0));
-    float lum = max(dot(scaled, kLuma), 1e-5);
-    float mappedLum = clamp((lum * (2.51 * lum + 0.03)) / (lum * (2.43 * lum + 0.59) + 0.14), 0.0, 1.0);
-    vec3 mapped = scaled * (mappedLum / lum);
-    float peak = max(mapped.r, max(mapped.g, mapped.b));
-    if (peak > 1.0) {
-        mapped = mix(vec3(mappedLum), mapped / peak, 1.0 / peak);
-    }
-    return clamp(mapped, vec3(0.0), vec3(1.0));
-}
-
-float EasuLuma(vec3 c) {
-    return c.g * 0.5 + (c.r + c.b) * 0.25;
-}
-
-void EasuAccumSet(inout vec2 dir, inout float len, float w,
-                  float lC, float lL, float lR, float lT, float lB) {
-    float dX = lR - lL;
-    float dcX = max(abs(lR - lC), abs(lC - lL));
-    dir.x += dX * w;
-    float lenX = (dcX > 1e-5) ? clamp(abs(dX) / dcX, 0.0, 1.0) : 0.0;
-    lenX *= lenX;
-    len += lenX * lenX * w;
-
-    float dY = lB - lT;
-    float dcY = max(abs(lB - lC), abs(lC - lT));
-    dir.y += dY * w;
-    float lenY = (dcY > 1e-5) ? clamp(abs(dY) / dcY, 0.0, 1.0) : 0.0;
-    lenY *= lenY;
-    len += lenY * lenY * w;
-}
-
-void EasuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 scale, float lob, float clp, vec3 c) {
-    vec2 v = vec2(dot(off, dir), dot(off, vec2(-dir.y, dir.x))) * scale;
-    float d2 = min(dot(v, v), clp);
-    float wB = (2.0 / 5.0) * d2 - 1.0;
-    float wA = lob * d2 - 1.0;
-    float w = ((25.0 / 16.0) * wB * wB - (25.0 / 16.0 - 1.0)) * (wA * wA);
-    aC += c * w;
-    aW += w;
-}
-
-vec3 EasuFilter12(vec3 b, vec3 c, vec3 e, vec3 f, vec3 g, vec3 h,
-                  vec3 i, vec3 j, vec3 k, vec3 l, vec3 n, vec3 o, vec2 fxy) {
-    float lB = EasuLuma(b), lC = EasuLuma(c);
-    float lE = EasuLuma(e), lF = EasuLuma(f), lG = EasuLuma(g), lH = EasuLuma(h);
-    float lI = EasuLuma(i), lJ = EasuLuma(j), lK = EasuLuma(k), lL = EasuLuma(l);
-    float lN = EasuLuma(n), lO = EasuLuma(o);
-
-    vec2 dir = vec2(0.0);
-    float len = 0.0;
-    EasuAccumSet(dir, len, (1.0 - fxy.x) * (1.0 - fxy.y), lF, lE, lG, lB, lJ);
-    EasuAccumSet(dir, len, fxy.x * (1.0 - fxy.y),         lG, lF, lH, lC, lK);
-    EasuAccumSet(dir, len, (1.0 - fxy.x) * fxy.y,         lJ, lI, lK, lF, lN);
-    EasuAccumSet(dir, len, fxy.x * fxy.y,                 lK, lJ, lL, lG, lO);
-
-    float dir2 = dot(dir, dir);
-    bool zro = dir2 < 1e-7;
-    dir = zro ? vec2(1.0, 0.0) : (dir * inversesqrt(dir2));
-    len = zro ? 0.0 : clamp(len * 0.5, 0.0, 1.0);
-    len *= len;
-    float stretch = 1.0 / max(abs(dir.x), abs(dir.y));
-    vec2 scale = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
-    float lob = mix(0.35, 0.50, len);
-    float clp = 1.0 / lob;
-
-    vec3 aC = vec3(0.0);
-    float aW = 0.0;
-    EasuTap(aC, aW, vec2( 0.0, -1.0) - fxy, dir, scale, lob, clp, b);
-    EasuTap(aC, aW, vec2( 1.0, -1.0) - fxy, dir, scale, lob, clp, c);
-    EasuTap(aC, aW, vec2(-1.0,  0.0) - fxy, dir, scale, lob, clp, e);
-    EasuTap(aC, aW, vec2( 0.0,  0.0) - fxy, dir, scale, lob, clp, f);
-    EasuTap(aC, aW, vec2( 1.0,  0.0) - fxy, dir, scale, lob, clp, g);
-    EasuTap(aC, aW, vec2( 2.0,  0.0) - fxy, dir, scale, lob, clp, h);
-    EasuTap(aC, aW, vec2(-1.0,  1.0) - fxy, dir, scale, lob, clp, i);
-    EasuTap(aC, aW, vec2( 0.0,  1.0) - fxy, dir, scale, lob, clp, j);
-    EasuTap(aC, aW, vec2( 1.0,  1.0) - fxy, dir, scale, lob, clp, k);
-    EasuTap(aC, aW, vec2( 2.0,  1.0) - fxy, dir, scale, lob, clp, l);
-    EasuTap(aC, aW, vec2( 0.0,  2.0) - fxy, dir, scale, lob, clp, n);
-    EasuTap(aC, aW, vec2( 1.0,  2.0) - fxy, dir, scale, lob, clp, o);
-
-    vec3 min4 = min(min(f, g), min(j, k));
-    vec3 max4 = max(max(f, g), max(j, k));
-    return clamp(aC / max(aW, 1e-4), min4, max4);
-}
-
-void RunGuidedTonemapPresent() {
-    ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 targetSize = ivec2(pc.u_TargetResolution);
-    bool oob = (pixelCoord.x >= targetSize.x || pixelCoord.y >= targetSize.y);
-
-    bool hasGuide = (cam.u_CameraReserved & 2u) != 0u;
-    bool encodeSrgb = (cam.u_CameraReserved & 4u) != 0u;
-    bool hasCbrHistory = (cam.u_CameraReserved & 8u) != 0u;
-
-    ivec2 qMax = max((targetSize >> 1) - ivec2(1), ivec2(0));
-    ivec2 qEasuOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
-    uint tid = gl_LocalInvocationIndex;
-    if (tid < 144u) {
-        ivec2 qCoord = clamp(qEasuOrigin + ivec2(int(tid % 12u), int(tid / 12u)), ivec2(0), qMax);
-        if (hasGuide) {
-            // Guide holds RDR2's final graded SDR frame; keep EASU + RCAS in perceptual sRGB
-            // to preserve Rockstar's exact color grading and saturation without ACES bias clipping.
-            vec3 gRaw = max(texelFetch(u_Velocity, qCoord, 0).rgb, vec3(0.0));
-            if (any(isnan(gRaw)) || any(isinf(gRaw))) gRaw = vec3(0.0);
-            gRaw = clamp(gRaw, vec3(0.0), vec3(1.0));
-            vec3 gSrgb = encodeSrgb ? gRaw : LinearToSrgbFast(gRaw);
-            s_easuSrgb[tid] = vec4(gSrgb, 1.0);
-            if (!hasCbrHistory) {
-                vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
-                if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
-                float lumH = max(dot(hdr, vec3(0.2126, 0.7152, 0.0722)), 0.0);
-                s_easuHdrLum[tid] = sqrt(clamp(lumH / (1.0 + lumH), 0.0, 1.0));
-            } else {
-                s_easuHdrLum[tid] = 0.0;
-            }
-        } else {
-            vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
-            if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
-            s_easuSrgb[tid] = vec4(LinearToSrgbFast(FilmicLuminanceToneMap(hdr * 1.15)), 1.0);
-            s_easuHdrLum[tid] = 0.0;
-        }
-    }
-    memoryBarrierShared();
-    barrier();
-
-    if (!oob) {
-        vec2 pp = (vec2(pixelCoord) + 0.5) * 0.5 - 0.5;
-        vec2 fpF = floor(pp);
-        vec2 fxy = pp - fpF;
-        ivec2 baseOff = ivec2(fpF) - qEasuOrigin;
-        int i0 = clamp(baseOff.y, 1, 9) * 12 + clamp(baseOff.x, 1, 9);
-
-        vec3 b = s_easuSrgb[uint(i0 - 12)].rgb;
-        vec3 c = s_easuSrgb[uint(i0 - 11)].rgb;
-        vec3 e = s_easuSrgb[uint(i0 -  1)].rgb;
-        vec3 f = s_easuSrgb[uint(i0     )].rgb;
-        vec3 g = s_easuSrgb[uint(i0 +  1)].rgb;
-        vec3 h = s_easuSrgb[uint(i0 +  2)].rgb;
-        vec3 i = s_easuSrgb[uint(i0 + 11)].rgb;
-        vec3 j = s_easuSrgb[uint(i0 + 12)].rgb;
-        vec3 k = s_easuSrgb[uint(i0 + 13)].rgb;
-        vec3 l = s_easuSrgb[uint(i0 + 14)].rgb;
-        vec3 n = s_easuSrgb[uint(i0 + 24)].rgb;
-        vec3 o = s_easuSrgb[uint(i0 + 25)].rgb;
-
-        vec3 easuSrgb = clamp(EasuFilter12(b, c, e, f, g, h, i, j, k, l, n, o, fxy), vec3(0.0), vec3(1.0));
-        if (hasGuide) {
-            const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
-            float detail = 0.0;
-            if (hasCbrHistory) {
-                ivec2 maxP = targetSize - ivec2(1);
-                vec3 hC = max(texelFetch(u_HistoryColor, pixelCoord, 0).rgb, vec3(0.0));
-                vec3 hL = max(texelFetch(u_HistoryColor, clamp(pixelCoord + ivec2(-1,  0), ivec2(0), maxP), 0).rgb, vec3(0.0));
-                vec3 hR = max(texelFetch(u_HistoryColor, clamp(pixelCoord + ivec2( 1,  0), ivec2(0), maxP), 0).rgb, vec3(0.0));
-                vec3 hU = max(texelFetch(u_HistoryColor, clamp(pixelCoord + ivec2( 0, -1), ivec2(0), maxP), 0).rgb, vec3(0.0));
-                vec3 hD = max(texelFetch(u_HistoryColor, clamp(pixelCoord + ivec2( 0,  1), ivec2(0), maxP), 0).rgb, vec3(0.0));
-                float yC = dot(hC, kLuma);
-                float yL = dot(hL, kLuma);
-                float yR = dot(hR, kLuma);
-                float yU = dot(hU, kLuma);
-                float yD = dot(hD, kLuma);
-                float pC = sqrt(clamp(yC / (1.0 + yC), 0.0, 1.0));
-                float pBlur = 0.25 * (
-                    sqrt(clamp(yL / (1.0 + yL), 0.0, 1.0)) +
-                    sqrt(clamp(yR / (1.0 + yR), 0.0, 1.0)) +
-                    sqrt(clamp(yU / (1.0 + yU), 0.0, 1.0)) +
-                    sqrt(clamp(yD / (1.0 + yD), 0.0, 1.0)));
-                if (!isnan(pC) && !isnan(pBlur)) {
-                    detail = clamp((pC - pBlur) * 0.90, -0.20, 0.20);
-                }
-            } else {
-                float hB = s_easuHdrLum[uint(i0 - 12)];
-                float hC = s_easuHdrLum[uint(i0 - 11)];
-                float hE = s_easuHdrLum[uint(i0 -  1)];
-                float hF = s_easuHdrLum[uint(i0     )];
-                float hG = s_easuHdrLum[uint(i0 +  1)];
-                float hH = s_easuHdrLum[uint(i0 +  2)];
-                float hI = s_easuHdrLum[uint(i0 + 11)];
-                float hJ = s_easuHdrLum[uint(i0 + 12)];
-                float hK = s_easuHdrLum[uint(i0 + 13)];
-                float hL = s_easuHdrLum[uint(i0 + 14)];
-                float hN = s_easuHdrLum[uint(i0 + 24)];
-                float hO = s_easuHdrLum[uint(i0 + 25)];
-                float lapF = hF - 0.25 * (hB + hE + hG + hJ);
-                float lapG = hG - 0.25 * (hC + hF + hH + hK);
-                float lapJ = hJ - 0.25 * (hF + hI + hK + hN);
-                float lapK = hK - 0.25 * (hG + hJ + hL + hO);
-                float gLumRange = dot(max(max(f, g), max(j, k)) - min(min(f, g), min(j, k)), kLuma);
-                float fogMismatch = max(dot(f, kLuma) - hF, 0.0);
-                float fogGate = (1.0 - smoothstep(0.18, 0.42, fogMismatch)) * smoothstep(0.004, 0.035, gLumRange + 0.012);
-                detail = clamp(mix(mix(lapF, lapG, fxy.x), mix(lapJ, lapK, fxy.x), fxy.y) * 1.35 * fogGate, -0.15, 0.15);
-            }
-            float curL = max(dot(easuSrgb, kLuma), 1e-4);
-            float scaleL = clamp((curL + detail) / curL, 0.55, 1.75);
-            float shadowMix = 0.12 * (1.0 - smoothstep(0.02, 0.16, curL));
-            easuSrgb = clamp(mix(easuSrgb * scaleL, easuSrgb + vec3(detail), shadowMix), vec3(0.0), vec3(1.0));
-        }
-        s_rcasTile[tid] = vec4(easuSrgb, 1.0);
-    }
-    memoryBarrierShared();
-    barrier();
-
-    if (oob) {
-        return;
-    }
-
-    mediump vec3 outSrgb = s_rcasTile[tid].rgb;
-    if (cam.u_SharpeningStrength > 0.0 && pc.u_DebugView == 0u) {
-        ivec2 validMax = min(ivec2(15), targetSize - ivec2(1) - ivec2(gl_WorkGroupID.xy) * 16);
-        int lx = int(gl_LocalInvocationID.x);
-        int ly = int(gl_LocalInvocationID.y);
-        mediump vec3 rn = s_rcasTile[uint(max(ly - 1, 0) * 16 + lx)].rgb;
-        mediump vec3 rs = s_rcasTile[uint(min(ly + 1, validMax.y) * 16 + lx)].rgb;
-        mediump vec3 rw = s_rcasTile[uint(ly * 16 + max(lx - 1, 0))].rgb;
-        mediump vec3 re = s_rcasTile[uint(ly * 16 + min(lx + 1, validMax.x))].rgb;
-        mediump vec3 mn4 = min(min(rn, rs), min(rw, re));
-        mediump vec3 mx4 = max(max(rn, rs), max(rw, re));
-        mediump vec3 mn5 = min(mn4, outSrgb);
-        mediump vec3 mx5 = max(mx4, outSrgb);
-        mediump vec3 headroom = min(max(mn5, vec3(0.0)), max(vec3(1.0) - mx5, vec3(0.0)));
-        mediump vec3 amp = sqrt(clamp(min(headroom, max(mx5 - mn5, vec3(0.0))) / max(mx5, vec3(1e-5)),
-                                      vec3(0.0), vec3(1.0)));
-        mediump float w = max(-0.1875 * clamp(cam.u_SharpeningStrength, 0.0, 1.0) * min(amp.r, min(amp.g, amp.b)), -0.1875);
-        mediump vec3 sharp = clamp((outSrgb + w * (rn + rs + rw + re)) / max(1.0 + 4.0 * w, 1e-4), vec3(0.0), vec3(1.0));
-        if (!any(isnan(vec3(sharp))) && !any(isinf(vec3(sharp)))) {
-            outSrgb = sharp;
-        }
-    }
-
-    vec3 outCol = encodeSrgb ? outSrgb : SrgbFastToLinear(outSrgb);
-    if (any(isnan(outCol)) || any(isinf(outCol))) {
-        outCol = vec3(0.0);
-    }
-    imageStore(u_OutputImage, pixelCoord, vec4(outCol, 1.0));
-}
-#endif
-
 // =============================================================================
 // Main Shader Execution
 // =============================================================================
 void main() {
-#ifdef CBR_SINGLE_SAMPLE
-    if (cam.u_CameraReserved != 0u) {
-        RunGuidedTonemapPresent();
-        return;
-    }
-#endif
 
     ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
     ivec2 targetSize = ivec2(pc.u_TargetResolution);
@@ -851,7 +585,7 @@ void main() {
 
                 for (int i = 0; i < 4; ++i) {
                     vec3 sCol = cardinalColor[i];
-                    float sLin = LinearizeDepth(cardinalDepth[i]);
+                    float sLin = cardinalLinear[i];
 
                     // Relative linear-depth weighting: scale-invariant, independent of the depth convention
                     // Fast base-2 exponentiation: exp(-x) == exp2(-x * log2(e))

@@ -109,14 +109,16 @@ vec3 ICtCptoRGB(vec3 ictcp) {
     return max(vec3(0.0), rgb);
 }
 
+layout(constant_id = 0) const uint kEnableICtCp = 0u;
+
 vec3 ToClampSpace(vec3 rgb)  {
     if (pc.u_ColorSpace == 0u) return RGBtoYCoCg(rgb);
-    if (pc.u_ColorSpace == 2u) return RGBtoICtCp(rgb);
+    if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return RGBtoICtCp(rgb);
     return rgb;
 }
 vec3 FromClampSpace(vec3 c)  {
     if (pc.u_ColorSpace == 0u) return YCoCgtoRGB(c);
-    if (pc.u_ColorSpace == 2u) return ICtCptoRGB(c);
+    if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return ICtCptoRGB(c);
     return c;
 }
 
@@ -444,7 +446,7 @@ void ResolvePixel(
 
                 for (int i = 0; i < 4; ++i) {
                     vec3 sCol = cardinalColor[i];
-                    float sLin = LinearizeDepth(cardinalDepth[i]);
+                    float sLin = cardinalLinear[i];
                     float depthWeight = exp2((-abs(currentLinear - sLin) / (max(currentLinear, 1e-5) * max(pc.u_DepthTolerance, 1e-4))) * 1.4426950408889634);
                     float totalWeight = depthWeight * dirBias[i];
                     accumColor += sCol * totalWeight;

@@ -19,6 +19,8 @@ struct OverlayMetrics {
     double   vramFootprintMB{ 0.0 };
     bool     isHooked{ false };
     float    lastReconDurationMs{ 0.0f };
+    float    lastStage1DurationMs{ 0.0f };
+    float    lastStage2DurationMs{ 0.0f };
     uint32_t jitterPhase{ 0 };
 };
 
@@ -62,6 +64,7 @@ private:
     std::atomic<bool>              m_visible{ false };
     std::atomic<bool>              m_initialized{ false };
     std::atomic<bool>              m_lastHotkeyDown{ false };
+    std::atomic<bool>              m_lastDebugHotkeyDown{ false };
     std::atomic<HudRenderCallback> m_hudCallback{ nullptr };
 };
 

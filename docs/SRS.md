@@ -32,7 +32,7 @@ The software package provides a real-time graphics interception and compute reco
 ### 2.1 FR-01: Injection & Hook Lifecycle
 - **FR-01.1:** The module must initialize from `DllMain` upon `DLL_PROCESS_ATTACH` in a dedicated background worker thread to prevent blocking game initialization.
 - **FR-01.2:** The module must verify the host process name (`RDR2.exe`). If running in an unsupported process, it must cleanly detach without throwing exceptions.
-- **FR-01.3:** Upon `DLL_PROCESS_DETACH`, all API hooks installed via MinHook must be disabled and restored to their original function pointers.
+- **FR-01.3:** Process exit retains a dead-by-design hook policy to prevent multi-threaded teardown hazards (`CBRInitThread` safely aborts without races), while `Shutdown()` frees allocated Vulkan/DX12 resources on explicit teardown.
 
 ### 2.2 FR-02: Render Target Interception & Resolution Scaling
 - **FR-02.1:** The system shall hook Vulkan image creation (`vkCreateImage`), command buffer viewports (`vkCmdSetViewport`), and scissors (`vkCmdSetScissor`).
@@ -42,8 +42,7 @@ The software package provides a real-time graphics interception and compute reco
 - **FR-02.4:** UI, HUD, and minimap rendering passes must be detected and preserved at native full resolution (3840×2160) without downscaling.
 
 ### 2.3 FR-03: Subpixel Jitter & Sampling Strategy
-- **FR-03.1 (Strategy A - Viewport Shift Jitter):** The projection matrix or viewport shall be offset on alternating frames according to a 2-phase checkerboard sequence:
-  $$\text{Offset}_x = \begin{cases} +0.5 / W_{\text{render}} & \text{if FrameIndex is Odd} \\ -0.5 / W_{\text{render}} & \text{if FrameIndex is Even} \end{cases}$$
+- **FR-03.1 (Strategy A - Viewport Shift Jitter):** On odd frames, geometry viewports are offset horizontally by one full-resolution pixel (`+0.5 * shiftSign` quarter-res texel via `BuildQuarterViewport`), while even frames remain unshifted; `ShiftOnlyGeometryPasses` excludes single-target fullscreen deferred quads (`maxDrawsSeen <= 2`).
 - **FR-03.2 (Strategy B - Programmable Sample Locations):** For hardware supporting `VK_EXT_sample_locations`, the viewport is kept stationary at integer pixels while sample positions alternate per frame:
   - Even Frames: Sample 0 at $(0.75, 0.75)$, Sample 1 at $(0.25, 0.25)$
   - Odd Frames: Sample 0 at $(0.25, 0.75)$, Sample 1 at $(0.75, 0.25)$
@@ -51,7 +50,7 @@ The software package provides a real-time graphics interception and compute reco
 - **FR-03.4 (AOB Camera Pattern Scanner):** The system shall scan game memory using wildcard byte signatures to automatically locate camera projection matrix pointers with RIP-relative address resolution.
 
 ### 2.4 FR-04: Reconstruction Compute Pass
-- **FR-04.1:** The reconstruction pass shall be executed as a compute shader dispatched immediately following the main scene render pass on `vkCmdEndRenderPass`.
+- **FR-04.1:** Reconstruction runs as Stage 1 compute (`vkCmdEndRenderPass` mid-frame or pre-present Stage 1 + standalone Stage 2 `cbr_guided_present.comp` in native-quarter `1/2` mode), timed independently via `VkQueryPool`.
 - **FR-04.2 (Single-Pixel Pipeline):** Standard single-pixel compute pipeline (`cbr_reconstruct.comp`, `cbr_reconstruct.hlsl`) with $16 \times 16 \times 1$ thread group dimensions.
   - Dispatch dimension for $3840 \times 2160$:
     $$\text{Groups}_X = \lceil 3840 / 16 \rceil = 240, \quad \text{Groups}_Y = \lceil 2160 / 16 \rceil = 135$$
@@ -93,15 +92,16 @@ The software package provides a real-time graphics interception and compute reco
 - **FR-08.2:** The $-1.0\text{f}$ bias guarantees full 4K Nyquist frequency detail during quarter-resolution shading passes.
 - **FR-08.3:** All dimension, configuration, buffer, and clipping limits are centralized in `include/cbr/limits.h` (`kVarianceClipGamma = 1.25f`, `kMinSwapchainExtent = 320`, `kMaxSwapchainExtent = 16384`).
 
-### 2.9 FR-09: ImGui Overlay & Diagnostic Modes
-- **FR-09.1:** Toggleable overlay activated via keypress (default: `F11` or `Insert`).
-- **FR-09.2:** Supported debug visualizers (Modes 0–5 implemented in both single-pixel and quad shaders):
-  - Mode 0: Normal CBR Output
+### 2.9 FR-09: Telemetry Overlay, Hotkeys & Diagnostic Modes
+- **FR-09.1:** Toggleable telemetry OSD activated via `F11` or `Insert`, plus live `DebugView` cycler on `F9` (`0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 0`).
+- **FR-09.2:** Supported debug visualizers (`0..6` implemented across Stage 1/2 shaders):
+  - Mode 0: Normal CBR Output (+ Stage 2 Guided Present)
   - Mode 1: Checkerboard Sample Pattern (visualizing alternating subpixel grid)
   - Mode 2: Disocclusion Heatmap (Green = Valid Reprojection, Red = Disoccluded Fallback)
   - Mode 3: Motion Vector Field
   - Mode 4: Quarter-Resolution Raw Color
   - Mode 5: Spatial Baseline Resolve (average of 4 cardinal samples)
+  - Mode 6: Raw Stage 1 HDR Reconstruction (Filmic tonemapped, bypasses Stage 2 guide)
 
 ### 2.10 FR-10: Configuration File
 - **FR-10.1:** Settings read from `cbr.ini` placed alongside `RDR2.exe`:
@@ -110,6 +110,7 @@ The software package provides a real-time graphics interception and compute reco
   Enabled = true
   TargetWidth = 3840
   TargetHeight = 2160
+  MsaaSamples = 2
   PreferredApi = Vulkan
   SamplingStrategy = StrategyA
   MipLodBias = -1.0
@@ -122,11 +123,14 @@ The software package provides a real-time graphics interception and compute reco
   EnableSpatialFallback = true
   EnableMotionDilation = true
 
+  [Jitter]
+  ScopeSampleRateShading = true
+  ShiftOnlyGeometryPasses = true
+
   [Debug]
   ShowOverlay = false
   DebugView = 0
   LogToFile = true
-  ```
 
 ---
 
@@ -149,11 +153,11 @@ The software package provides a real-time graphics interception and compute reco
 | **FR-01** | Injection & Lifecycle | **VERIFIED & AUDITED** | `main.cpp`, `hooks.cpp`, `crash_handler.cpp` |
 | **FR-02** | Render Target & Viewport Interception | **COMPLETE & AUDITED** | `hooks_vulkan.cpp`, `render_target_manager.cpp` |
 | **FR-03** | Subpixel Jitter & Sampling Strategy | **COMPLETE & AUDITED** | `jitter_manager.cpp`, `hooks_vulkan.cpp`, `pattern_scanner.cpp` |
-| **FR-04** | Reconstruction Compute Pass (Single & Quad) | **COMPLETE & AUDITED** | `reconstruction_pass.cpp`, `cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl` |
+| **FR-04** | Reconstruction Pass (`Stage 1` + `Stage 2`) | **COMPLETE & AUDITED** | `reconstruction_pass.cpp`, `cbr_reconstruct.comp`, `cbr_guided_present.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl` |
 | **FR-05** | Temporal Reprojection & Linear Depth Test | **COMPLETE & AUDITED** | `cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl`, `depth_convention.h` |
-| **FR-06** | YCoCg Neighborhood Variance Clipping | **COMPLETE & AUDITED** | `cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl`, `limits.h` |
-| **FR-07** | Motion Vector Acquisition & Fallback | **IN PROGRESS** | G-Buffer velocity hook complete; matrix fallback queued |
-| **FR-08** | MIP LOD Bias (-1.0f) & Centralized Limits | **COMPLETE & AUDITED** | `config.h`, `limits.h`, `cbr.ini`, sampler intercept |
-| **FR-09** | ImGui Overlay & Diagnostic Modes | **IN PROGRESS** | `ui_overlay.cpp`, shaders (Modes 0–5 fully implemented) |
+| **FR-06** | YCoCg/RGB/ICtCp Variance Clipping (`kEnableICtCp`) | **COMPLETE & AUDITED** | `cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl`, `limits.h` |
+| **FR-07** | Motion Vector Acquisition & Camera Fallback | **COMPLETE & GATED** | MSAA `R16G16_SFLOAT` velocity resolve + `binding = 7` / `b1` unprojection (`CameraMatrixVerified`) |
+| **FR-08** | MIP LOD Bias (-1.0f) & Centralized Limits | **COMPLETE & AUDITED** | `config.h`, `limits.h`, `cbr.ini`, selective `vkCreateSampler` |
+| **FR-09** | Telemetry OSD (`F11`), `F9` Cycler & Modes (`0..6`) | **OSD + HOTKEYS COMPLETE** | `ui_overlay.cpp`, `cbr_guided_present.comp`, shaders (visual ImGui draw layer open) |
 | **FR-10** | Configuration Management | **COMPLETE & AUDITED** | `config.cpp`, `cbr.ini`, `limits.h` |
 

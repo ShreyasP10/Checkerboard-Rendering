@@ -11,7 +11,7 @@ Companion to `REVIEW.md`. Part 1 lists what was implemented and verified in this
 | Shaders | `cbr_reconstruct.{comp,hlsl}` now **write a full-res history-depth target** (`u_OutputDepth` / `g_OutputDepth`). Before, nothing produced the depth that the disocclusion test reads. | glslang (GLSL + HLSL front-end) |
 | Shaders | History depth is read with an exact `texelFetch` (GLSL), so a linear sampler can no longer blend depth across edges | glslang |
 | Shaders | `ColorSpace` (YCoCg/RGB) and `EnableSpatialFallback` now actually control the shader (push constants / cbuffer) | glslang |
-| C++ | Push-constant struct is `static_assert`ed to 48 bytes so C++ and shader layouts cannot silently drift | compile |
+| C++ | Push-constant struct is `static_assert`ed to 80 bytes so C++ and shader layouts cannot silently drift | compile |
 | Config | `PreferredApi = Auto` is parsed and resolved from the loaded runtime (`vulkan-1.dll` / `d3d12.dll`) | compile, MinGW |
 | Config | `JitterPattern = Halton` now warns and falls back instead of silently doing nothing | unit test |
 | Jitter | `JitterScale` is honored | unit test + mutation test |
@@ -19,7 +19,7 @@ Companion to `REVIEW.md`. Part 1 lists what was implemented and verified in this
 | Engine | `OnSwapchainRecreated()` resets parity and history; wired into the Vulkan swapchain hook | compile |
 | Tests | New `tests/test_core.cpp` (config hardening, logger buffering and level, jitter, Apply/Remove inverse, VRAM = 268.95 MB, push-constant size). `-DCBR_BUILD_TESTS=ON` | passes in Release and Debug; **fails when code is deliberately broken**; clean under ASan + UBSan and `-Wall -Wextra -Wpedantic -Wshadow -Wconversion` |
 | CI | `.github/workflows/build.yml`: unit tests, shader validation, MSVC Release build, SHA-256 file | **CI verified (runs passed 100%)** |
-| Docs | README (Testing section, new features), `CODEBASE.md` regenerated (round-trip verified, 29 files) | extraction diff |
+| Docs | README, architecture specs, and `CODEBASE.md` synchronized (`93` tracked files) | extraction & mapping check |
 | Vulkan Hooks | **Phase 2.1 - 2.4 Detours:** MinHook detours on `vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdSetSampleLocationsEXT` | In-game tested & CI verified |
 | Mid-Frame Pass | **Phase 2.4 Mid-Frame Execution:** Intercepted `vkCmdEndRenderPass` to trigger compute reconstruction before post-processing and UI compositing | Architecture & CI verified |
 | Resolution | **Phase 2.4 Dynamic Redirection:** Viewport/scissor downscaled from 4K to 1080p 2× MSAA while keeping UI/HUD at native 4K | Code review & CI verified |
@@ -32,7 +32,8 @@ Companion to `REVIEW.md`. Part 1 lists what was implemented and verified in this
 | Limits Centralization | **`include/cbr/limits.h`:** Unified all dimension, configuration, buffer, and variance clipping constants (`kVarianceClipGamma = 1.25f`, `kMinSwapchainExtent = 320`, `kMaxSwapchainExtent = 16384`) | Unit tests (`test_core.cpp`) |
 | Depth & Reversed-Z | **`depth_convention.h`:** Linearized depth disocclusion testing (`LinearizeDepth()`, `RelativeDepthDelta()`, `SanitizeDepthRange()`) supporting Reversed-Z with infinite far plane | Unit tests & shader parity tests |
 | Comprehensive Audit | **19-Finding Reliability & Thread-Safety Resolution (Commit `80382d5`):** Fixed uninitialized quad depth, active fallback `(0,0)` read, Vulkan ABI `imageExtent` offset assert + `sType` validation, `RenderTargetManager` memory visibility race, `JitterManager` lock-order inversion deadlock, render-thread per-message disk I/O stall, and NaN depth history poisoning | 36,864 coordinate tests + static analysis + clean build |
-| Advanced Reconstruction | **Decima / DLSS 2.0 Architectural Enhancements (Branch `feature/cbr-advanced-reconstruction`):**<br>• **Upgrade A (Karis Inverse-Luma Weighting):** Inverse-luma weighted neighborhood statistics ($w_i = \frac{1}{1 + \text{luma}}$) in Step 4 variance clipping, preventing specular highlights ($L > 10.0$) on wet jackets/rocks from exploding the standard deviation bounding box.<br>• **Upgrade B (Decima Gradient Spatial Fallback):** Directional gradient weighting across opposite cardinal pairs (Left/Right vs Up/Down) in Step 5 spatial fallback, resolving along geometric contours to eliminate diagonal wire/seam stair-stepping.<br>• **Upgrade C (Alpha-to-Coverage Hair & Moss Disocclusion Fix):** Dual-metric linear depth delta testing ($\min(\Delta_{\text{avg}}, \Delta_{\text{closest}})$) for inactive pixels, preventing dithered alpha hair cards, beards, and foliage from falsely disoccluding against sky backgrounds.<br>• **Upgrade D (Fused 5-Tap RCAS Contrast Sharpening):** Fused 5-tap RCAS filter restoring crisp small text and saddle gear decals using registers already in cache at 0 additional texture bandwidth cost. | Verified via glslang, HLSL front-end, 36,864 coordinate tests & CI |
+| Advanced Reconstruction | **Decima / DLSS 2.0 Architectural Enhancements (Branch `feature/cbr-advanced-reconstruction`):**<br>• **Upgrade A (Karis Inverse-Luma Weighting):** Inverse-luma weighted neighborhood statistics ($w_i = \frac{1}{1 + \text{luma}}$) in Step 4 variance clipping, preventing specular highlights ($L > 10.0$) on wet jackets/rocks from exploding the standard deviation bounding box.<br>• **Upgrade B (Decima Gradient Spatial Fallback):** Directional gradient weighting across opposite cardinal pairs (Left/Right vs Up/Down) in Step 5 spatial fallback, resolving along geometric contours to eliminate diagonal wire/seam stair-stepping.<br>• **Upgrade C (Alpha-to-Coverage Hair & Moss Disocclusion Fix):** Dual-metric linear depth delta testing ($\min(\Delta_{\text{avg}}, \Delta_{\text{closest}})$) for inactive pixels, preventing dithered alpha hair cards, beards, and foliage from falsely disoccluding against sky backgrounds.<br>• **Upgrade D (Fused 5-Tap RCAS Contrast Sharpening):** Fused 5-tap RCAS filter restoring crisp small text and saddle gear decals without extra texture passes. | Verified via glslang, HLSL front-end, 55,296 coordinate tests & CI |
+| Two-Stage Guided Present & Scoping | **Stage 2 Split, Quality Redesign & Pipeline Scoping (`705c8e1`):**<br>• Split `RunGuidedTonemapPresent()` into standalone [`shaders/cbr_guided_present.comp`](../shaders/cbr_guided_present.comp) with seam-free `18×18` RCAS shared tile (`s_rcasTile[324]`), bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma delta fusion over `swapchainGuide`, `DebugView 1..5` passthrough, and `DebugView = 6` (`RawStage1Hdr`).<br>• Added `kEnableICtCp` SPIR-V specialization constant (`VkSpecializationInfo`), removed redundant Step-5 `LinearizeDepth()` calls, suppressed recursive Stage 1 RCAS during two-stage composite, added `S1`+`S2` `VkQueryPool` GPU timestamps, fixed `<msaa value="0/1/2/3"/>` diagnostics, added `VK_F9` `DebugView` cycler (`0..6`), and added `ScopeSampleRateShading` + `ShiftOnlyGeometryPasses`. | Verified via `check_shader_mapping.py`, `audit_verify.py` & `test_vulkan_headless.cpp` |
 
 ---
 
@@ -143,13 +144,15 @@ See [`docs/INTEL_CBR_REFERENCE.md`](INTEL_CBR_REFERENCE.md) for the complete mat
 | **Catmull-Rom (bicubic) history sampling** | Planned | Reduces progressive bilinear history blur |
 | **Blend in tonemapped/perceptual space**, un-tonemap after | Planned | HDR highlights otherwise dominate blends and flicker |
 | **Motion-dependent history weight** | Planned | Lower `HistoryWeight` when velocity is large; fewer smear trails |
-| **Optional sharpening pass** (CAS/RCAS-style) | Planned | Recovers high-frequency texture details |
+| **Optional sharpening pass** (RCAS-style) | **IMPLEMENTED** | Standalone Stage 2 `18×18` shared-memory RCAS (`cbr_guided_present.comp`) + Stage 1 RCAS (`SharpeningStrength`) |
+| **Guided HDR-to-SDR luminance + chroma transfer** | **IMPLEMENTED** | Replaces 540p EASU blur & Laplacian halos in `cbr_guided_present.comp` while preserving RAGE LUT/bloom |
 
 ### 3.4 Pascal performance
 
 - **Shared-memory tiling** for the 3×3 neighborhood: load an 18×18 tile for each 16×16 group once. That cuts ~9 fetches per pixel to ≈1.3 and is the real win on a GTX 1070 Ti, whose bandwidth is the bottleneck. Remember the MSAA `texelFetch` cannot be shared directly; tile the resolved `YCoCg` values, not the MSAA texture.
 - Pre-compute `1/targetResolution` (already done) and keep the early `isDisoccluded` exit before the clamp (already done).
-- Measure with GPU timestamp queries and feed `GetLastReconstructionDurationMs()` (never set today) so the overlay can show it.
+- **IMPLEMENTED:** `RecordDispatchWithGpuTimer()` now records Stage 1 (`0..1`) and Stage 2 (`2..3`) GPU timestamp queries into `m_vkQueryPools`, surfacing `S1`, `S2`, and total `Recon Duration` in `UIOverlay` & `cbr.log`.
+- **IMPLEMENTED:** Splitting `cbr_guided_present.comp` out of `cbr_reconstruct.comp` and dead-stripping `ICtCp` via `VkSpecializationInfo` (`kEnableICtCp`) trims Stage 1 LDS back to 10×10 tiles and slashes VGPR pressure.
 
 ---
 
@@ -179,11 +182,9 @@ The risk surface is small (no network, no untrusted binary parsing). The remaini
 
 ## Part 6: P2/P3, engineering hygiene & docs
 
-- **CI hardening:** add `-Werror`, an ASan/UBSan job (verified locally here), `clang-tidy`, and `clang-format --dry-run`.
-- **Warnings policy:** the portable code is already clean under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion`; enforce it so it stays that way.
-- **Docs:** add `docs/ARCHITECTURE.md` (frame flow with the corrected 2.1 timing diagram), `CHANGELOG.md`, and a **ban-risk and support** note in the README.
-- **README honesty:** keep the `[x]/[ ]` list truthful as hooks land; add a "Known limitations" section that states plainly that no in-game integration exists yet.
-- **Don't regress `CODEBASE.md`:** consider generating it from the tree in CI (the extraction script used for the round-trip check can be reversed) so it can never drift from the source again.
+- **CI hardening:** MinGW cross-syntax checks in `.github/workflows/build.yml` enforce `-Wall -Wextra -Wpedantic -Wshadow -Werror -Wno-error=cast-function-type`, MSVC builds with `/W4 /sdl /guard:cf`, and Lavapipe CI executes Stage 1 (`2x` & `1x`) + Stage 2 (`cbr_guided_present.spv`) tests. Next: ASan/UBSan & `clang-tidy`.
+- **Warnings policy:** C++ translation units are kept warning-free under `-Wall -Wextra -Wpedantic -Wshadow -Werror`.
+- **Docs & `CODEBASE.md`:** Keep `[x]/[ ]` status honest (Dear ImGui visual draw layer & DX12 live attachment capture remain Phase 3/open) and keep [`CODEBASE.md`](../CODEBASE.md) synchronized with every repo change.
 
 ---
 

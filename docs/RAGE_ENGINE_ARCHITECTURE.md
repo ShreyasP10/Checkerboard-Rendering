@@ -24,14 +24,16 @@ While Rockstar's internal **RAGE Technology Group** (Rockstar San Diego, formerl
 - **GTA IV (RAGE 4)** used a standard $[0.0\,\text{near} \dots 1.0\,\text{far}]$ depth buffer, which suffered from distant Z-fighting on buildings when flying helicopters at high altitude.
 - **RAGE 7 & 8 (GTA V & RDR2)** switched to a **Reversed-Z** ($1.0\,\text{near} \dots 0.0\,\text{far}$) floating-point depth buffer (`VK_FORMAT_D32_SFLOAT_S8_UINT` = 130) with an infinite far plane ($z_{\text{far}} = 0.0$) and a near clip plane around $0.10\,\text{m}$–$0.15\,\text{m}$.
 - Because IEEE-754 32-bit floating-point numbers have exponentially higher mantissa density near $0.0$, Reversed-Z allocates massive precision to distant geometry, completely eliminating Z-fighting across RDR2's 10+ kilometer landscapes.
-- **CBR Mod Implementation**: In `shaders/cbr_reconstruct.comp`, the depth linearization function handles this directly:
+- **CBR Mod Implementation**: In `shaders/cbr_reconstruct.comp`, the depth linearization function handles this directly (and caches cardinal linearized depths in `cardinalLinear[4]` for Step-5 spatial fallback):
   ```glsl
   float LinearizeDepth(float d) {
-      if (pc.u_ZFar == 0.0) {
-          // Reversed-Z infinite far plane: zNear / max(d, 1e-7)
-          return pc.u_ZNear / max(d, 1e-7);
+      float n = pc.u_DepthNear;
+      float f = pc.u_DepthFar;
+      if (pc.u_DepthMode == 1u) {
+          if (f <= 0.0) return n / max(d, 1e-7); // Infinite far plane Reversed-Z
+          return (n * f) / max(f + d * (n - f), 1e-7);
       }
-      return (pc.u_ZNear * pc.u_ZFar) / (pc.u_ZFar + d * (pc.u_ZNear - pc.u_ZFar));
+      return (n * f) / max(f - d * (f - n), 1e-7);
   }
   ```
   And `include/cbr/depth_convention.h` sets `DepthConvention::Reversed`, ensuring bilateral depth weighting and disocclusion detection operate in true linear metric space.
@@ -67,13 +69,13 @@ When `RDR2.exe` records a frame on Vulkan, it executes the following stages in s
 
 | Stage # | RAGE 8 Frame Stage | Resolution & Format | Draw Calls | How `rdr2-cbr.asi` Interacts With It |
 |---|---|---|---|---|
-| **1** | **Resource Streaming & Mud/Snow POM Map** | $2048\times 2048$ R16_UNORM | ~10–50 | **Ignored by CBR**: Viewport dimensions do not match full scene (`w != dims.fullWidth`) and draw count is low (`< 250`). Accumulates dynamic terrain deformation (footprints, wagon ruts). |
+| **1** | **Resource Streaming & Mud/Snow POM Map** | $2048\times 2048$ R16_UNORM | ~10–50 | **Ignored by CBR**: Viewport dimensions do not match full scene (`w != dims.fullWidth`) and draw count fails `drawThresholdMet`. Accumulates dynamic terrain deformation (footprints, wagon ruts). |
 | **2** | **Dynamic Environment Cubemap (6 Faces)** | $128\times 128$ per face (`RGBA8_SRGB`, `RGBA8_UNORM`, `D32S8` $\to$ `R11G11B10_FLOAT`) | ~30 / face | **Ignored by CBR**: Extent filter `extentMatchesMainScene == false` rejects 128×128 / 512×512 cubemap faces, preventing probe passes from corrupting temporal history. |
-| **3** | **Terrain Depth Pre-Pass & G-Buffer Pass** | Full Target Res (`D32S8` + 5 MRTs: `RGBA8` / `R16G16B16A16_SFLOAT`) | 500 – 3,000+ | **Primary Interception Candidate**: Early depth prepass runs full res; main PBR geometry pass is downscaled to quarter resolution ($960\times 540$ or $640\times 360$) via `Hooked_vkCmdSetViewport`. |
+| **3** | **Terrain Depth Pre-Pass & G-Buffer Pass** | Full or `1/2` Native Res (`D32S8` + 5 MRTs) | 12 – 3,000+ | **Primary Geometry Target**: `ScopeSampleRateShading` enables 2× sample shading on depth-writing / MRT pipelines; Strategy A shifts multi-draw geometry passes cleanly while full-res path downscales `vkCmdSetViewport`. |
 | **4** | **Shadow Map Array Generation** | 2D Texture Arrays & Cube Arrays (`D16_UNORM` / `D32_SFLOAT`) | 200 – 1,500 | **Filtered out by CBR**: `RecordTrackedRenderPass` verifies `hasHdrColor == true`; depth-only passes are discarded so shadow cascades never trigger reconstruction. |
-| **5** | **3× Depth Downsample Passes (SSAO, SSR, Volumetric Fog)** | Half / Quarter Res (`R32_SFLOAT`) | 1 – 5 each | **Filtered out by CBR**: Draw call gate (`draws >= 250u`) rejects downsample utility passes. Passes read pristine full-res depth from Stage 3. |
-| **6** | **Deferred Lighting Stage (Sun/Moon + Stencil Local Lights)** | Target Res (`R16G16B16A16_SFLOAT` / `B10G11R11_UFLOAT`) | 10 – 150 | **Downscaled & Shaded**: Viewport remains downscaled; uses hardware-filtered `BlitToImage` for format 122 (`B10G11R11`) intermediate conversions on APUs. |
-| **7** | **Forward Shading Stage (Translucent Glass, Water, Particles)** | Target Res (Main HDR Color + `D32S8` Depth) | 50 – 400 | **Reconstruction Anchor**: Translucent geometry renders back-to-front. `OnScenePassEnd` triggers `cbr_reconstruct.spv` immediately upon pass completion, right before PostFX. |
+| **5** | **Deferred Lighting / Utility Quads (SSAO, SSR, Volumetrics)** | Half / Quarter Res | 1 – 5 each | **Scoped Out of Shift & 2× Shading**: `ShiftOnlyGeometryPasses` excludes single-target fullscreen passes (`maxDrawsSeen <= 2`), and `ScopeSampleRateShading` keeps non-depth-writing deferred lighting at 1× shader invocations. |
+| **6** | **HDR Lighting + MSAA Velocity (`#018`, `R16G16_SFLOAT`)** | Target Res (`R16G16B16A16_SFLOAT`, `R16G16_SFLOAT`) | 10 – 150 | **Captured & Resolved**: 2×/4× MSAA `R16G16_SFLOAT` velocity resolves via `vkCmdResolveImage` into `res.velocity` (`1x`); HDR color + `D32S8` depth feed Stage 1 (`cbr_reconstruct.spv`). |
+| **7** | **Forward Shading Stage & Mid-Frame Dispatch** | Main HDR Color + `D32S8` Depth | 8 – 400 | **Reconstruction Anchor**: `draws >= 8u` gates mid-frame compute on full-res interception; in native-quarter (`1/2`) mode, Stage 1 captures before post-FX and Stage 2 composites over the graded swapchain guide. |
 | **8** | **Post-Processing, 7-Mip Bloom & UI/HUD** | Full Target Res (`R11G11B10_FLOAT` $\to$ Swapchain Backbuffer) | 20 – 200 | **Runs at Native Resolution**: Tonemapping, bloom, and UI overlay execute at unscaled display resolution ($1280\times 720$, $1920\times 1080$, or $3840\times 2160$), keeping text and HUD razor-sharp. |
 
 ---
@@ -86,7 +88,7 @@ Rockstar used the 2025 PC update of Grand Theft Auto V Enhanced as a production 
    - RAGE 7 and 8 relied on 6-face dynamic camera cubemaps and Screen-Space Reflections (SSR), which could not reflect dynamic vehicles behind the camera or handle complex indoor-outdoor multi-bounce lighting.
    - RAGE 9 transitions to BVH (Bounding Volume Hierarchy) hardware acceleration structures with real-time Ray-Traced Global Illumination (RTGI), dynamic colored bounce lighting, and real-time physical reflections.
 2. **GPU-Driven Geometry Pipeline (Meshlets & Indirect Submission)**:
-   - In RAGE 8 (RDR2), geometry culling and LOD selection are still primarily CPU-driven (`vkCmdDrawIndexed` loops generating thousands of draw calls, which is why the `drawCount >= 250u` heuristic is so reliable).
+   - In RAGE 8 (RDR2), geometry culling and LOD selection are primarily CPU-driven (`vkCmdDrawIndexed` loops alongside indirect-count draws), which `drawThresholdMet` (`draws >= 8u || (hasIndirectCnt && draws >= 2u)`) and `ShiftOnlyGeometryPasses` distinguish cleanly from single-target fullscreen quads.
    - In RAGE 9, geometry submission shifts to GPU-driven pipelines using mesh shaders (`vkCmdDrawMeshTasksEXT`) and `ExecuteIndirect` with compute-driven frustum and occlusion culling.
 3. **Physically Simulated 3D Water Grids & Strand-Based Hair**:
    - RDR2's planar water displacement maps and dithered alpha-card hair are replaced with full 3D FFT/Navier-Stokes fluid surface simulations and per-strand hair/fur physics.
@@ -138,7 +140,7 @@ Based on architectural breakdowns comparing **Death Stranding (Decima Engine / P
   ```
   Stippled hair and foliage matching either average depth or individual foreground hair strands remain temporally accumulated, eliminating checkerboard holes on hair and beards.
 
-### Upgrade D: Fused 5-Tap RCAS Contrast-Adaptive Sharpening
-- **The Issue in PS4 Pro CBR**: Decima and native PS4 Pro CBR suffered from soft textures and blurred small text/gear decals due to Nyquist roll-off during corner averaging.
-- **The Solution**: In Step 6, when `SharpeningStrength > 0.0`, a fused 5-tap RCAS (Robust Contrast-Adaptive Sharpening) block operates directly on the already-loaded `cardinalColor[0..3]` registers without additional texture bandwidth. Combined with the mod's negative MIP LOD bias (`MipLodBias = -1.0`), small text, compass markings, saddle leather engravings, and clothing weaves remain razor-sharp.
+### Upgrade D: Stage-2 Guided Present (`18×18` Seam-Free RCAS & Luminance/Chroma Fusion)
+- **The Issue in PS4 Pro / Early Single-Pass Composite:** Running RCAS recursively into Stage 1's temporal history rings/sharpens feedback across frames, while a `540p` EASU + `±0.20` Laplacian present pass throws away Stage 1's full-res texture and chromatic detail and suffers 16×16 tile border clamping seams.
+- **The Solution:** During two-stage native-quarter composite, Stage 1 suppresses RCAS (`sharpeningStrength = 0.0f` in UBO) to keep temporal history clean, and standalone [`shaders/cbr_guided_present.comp`](../shaders/cbr_guided_present.comp) transfers Stage 1's bandwidth-matched HDR-to-SDR luminance ratio and high-frequency chroma delta onto RAGE's graded swapchain guide, followed by a seam-free **`18×18` `s_rcasTile[324]`** display-space RCAS pass whenever `SharpeningStrength > 0.0`.
 

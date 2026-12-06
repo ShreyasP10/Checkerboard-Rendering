@@ -43,7 +43,8 @@ enum class DebugViewMode : uint32_t {
     DisocclusionHeatmap = 2,
     MotionVectors = 3,
     QuarterResRaw = 4,
-    SpatialUpscaleBaseline = 5
+    SpatialUpscaleBaseline = 5,
+    RawStage1Hdr = 6
 };
 
 struct CBRConfig {
@@ -95,10 +96,12 @@ struct CBRConfig {
     uint64_t      forcedSceneRenderPassHandle{ 0 }; // 0 = auto-detect; nonzero = force exact VkRenderPass handle (Item H-03)
     bool          cameraMatrixVerified{ false }; // false = untrusted; true = verified ViewProj matrix (Item H-05)
     bool          enableProjectionJitterWrite{ false }; // false = safe viewport shift only; true = opt-in game memory writes (Item H-06)
+    bool          scopeSampleRateShading{ true }; // Scope 2x forced sample shading to geometry/MRT/A2C pipelines (skip fullscreen deferred lighting)
+    bool          shiftOnlyGeometryPasses{ true }; // Exclude single-target <=2-draw fullscreen passes from Strategy A viewport shift
 
     // Debug
     bool        showOverlay{ false };
-    uint32_t    debugView{ 0 }; // 0=Normal, 1=Mask, 2=Disocclusion, 3=Motion, 4=Raw, 5=SpatialUpscaleBaseline
+    uint32_t    debugView{ 0 }; // 0=Normal, 1=Mask, 2=Disocclusion, 3=Motion, 4=Raw, 5=SpatialUpscaleBaseline, 6=RawStage1Hdr
     bool        logToFile{ true };
     std::string logLevel{ "Info" };
 };

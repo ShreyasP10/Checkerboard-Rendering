@@ -33,8 +33,8 @@ Vulkan uses an Explicit Multi-Layer Loader Architecture. Unlike DirectX, where i
 | **B. GetProcAddr Interception** | Hook `vkGetInstanceProcAddr` & `vkGetDeviceProcAddr` to return custom wrapper function pointers | ⭐⭐⭐⭐ High | Medium | **Secondary / Fallback** |
 | **C. Implicit Vulkan Layer** | Register custom JSON manifest layer in Windows registry (`VK_LAYER_PATH`) | ⭐⭐⭐ Medium | High | Overkill for ASI mod |
 
-### Selected Strategy: Export Detour with MinHook
-Because `vulkan-1.dll` is directly loaded by RDR2 (`0x00007FFE66510000`), placing inline detours on the exported `vkQueuePresentKHR` and `vkCreateSwapchainKHR` symbols guarantees capture of all presentation and swapchain lifecycle calls regardless of how RAGE engine cached its function pointers.
+### Selected Strategy: Export Detour + ProcAddr + Pipeline/RenderPass Interception
+Because `vulkan-1.dll` exports entry points while RAGE also resolves device dispatch functions via `vkGetDeviceProcAddr`, `hooks_vulkan.cpp` installs MinHook detours across loader exports (`vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkCreateDevice`, `vkAcquireNextImageKHR`/`2KHR`, `vkCreateRenderPass`/`2`, `vkCreateGraphicsPipelines`, `vkCreateSampler`, `vkCreateImage`/`View`, `vkCreateFramebuffer`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`/`2`, `vkCmdEndRenderPass`/`2`, `vkCmdResolveImage`, `vkCmdSetSampleLocationsEXT`) and wraps `vkGetDeviceProcAddr` / `vkGetInstanceProcAddr` cleanly.
 
 ---
 
@@ -127,30 +127,22 @@ int Hooked_vkQueuePresentKHR(void* queue, const void* pPresentInfo) {
 
 ---
 
-### Step 3.3: Dynamic Viewport & Scissor Downscaling (`vkCmdSetViewport`, `vkCmdSetScissor`)
+### Step 3.3: Dynamic Viewport/Scissor Downscaling & Pipeline Scoping
+To handle both full-res interception and native quarter-resolution (`Resolution Scale = 1/2`) passes cleanly:
 
-To achieve quarter-resolution rendering without altering RDR2's window or swapchain resolution, CBR intercepts `vkCmdSetViewport` and `vkCmdSetScissor`.
-
-1. **Geometry Pass Detection:** When RDR2 sets a full-resolution viewport (e.g. 3840×2160), CBR identifies it as a candidate 3D scene pass and downscales it to 1080p (1920×1080).
-2. **Strategy A (Viewport Shift Jitter):** For `SamplingStrategy::StrategyA`, CBR applies a ±0.5px horizontal subpixel offset on alternate frames:
-   ```cpp
-   if (cfg.samplingStrategy == SamplingStrategy::StrategyA) {
-       float jitterOffset = (g_frameIndex % 2 == 1) ? 0.5f : -0.5f;
-       scaledViewport.x += jitterOffset;
-   }
-   ```
-3. **Strategy B (Stationary Viewport):** For `SamplingStrategy::StrategyB`, the viewport is kept stationary at integer pixel coordinates, deferring subpixel sampling to `vkCmdSetSampleLocationsEXT`.
-4. **UI/HUD Pass Passthrough:** Viewports smaller than full resolution (or flagged as UI overlays) pass through unmodified to guarantee 100% native clarity for the minimap and menus.
+1. **Geometry Pass & Native-Quarter Detection:** `HandleBeginRenderPassCommon` / `PrepareCandidatePassBegin` tracks full-resolution candidate passes (`rpCandidateGeometryPass`) as well as native quarter-resolution (`quarterWidth × quarterHeight`) 2× MSAA geometry passes.
+2. **Strategy A (Odd-Frame +0.5 px Viewport Shift) & `ShiftOnlyGeometryPasses`:** For `SamplingStrategy::StrategyA`, odd frames apply `+0.5f * shiftSign` (`BuildQuarterViewport`) while even frames stay at integer coordinates. When `ShiftOnlyGeometryPasses = true`, per-`VkRenderPass` `maxDrawsSeen` is tracked and single-target (`rpColorCount == 1`) fullscreen passes with `maxDrawsSeen <= 2` are excluded from the +0.5 px shift to prevent deferred post-FX edge clipping and UV drift.
+3. **Strategy B (Stationary Viewport):** Keeps viewport stationary and configures `vkCmdSetSampleLocationsEXT` (`VK_EXT_sample_locations`); auto-falls back to Strategy A when unsupported (e.g., Vega APUs).
+4. **Pipeline Sample-Rate Shading (`vkCreateGraphicsPipelines`):** In 2× MSAA mode with `ScopeSampleRateShading = true`, forced `sampleShadingEnable = VK_TRUE, minSampleShading = 1.0f` is applied only to 2× MSAA pipelines with `depthWriteEnable != 0`, MRT (`attachmentCount >= 2` / `colorCount >= 2`), or `alphaToCoverageEnable != 0`, keeping single-target deferred fullscreen passes at 1× shading.
+5. **UI/HUD Pass Passthrough:** Swapchain and non-matching utility passes remain untouched at full native resolution.
 
 ---
 
-### Step 3.4: Mid-Frame Interception & Scene Pass Completion (`vkCmdEndRenderPass`)
+### Step 3.4: Mid-Frame & Pre-Present Two-Stage Execution (`vkCmdEndRenderPass` & `vkQueuePresentKHR`)
+CBR supports two paths depending on whether RDR2 renders natively at full resolution or `1/2` (`960×540`) quarter resolution:
 
-Executing reconstruction compute passes during `vkQueuePresentKHR` can lead to artifacts if post-processing or UI compositing has already completed. CBR detours `vkCmdBeginRenderPass` and `vkCmdEndRenderPass`:
-
-1. **Scene Pass Tracking:** `Hooked_vkCmdBeginRenderPass` monitors the active render pass.
-2. **Reconstruction Trigger:** When the primary HDR geometry render pass finishes in `Hooked_vkCmdEndRenderPass`, CBR dispatches the reconstruction compute shader (`cbr_reconstruct.comp` or quad-optimized `cbr_reconstruct_quad.comp`) before post-processing and UI passes begin. All 6 debug modes (0–5) are supported.
-3. **Pipeline Barriers:** Inserts `VkMemoryBarrier` and `VkImageMemoryBarrier` transitions from `VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT` to `VK_ACCESS_SHADER_READ_BIT`.
+1. **Full-Res Interception (`OnScenePassEnd`):** Copies quarter color/depth/velocity (`ValidateImageTransfer` gated), dispatches `cbr_reconstruct.comp` / `cbr_reconstruct_quad.comp`, and blits back to the offscreen 1× scene target before UI.
+2. **Native-Quarter 2× MSAA Two-Stage Composite (`ExecuteNativeQuarter2xCbrComposite`):** Captures 2× MSAA HDR color + depth (`D32S8` / `D32F`) + MSAA-resolved velocity (`R16G16_SFLOAT`, `vkCmdResolveImage`), runs **Stage 1** (`cbr_reconstruct.spv`, RCAS suppressed, `kEnableICtCp` specialization constant), transitions `historyColor` to `SHADER_READ_ONLY_OPTIMAL`, and runs **Stage 2** (`cbr_guided_present.spv`) over `swapchainGuide` (HDR-to-SDR luminance ratio + high-frequency chroma delta + seam-free `18×18` RCAS, with `DebugView = 1..6` passthrough) before blitting to the swapchain. Target timings for `Stage 1` (`0..1`) and `Stage 2` (`2..3`) are recorded via `VkQueryPool`.
 
 ---
 
@@ -169,39 +161,28 @@ When `SamplingStrategy = StrategyB` is configured in `cbr.ini`, CBR utilizes the
 
 In `reconstruction_pass.cpp`, CBR manages compute pipeline resources dynamically:
 
-### Descriptor Set Layout (Bindings 0–6)
-* Binding 0: `s_CurrentColorMS` (2× MSAA sampler2DMS)
-* Binding 1: `s_CurrentDepthMS` (2× MSAA sampler2DMS)
-* Binding 2: `s_HistoryColor` (sampler2D, Linear Clamp)
-* Binding 3: `s_HistoryDepth` (sampler2D, Point Clamp)
-* Binding 4: `s_Velocity` (sampler2D, Linear Clamp)
-* Binding 5: `u_ReconstructedColor` (image2D, write-only storage)
-* Binding 6: `u_ReconstructedDepth` (image2D, write-only storage)
+### Descriptor Set Layout (Bindings 0–7)
+* Binding 0: `u_QuarterColorMSAA` (`sampler2DMS` / `sampler2D`)
+* Binding 1: `u_QuarterDepthMSAA` (`sampler2DMS` / `sampler2D`)
+* Binding 2: `u_HistoryColor` (`sampler2D`, Linear Clamp; Stage 1 reconstructed HDR in Stage 2)
+* Binding 3: `u_HistoryDepth` (`sampler2D`, Point Clamp)
+* Binding 4: `u_Velocity` (`sampler2D`, Point Clamp; graded quarter-res `swapchainGuide` in Stage 2)
+* Binding 5: `u_OutputImage` (`image2D rgba16f`, write-only storage; `presentOut` in Stage 2)
+* Binding 6: `u_OutputDepth` (`image2D r32f`, write-only storage)
+* Binding 7: `CBRCameraData` (`UNIFORM_BUFFER`, std140 matrices, sharpening, and present flags)
 
-### Execution Barriers
+### Execution Barriers (Two-Stage Native-Quarter Flow)
 ```
-[RDR2 Geometry Pass Completes]
+[RDR2 Geometry + PostFX + Swapchain Guide Captured]
           │
-          ▼
- Pipeline Barrier:
-   SrcStage: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
-   DstStage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-   AccessMask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT -> VK_ACCESS_SHADER_READ_BIT
+          ▼  (Batched Transfer + Layout Barriers)
+  [Stage 1 Compute: cbr_reconstruct.spv (10x10 LDS, kEnableICtCp spec)]
           │
-          ▼
- [Dispatch Compute Shader: cbr_reconstruct.comp]
+          ▼  (Compute -> Compute Read/Write Barrier on historyColor/Depth)
+  [Stage 2 Compute: cbr_guided_present.spv (12x12 EASU + 18x18 RCAS)]
           │
-          ▼
- Pipeline Barrier:
-   SrcStage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-   DstStage: VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
-   AccessMask: VK_ACCESS_SHADER_WRITE_BIT -> VK_ACCESS_SHADER_READ_BIT
-          │
-          ▼
- [RDR2 Post-Processing & UI Compositing]
-          │
-          ▼
- [vkQueuePresentKHR Presentation]
+          ▼  (Compute Write -> Transfer Src -> Final Swapchain Blit)
+  [vkQueuePresentKHR Presentation]
 ```
 
 ---

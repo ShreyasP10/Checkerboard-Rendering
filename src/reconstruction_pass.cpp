@@ -274,6 +274,24 @@ struct MinimalVkPipelineLayoutCreateInfo {
     const MinimalVkPushConstantRange* pPushConstantRanges;
 };
 
+struct MinimalVkSpecializationMapEntry {
+    uint32_t constantID;
+    uint32_t offset;
+    size_t   size;
+};
+
+struct MinimalVkSpecializationInfo {
+    uint32_t                              mapEntryCount;
+    const MinimalVkSpecializationMapEntry* pMapEntries;
+    size_t                                dataSize;
+    const void*                           pData;
+};
+
+#if defined(_WIN64) || defined(__x86_64__) || defined(_M_X64)
+static_assert(sizeof(MinimalVkSpecializationMapEntry) == 16, "VkSpecializationMapEntry ABI size mismatch");
+static_assert(sizeof(MinimalVkSpecializationInfo) == 32, "VkSpecializationInfo ABI size mismatch");
+#endif
+
 struct MinimalVkPipelineShaderStageCreateInfo {
     uint32_t    sType;
     const void* pNext;
@@ -898,12 +916,19 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         return false;
     }
 
+    // Pass kEnableICtCp specialization constant (id=0) so heavy pow(0.25) ICtCp transforms are dead-stripped
+    // by the driver SPIR-V compiler whenever YCoCg or RGB clamping is configured.
+    const uint32_t enableICtCp = (ConfigManager::Get().GetConfig().colorSpace == ColorSpace::ICtCp) ? 1u : 0u;
+    const MinimalVkSpecializationMapEntry specEntry{ 0u, 0u, sizeof(uint32_t) };
+    const MinimalVkSpecializationInfo specInfo{ 1u, &specEntry, sizeof(enableICtCp), &enableICtCp };
+
     MinimalVkComputePipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType = kVkStructureTypeComputePipelineCreateInfo;
     pipelineInfo.stage.sType = kVkStructureTypePipelineShaderStageCreateInfo;
     pipelineInfo.stage.stage = kVkShaderStageComputeBit;
     pipelineInfo.stage.module = shaderModule;
     pipelineInfo.stage.pName = "main";
+    pipelineInfo.stage.pSpecializationInfo = &specInfo;
     pipelineInfo.layout = pipelineLayout;
     pipelineInfo.basePipelineIndex = -1;
 
@@ -925,20 +950,20 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     m_pipelineLayout = pipelineLayout;
     m_descriptorSetLayout = descriptorSetLayout;
 
-    // Optional Stage-2 guided present composite pipeline (cbr_reconstruct_1x.spv) when running 2x MSAA Sony CBR
-    if (useSingleSample) {
-        m_presentPipeline = pipeline;
-        m_ownsPresentPipeline = false;
-    } else {
+    CBR_LOG_INFO("Loaded Stage-1 Reconstruction SPIR-V shader (kEnableICtCp=%u, MsaaSamples=%u).",
+                 enableICtCp, RenderTargetManager::Get().GetDimensions().msaaSamples);
+
+    // Stage-2 Guided Present Composite pipeline (standalone cbr_guided_present.spv for both 1x and 2x modes)
+    {
         std::vector<std::filesystem::path> presentPaths;
-        if (!m_shaderDir.empty()) presentPaths.push_back(m_shaderDir / "cbr_reconstruct_1x.spv");
+        if (!m_shaderDir.empty()) presentPaths.push_back(m_shaderDir / "cbr_guided_present.spv");
         if (!modDir.empty()) {
-            presentPaths.push_back(modDir / "shaders" / "cbr_reconstruct_1x.spv");
-            presentPaths.push_back(modDir / "cbr_reconstruct_1x.spv");
+            presentPaths.push_back(modDir / "shaders" / "cbr_guided_present.spv");
+            presentPaths.push_back(modDir / "cbr_guided_present.spv");
         }
-        presentPaths.push_back("shaders/cbr_reconstruct_1x.spv");
-        presentPaths.push_back("shaders/spv/cbr_reconstruct_1x.spv");
-        presentPaths.push_back("package/rdr2-cbr/shaders/cbr_reconstruct_1x.spv");
+        presentPaths.push_back("shaders/cbr_guided_present.spv");
+        presentPaths.push_back("shaders/spv/cbr_guided_present.spv");
+        presentPaths.push_back("package/rdr2-cbr/shaders/cbr_guided_present.spv");
 
         for (const auto& pPath : presentPaths) {
             std::error_code ec;
@@ -954,6 +979,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             if (pfnCreateShaderModule(m_device, &pSmInfo, nullptr, &pSm) == 0 && pSm) {
                 MinimalVkComputePipelineCreateInfo pPipeInfo = pipelineInfo;
                 pPipeInfo.stage.module = pSm;
+                pPipeInfo.stage.pSpecializationInfo = nullptr;
                 void* pPipe = nullptr;
                 if (pfnCreateComputePipelines(m_device, nullptr, 1, &pPipeInfo, nullptr, &pPipe) == 0 && pPipe) {
                     m_presentPipeline = pPipe;
@@ -963,7 +989,10 @@ bool ReconstructionPass::CreateVulkanPipeline() {
                 }
                 pfnDestroyShaderModule(m_device, pSm, nullptr);
             }
-            break;
+            if (m_presentPipeline) break;
+        }
+        if (!m_presentPipeline) {
+            CBR_LOG_WARN("Stage-2 shader 'cbr_guided_present.spv' not found; guided present composite unavailable.");
         }
     }
     auto pfnCreateDescriptorPool = reinterpret_cast<PFN_vkCreateDescriptorPool>(resolveDeviceFunc("vkCreateDescriptorPool"));
@@ -1142,9 +1171,10 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         MinimalVkQueryPoolCreateInfo qpInfo{};
         qpInfo.sType = kVkStructureTypeQueryPoolCreateInfo;
         qpInfo.queryType = kVkQueryTypeTimestamp;
-        qpInfo.queryCount = 2;
+        qpInfo.queryCount = 4; // 0..1 = Stage 1 reconstruction, 2..3 = Stage 2 guided present
         for (int q = 0; q < 2; ++q) {
-            m_vkQueryRecorded[q] = false;
+            m_vkQueryRecorded[0][q] = false;
+            m_vkQueryRecorded[1][q] = false;
             void* qp = nullptr;
             if (pfnCreateQueryPool(m_device, &qpInfo, nullptr, &qp) == 0 && qp) {
                 m_vkQueryPools[q] = qp;
@@ -1212,7 +1242,8 @@ void ReconstructionPass::DestroyVulkanPipeline() {
             pfnDestroyQueryPool(m_device, m_vkQueryPools[q], nullptr);
         }
         m_vkQueryPools[q] = nullptr;
-        m_vkQueryRecorded[q] = false;
+        m_vkQueryRecorded[0][q] = false;
+        m_vkQueryRecorded[1][q] = false;
     }
     m_vkTimestampPeriodNs = 0.0f;
 
@@ -1634,6 +1665,7 @@ void ReconstructionPass::Shutdown() {
     m_pfnCmdWriteTimestamp = nullptr;
     m_pfnGetQueryPoolResults = nullptr;
     m_lastDispatchDurationMs.store(0.0f, std::memory_order_release);
+    m_lastPresentDurationMs.store(0.0f, std::memory_order_release);
     m_descriptorsBound.store(false);
     m_presentDescriptorsBound.store(false);
     m_initialLayoutsTransitioned.store(false, std::memory_order_release);
@@ -2341,7 +2373,7 @@ static void TransitionTextureForCompute(void* vkCommandBuffer,
         tex.aspectMask);
 }
 
-bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex) {
+bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex, bool suppressRcas) {
     if (!m_initialized.load() || !vkCommandBuffer) {
         return false;
     }
@@ -2387,7 +2419,10 @@ bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
     }
 
     if (m_cameraUboMapped) {
-        const CBRCameraUniforms camUniforms = BuildCameraUniforms();
+        CBRCameraUniforms camUniforms = BuildCameraUniforms();
+        if (suppressRcas) {
+            camUniforms.sharpeningStrength = 0.0f;
+        }
         std::memcpy(m_cameraUboMapped, &camUniforms, sizeof(camUniforms));
     }
 
@@ -2456,7 +2491,7 @@ bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
     }
 
     pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
-    RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY);
+    RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY, 0u);
 
     if (pfnCmdPipelineBarrier) {
         if (RenderTargetManager::Get().AreVulkanResourcesCreated()) {
@@ -2490,7 +2525,8 @@ bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
 }
 
 void ReconstructionPass::RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint32_t frameIndex,
-                                                      uint32_t groupCountX, uint32_t groupCountY) {
+                                                      uint32_t groupCountX, uint32_t groupCountY,
+                                                      uint32_t stageIndex) {
     PFN_CmdDispatch pfnCmdDispatch = m_pfnCmdDispatch;
     if (!pfnCmdDispatch) return;
 
@@ -2522,25 +2558,29 @@ void ReconstructionPass::RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint3
         }
     }
 
+    const uint32_t sIdx = (stageIndex != 0u) ? 1u : 0u;
+    const uint32_t firstQuery = sIdx * 2u;
+    std::atomic<float>& targetDurationMs = (sIdx == 0u) ? m_lastDispatchDurationMs : m_lastPresentDurationMs;
+
     const uint32_t qpIdx = frameIndex & 1u;
     void* activeQueryPool = m_vkQueryPools[qpIdx];
     bool gpuTimestampReady = false;
-    if (activeQueryPool && m_vkQueryRecorded[qpIdx] && pfnGetQueryPoolResults && m_vkTimestampPeriodNs > 0.0f) {
+    if (activeQueryPool && m_vkQueryRecorded[sIdx][qpIdx] && pfnGetQueryPoolResults && m_vkTimestampPeriodNs > 0.0f) {
         uint64_t timestamps[2]{ 0, 0 };
-        const int qRes = pfnGetQueryPoolResults(m_device, activeQueryPool, 0, 2,
+        const int qRes = pfnGetQueryPoolResults(m_device, activeQueryPool, firstQuery, 2,
                                                 sizeof(timestamps), timestamps, sizeof(uint64_t),
                                                 kVkQueryResult64Bit);
         if (qRes == 0 && timestamps[1] > timestamps[0]) {
             const double gpuNs = static_cast<double>(timestamps[1] - timestamps[0]) * static_cast<double>(m_vkTimestampPeriodNs);
-            m_lastDispatchDurationMs.store(static_cast<float>(gpuNs * 1e-6), std::memory_order_release);
+            targetDurationMs.store(static_cast<float>(gpuNs * 1e-6), std::memory_order_release);
             gpuTimestampReady = true;
         }
     }
 
     const bool canRecordGpuTs = activeQueryPool && pfnCmdResetQueryPool && pfnCmdWriteTimestamp;
     if (canRecordGpuTs) {
-        pfnCmdResetQueryPool(vkCommandBuffer, activeQueryPool, 0, 2);
-        pfnCmdWriteTimestamp(vkCommandBuffer, kVkPipelineStageComputeShaderBit, activeQueryPool, 0);
+        pfnCmdResetQueryPool(vkCommandBuffer, activeQueryPool, firstQuery, 2);
+        pfnCmdWriteTimestamp(vkCommandBuffer, kVkPipelineStageComputeShaderBit, activeQueryPool, firstQuery);
     }
 
     const auto cpuStart = std::chrono::steady_clock::now();
@@ -2548,14 +2588,14 @@ void ReconstructionPass::RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint3
     const auto cpuEnd = std::chrono::steady_clock::now();
 
     if (canRecordGpuTs) {
-        pfnCmdWriteTimestamp(vkCommandBuffer, kVkPipelineStageComputeShaderBit, activeQueryPool, 1);
-        m_vkQueryRecorded[qpIdx] = true;
+        pfnCmdWriteTimestamp(vkCommandBuffer, kVkPipelineStageComputeShaderBit, activeQueryPool, firstQuery + 1u);
+        m_vkQueryRecorded[sIdx][qpIdx] = true;
     }
 
     if (!gpuTimestampReady) {
-        if (m_lastDispatchDurationMs.load(std::memory_order_relaxed) <= 0.0f) {
+        if (targetDurationMs.load(std::memory_order_relaxed) <= 0.0f) {
             const float cpuMs = std::chrono::duration<float, std::milli>(cpuEnd - cpuStart).count();
-            m_lastDispatchDurationMs.store(cpuMs > 0.001f ? cpuMs : 0.001f, std::memory_order_release);
+            targetDurationMs.store(cpuMs > 0.001f ? cpuMs : 0.001f, std::memory_order_release);
         }
     }
 }
@@ -2565,7 +2605,7 @@ bool ReconstructionPass::ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer
                                                                uint32_t colorLayout, bool colorNeedsFormatBlit,
                                                                void* swapchainImage, uint32_t swapchainInitialLayout,
                                                                bool hasGuide, bool encodeSrgb) {
-    if (!m_initialized.load() || !vkCommandBuffer || !m_pipeline || !m_pipelineLayout ||
+    if (!m_initialized.load() || !vkCommandBuffer || !m_presentPipeline || !m_pipelineLayout ||
         !m_presentDescriptorsBound.load(std::memory_order_acquire) ||
         !RenderTargetManager::Get().AreVulkanResourcesCreated() ||
         !gameColorImage || !swapchainImage) {
@@ -2608,7 +2648,7 @@ bool ReconstructionPass::ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer
             m_pfnCmdDispatch = pfnCmdDispatch;
         }
     }
-    if (!pfnCmdCopyImage || !pfnCmdBlitImage || !pfnCmdBindPipeline ||
+    if (!m_presentPipeline || !pfnCmdCopyImage || !pfnCmdBlitImage || !pfnCmdBindPipeline ||
         !pfnCmdBindDescriptorSets || !pfnCmdPushConstants || !pfnCmdDispatch) {
         return false;
     }
@@ -2718,7 +2758,7 @@ bool ReconstructionPass::ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer
         kVkPipelineStageComputeShaderBit | kVkPipelineStageTransferBit | restoreGameStage,
         postXfer, postXferCount);
 
-    // Single Compute Dispatch: 12-tap EASU in 12x12 LDS + Guided Tonemap + 5-tap Display-Space RCAS in 16x16 LDS
+    // Standalone Compute Dispatch (cbr_guided_present.spv): 12-tap EASU in 12x12 LDS + Guided Tonemap + 18x18 LDS 5-tap RCAS
     if (m_presentCameraUboMapped) {
         CBRCameraUniforms camUniforms = BuildCameraUniforms();
         camUniforms.reservedPad = 1u | (hasGuide ? 2u : 0u) | (encodeSrgb ? 4u : 0u);
@@ -2729,11 +2769,11 @@ bool ReconstructionPass::ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer
     const uint32_t groupCountX = (dims.fullWidth + kWorkgroupSizeX - 1u) / kWorkgroupSizeX;
     const uint32_t groupCountY = (dims.fullHeight + kWorkgroupSizeY - 1u) / kWorkgroupSizeY;
 
-    pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipeline);
+    pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_presentPipeline);
     const void* const descriptorSets[] = { m_presentDescriptorSets[0] };
     pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipelineLayout, 0, 1, descriptorSets, 0, nullptr);
     pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
-    RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY);
+    RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY, 1u);
 
     // Barrier #3: presentOut GENERAL -> TRANSFER_SRC_OPTIMAL
     const VulkanImageTransition preFinalBlit{
@@ -2833,7 +2873,7 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
             m_pfnCmdDispatch = pfnCmdDispatch;
         }
     }
-    if (!pfnCmdCopyImage || !pfnCmdBlitImage || !pfnCmdBindPipeline ||
+    if (!m_presentPipeline || !pfnCmdCopyImage || !pfnCmdBlitImage || !pfnCmdBindPipeline ||
         !pfnCmdBindDescriptorSets || !pfnCmdPushConstants || !pfnCmdDispatch) {
         return false;
     }
@@ -3038,7 +3078,8 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     }
 
     // Stage 1: True 2-frame Sony Checkerboard Temporal Resolve (960x540 2x MSAA -> 1920x1080 historyColor[writeIdx])
-    if (!DispatchVulkan(vkCommandBuffer, frameIndex)) {
+    // Suppress Stage-1 RCAS so u_HistoryColor preserves raw reconstructed HDR for temporal feedback and Stage 2.
+    if (!DispatchVulkan(vkCommandBuffer, frameIndex, true /* suppressRcas */)) {
         return false;
     }
     RenderTargetManager::Get().SwapHistoryBuffers();
@@ -3078,7 +3119,7 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     const void* const descriptorSets[] = { activePresentSet };
     pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipelineLayout, 0, 1, descriptorSets, 0, nullptr);
     pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
-    pfnCmdDispatch(vkCommandBuffer, groupCountX, groupCountY, 1u);
+    RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY, 1u);
 
     // Barrier #3: presentOut GENERAL -> TRANSFER_SRC_OPTIMAL
     const VulkanImageTransition preFinalBlit{
@@ -3118,7 +3159,7 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
 void ReconstructionPass::DispatchVulkanTonemapPresent(void* vkCommandBuffer, uint32_t frameIndex,
                                                       uint32_t justWrittenHistoryIdx,
                                                       bool hasGuide, bool encodeSrgb) {
-    if (!m_initialized.load() || !vkCommandBuffer || !m_pipeline || !m_pipelineLayout) {
+    if (!m_initialized.load() || !vkCommandBuffer || !m_presentPipeline || !m_pipelineLayout) {
         return;
     }
     if (!m_presentDescriptorsBound.load(std::memory_order_acquire) ||
@@ -3178,11 +3219,11 @@ void ReconstructionPass::DispatchVulkanTonemapPresent(void* vkCommandBuffer, uin
     const uint32_t groupCountX = (targetW + kWorkgroupSizeX - 1u) / kWorkgroupSizeX;
     const uint32_t groupCountY = (targetH + kWorkgroupSizeY - 1u) / kWorkgroupSizeY;
 
-    pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipeline);
+    pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_presentPipeline);
     const void* const descriptorSets[] = { activeSet };
     pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipelineLayout, 0, 1, descriptorSets, 0, nullptr);
     pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
-    RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY);
+    RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY, 1u);
 }
 
 bool ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex) {

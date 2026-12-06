@@ -73,9 +73,9 @@ This mod targets Pascal-era and mid-range PC hardware—specifically the **NVIDI
 - Interception of main scene G-Buffer / forward render targets and dynamic viewport/scissor downscaling in Vulkan and DirectX 12.
 - Subpixel projection jitter injector and programmable sample locations (**Strategy A** viewport shift, **Strategy B** `VK_EXT_sample_locations`) with strict mutual exclusivity.
 - Automated camera projection matrix scanning via AOB pattern scanner with RIP-relative address calculation and SEH memory protection.
-- Compute shader-based temporal reconstruction with linearized depth disocclusion testing, unconditional variance color clipping ($\mu \pm 1.25\sigma$), and quad-based acceleration (`cbr_reconstruct_quad.comp`).
-- 6 full-fidelity diagnostic and visualization modes (Normal, Mask, Disocclusion Heatmap, Motion Vectors, Raw Quarter-Resolution, Spatial Baseline Resolve).
-- Vulkan 8-binding descriptor set layout (bindings 0–6 for images/storage, binding 7 for camera UBO), dynamic descriptor pool allocation, and pipeline barrier memory synchronization.
+- **FR-02:** Two-stage compute reconstruction: Stage 1 (`cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl`) + standalone Stage 2 Guided Present (`cbr_guided_present.comp`, seam-free `18×18` RCAS + HDR-to-SDR luminance ratio & chroma delta fusion).
+- 7 diagnostic visualization modes (`0..6` cycled live via `F9`: Normal, Mask, Disocclusion Heatmap, Motion Vectors, Raw Quarter-Resolution, Spatial Baseline Resolve, Raw Stage 1 HDR).
+- Vulkan 8-binding descriptor set layout (bindings 0–6 for images/storage, binding 7 for `CBRCameraData` UBO), `VkSpecializationInfo` `kEnableICtCp` specialization dead-stripping, dual-stage `VkQueryPool` GPU timing, and pipeline/pass scoping (`ScopeSampleRateShading`, `ShiftOnlyGeometryPasses`).
 - Texture MIP LOD bias injection (-1.0f bias) to preserve fine texture details.
 - Centralized limits and boundaries in `include/cbr/limits.h`.
 - Automated CI build pipeline distributing pre-compiled SPIR-V shaders and release binaries via GitHub Releases.
@@ -101,5 +101,5 @@ This mod targets Pascal-era and mid-range PC hardware—specifically the **NVIDI
 - **Phase 2 (Viewport Downscaling & Render Pass Interception):** **COMPLETE**.
 - **Phase 3 (Jitter Manager & Limits Centralization):** **COMPLETE**.
 - **Phase 4 (Reconstruction Compute Shaders & Variance Clipping):** **COMPLETE** (Single-pixel GLSL/HLSL and Quad-based GLSL).
-- **Phase 4.5 (Code Audit & System Hardening):** **COMPLETE** (Commit `80382d5`, 19 audit findings resolved).
-- **Phase 5 (Post-Processing & In-Engine TAA Interplay):** **ACTIVE FOCUS**.
+- **Phase 4.5 (Code Audit & System Hardening):** **COMPLETE** (`80382d5` & `c56621a` security, MSAA velocity resolve, and transfer gating).
+- **Phase 5 & Two-Stage Native-Quarter 2× MSAA (`705c8e1`):** **VULKAN COMPLETE** (`cbr_guided_present.comp` Stage 2 split, luminance+chroma composite, `ScopeSampleRateShading`, `ShiftOnlyGeometryPasses`, `F11`/`F9` telemetry & debug cycler); visual ImGui draw backend & live DX12 attachment capture open.

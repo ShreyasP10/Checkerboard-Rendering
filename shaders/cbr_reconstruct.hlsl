@@ -521,7 +521,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
 
                 for (int i = 0; i < 4; ++i) {
                     float3 sCol = cardinalColor[i];
-                    float sLin = LinearizeDepth(cardinalDepth[i]);
+                    float sLin = cardinalLinear[i];
 
                     // Relative linear-depth weighting: scale-invariant, independent of the depth convention
                     // Fast base-2 exponentiation: exp(-x) == exp2(-x * log2(e))

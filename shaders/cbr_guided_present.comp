@@ -1,0 +1,368 @@
+#version 450 core
+
+/**
+ * RDR2 Checkerboard Rendering Mod (CBR) - Stage 2 Guided Present Composite
+ * Architecture: Optimized for NVIDIA Pascal (GP104 / Wave32) & AMD Radeon Vega (GCN 5.0 / Wave64)
+ * Target: Vulkan SPIR-V (shares pipeline layout & descriptor set 0 with cbr_reconstruct.comp)
+ * Author & Co-Owner: Shreyas Pawar
+ */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// =============================================================================
+// Resource Bindings (ABI-compatible with m_pipelineLayout / m_presentDescriptorSets)
+// =============================================================================
+layout(set = 0, binding = 0) uniform sampler2D u_QuarterColorMSAA;
+layout(set = 0, binding = 1) uniform sampler2D u_QuarterDepthMSAA;
+layout(set = 0, binding = 2) uniform sampler2D u_HistoryColor; // Stage 1 reconstructed 1080p/4K HDR
+layout(set = 0, binding = 3) uniform sampler2D u_HistoryDepth;
+layout(set = 0, binding = 4) uniform sampler2D u_Velocity;     // Quarter-res graded SDR swapchain guide
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D u_OutputImage;
+layout(set = 0, binding = 6, r32f)    writeonly uniform image2D u_OutputDepth;
+
+layout(std140, set = 0, binding = 7) uniform CBRCameraData {
+    mat4  u_CurrViewProjInv;
+    mat4  u_PrevViewProj;
+    float u_SharpeningStrength;
+    uint  u_EnableCameraFallback;
+    uint  u_HasCameraMatrices;
+    uint  u_CameraReserved; // bit 0: active, bit 1: hasGuide, bit 2: encodeSrgb, bit 3: hasCbrHistory
+} cam;
+
+layout(push_constant) uniform CBRConstants {
+    vec2  u_TargetResolution;
+    vec2  u_InvTargetResolution;
+    uint  u_FrameIndex;
+    float u_DepthTolerance;
+    float u_HistoryWeight;
+    uint  u_DebugView;
+    uint  u_EnableColorClamping;
+    float u_MipLodBias;
+    uint  u_ColorSpace;
+    uint  u_EnableSpatialFallback;
+    vec2  u_JitterDelta;
+    uint  u_EnableMotionDilation;
+    float u_JitterCompensation;
+    int   u_ShiftDirection;
+    uint  u_DepthMode;
+    float u_DepthNear;
+    float u_DepthFar;
+} pc;
+
+// 12x12 quarter-res apron covering the 18x18 full-res RCAS tile:
+//   .rgb = perceptual sRGB guide (or tonemapped quarter HDR when !hasGuide)
+//   .a   = perceptual 1x HDR luma (used when !hasCbrHistory)
+shared vec4 s_easuTile[144];
+// 18x18 full-res sRGB tile with 1-texel apron for seam-free 5-tap RCAS across 16x16 workgroups
+shared vec4 s_rcasTile[324];
+
+vec3 SrgbFastToLinear(vec3 c) {
+    vec3 s = max(c, vec3(0.0));
+    vec3 lo = s / 12.92;
+    vec3 hi = s * (s * (s * 0.305306011 + 0.682171111) + 0.012522878);
+    return mix(lo, hi, greaterThan(s, vec3(0.04045)));
+}
+
+vec3 LinearToSrgbFast(vec3 c) {
+    vec3 s = clamp(c, vec3(0.0), vec3(1.0));
+    vec3 lo = s * 12.92;
+    vec3 s1 = sqrt(s);
+    vec3 s2 = sqrt(s1);
+    vec3 s3 = sqrt(s2);
+    vec3 hi = clamp(0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3, vec3(0.0), vec3(1.0));
+    return mix(lo, hi, greaterThan(s, vec3(0.0031308)));
+}
+
+vec3 FilmicLuminanceToneMap(vec3 hdr) {
+    const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
+    vec3 scaled = max(hdr, vec3(0.0));
+    float lum = max(dot(scaled, kLuma), 1e-5);
+    float mappedLum = clamp((lum * (2.51 * lum + 0.03)) / (lum * (2.43 * lum + 0.59) + 0.14), 0.0, 1.0);
+    vec3 mapped = scaled * (mappedLum / lum);
+    float peak = max(mapped.r, max(mapped.g, mapped.b));
+    if (peak > 1.0) {
+        mapped = mix(vec3(mappedLum), mapped / peak, 1.0 / peak);
+    }
+    return clamp(mapped, vec3(0.0), vec3(1.0));
+}
+
+float EasuLuma(vec3 c) {
+    return c.g * 0.5 + (c.r + c.b) * 0.25;
+}
+
+void EasuAccumSet(inout vec2 dir, inout float len, float w,
+                  float lC, float lL, float lR, float lT, float lB) {
+    float dX = lR - lL;
+    float dcX = max(abs(lR - lC), abs(lC - lL));
+    dir.x += dX * w;
+    float lenX = (dcX > 1e-5) ? clamp(abs(dX) / dcX, 0.0, 1.0) : 0.0;
+    lenX *= lenX;
+    len += lenX * lenX * w;
+
+    float dY = lB - lT;
+    float dcY = max(abs(lB - lC), abs(lC - lT));
+    dir.y += dY * w;
+    float lenY = (dcY > 1e-5) ? clamp(abs(dY) / dcY, 0.0, 1.0) : 0.0;
+    lenY *= lenY;
+    len += lenY * lenY * w;
+}
+
+void EasuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 scale, float lob, float clp, vec3 c) {
+    vec2 v = vec2(dot(off, dir), dot(off, vec2(-dir.y, dir.x))) * scale;
+    float d2 = min(dot(v, v), clp);
+    float wB = (2.0 / 5.0) * d2 - 1.0;
+    float wA = lob * d2 - 1.0;
+    float w = ((25.0 / 16.0) * wB * wB - (25.0 / 16.0 - 1.0)) * (wA * wA);
+    aC += c * w;
+    aW += w;
+}
+
+vec3 EasuFilter12(vec3 b, vec3 c, vec3 e, vec3 f, vec3 g, vec3 h,
+                  vec3 i, vec3 j, vec3 k, vec3 l, vec3 n, vec3 o, vec2 fxy) {
+    float lB = EasuLuma(b), lC = EasuLuma(c);
+    float lE = EasuLuma(e), lF = EasuLuma(f), lG = EasuLuma(g), lH = EasuLuma(h);
+    float lI = EasuLuma(i), lJ = EasuLuma(j), lK = EasuLuma(k), lL = EasuLuma(l);
+    float lN = EasuLuma(n), lO = EasuLuma(o);
+
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    EasuAccumSet(dir, len, (1.0 - fxy.x) * (1.0 - fxy.y), lF, lE, lG, lB, lJ);
+    EasuAccumSet(dir, len, fxy.x * (1.0 - fxy.y),         lG, lF, lH, lC, lK);
+    EasuAccumSet(dir, len, (1.0 - fxy.x) * fxy.y,         lJ, lI, lK, lF, lN);
+    EasuAccumSet(dir, len, fxy.x * fxy.y,                 lK, lJ, lL, lG, lO);
+
+    float dir2 = dot(dir, dir);
+    bool zro = dir2 < 1e-7;
+    dir = zro ? vec2(1.0, 0.0) : (dir * inversesqrt(dir2));
+    len = zro ? 0.0 : clamp(len * 0.5, 0.0, 1.0);
+    len *= len;
+    float stretch = 1.0 / max(abs(dir.x), abs(dir.y));
+    vec2 scale = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = mix(0.35, 0.50, len);
+    float clp = 1.0 / lob;
+
+    vec3 aC = vec3(0.0);
+    float aW = 0.0;
+    EasuTap(aC, aW, vec2( 0.0, -1.0) - fxy, dir, scale, lob, clp, b);
+    EasuTap(aC, aW, vec2( 1.0, -1.0) - fxy, dir, scale, lob, clp, c);
+    EasuTap(aC, aW, vec2(-1.0,  0.0) - fxy, dir, scale, lob, clp, e);
+    EasuTap(aC, aW, vec2( 0.0,  0.0) - fxy, dir, scale, lob, clp, f);
+    EasuTap(aC, aW, vec2( 1.0,  0.0) - fxy, dir, scale, lob, clp, g);
+    EasuTap(aC, aW, vec2( 2.0,  0.0) - fxy, dir, scale, lob, clp, h);
+    EasuTap(aC, aW, vec2(-1.0,  1.0) - fxy, dir, scale, lob, clp, i);
+    EasuTap(aC, aW, vec2( 0.0,  1.0) - fxy, dir, scale, lob, clp, j);
+    EasuTap(aC, aW, vec2( 1.0,  1.0) - fxy, dir, scale, lob, clp, k);
+    EasuTap(aC, aW, vec2( 2.0,  1.0) - fxy, dir, scale, lob, clp, l);
+    EasuTap(aC, aW, vec2( 0.0,  2.0) - fxy, dir, scale, lob, clp, n);
+    EasuTap(aC, aW, vec2( 1.0,  2.0) - fxy, dir, scale, lob, clp, o);
+
+    vec3 min4 = min(min(f, g), min(j, k));
+    vec3 max4 = max(max(f, g), max(j, k));
+    return clamp(aC / max(aW, 1e-4), min4, max4);
+}
+
+void main() {
+    ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 targetSize = ivec2(pc.u_TargetResolution);
+    bool oob = (pixelCoord.x >= targetSize.x || pixelCoord.y >= targetSize.y);
+
+    bool hasGuide      = (cam.u_CameraReserved & 2u) != 0u;
+    bool encodeSrgb    = (cam.u_CameraReserved & 4u) != 0u;
+    bool hasCbrHistory = (cam.u_CameraReserved & 8u) != 0u;
+
+    ivec2 qMax = max((targetSize >> 1) - ivec2(1), ivec2(0));
+
+    // DebugView passthrough (uniform across all threads — safe before barrier()):
+    //   1..5: Stage 1 debug views (mask, disocclusion, motion, quarter raw, spatial baseline)
+    //   6:    Raw Stage 1 full-res HDR via simple Filmic tonemap (no Stage 2 guide composite)
+    if (pc.u_DebugView != 0u && hasCbrHistory) {
+        if (!oob) {
+            vec3 dbg = max(texelFetch(u_HistoryColor, pixelCoord, 0).rgb, vec3(0.0));
+            if (any(isnan(dbg)) || any(isinf(dbg))) {
+                dbg = vec3(0.0);
+            }
+            vec3 dbgLdr = (pc.u_DebugView == 4u || pc.u_DebugView == 6u)
+                              ? FilmicLuminanceToneMap(dbg * 1.15)
+                              : clamp(dbg, vec3(0.0), vec3(1.0));
+            vec3 outDbg = encodeSrgb ? LinearToSrgbFast(dbgLdr) : dbgLdr;
+            imageStore(u_OutputImage, pixelCoord, vec4(outDbg, 1.0));
+        }
+        return;
+    }
+    if (pc.u_DebugView == 4u || pc.u_DebugView == 6u) {
+        if (!oob) {
+            ivec2 qCoord = clamp(pixelCoord >> 1, ivec2(0), qMax);
+            vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
+            if (any(isnan(hdr)) || any(isinf(hdr))) {
+                hdr = vec3(0.0);
+            }
+            vec3 mapped = FilmicLuminanceToneMap(hdr * 1.15);
+            vec3 outDbg = encodeSrgb ? LinearToSrgbFast(mapped) : mapped;
+            imageStore(u_OutputImage, pixelCoord, vec4(outDbg, 1.0));
+        }
+        return;
+    }
+
+    // 1. Cooperative 12x12 quarter-res tile preload covering the 18x18 full-res RCAS tile
+    ivec2 qEasuOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
+    uint tid = gl_LocalInvocationIndex;
+    if (tid < 144u) {
+        ivec2 qCoord = clamp(qEasuOrigin + ivec2(int(tid % 12u), int(tid / 12u)), ivec2(0), qMax);
+        if (hasGuide) {
+            vec3 gRaw = max(texelFetch(u_Velocity, qCoord, 0).rgb, vec3(0.0));
+            if (any(isnan(gRaw)) || any(isinf(gRaw))) gRaw = vec3(0.0);
+            gRaw = clamp(gRaw, vec3(0.0), vec3(1.0));
+            vec3 gSrgb = encodeSrgb ? gRaw : LinearToSrgbFast(gRaw);
+            float lumH = 0.0;
+            if (!hasCbrHistory) {
+                vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
+                if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
+                float yH = max(dot(hdr, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+                lumH = sqrt(clamp(yH / (1.0 + yH), 0.0, 1.0));
+            }
+            s_easuTile[tid] = vec4(gSrgb, lumH);
+        } else {
+            vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
+            if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
+            s_easuTile[tid] = vec4(LinearToSrgbFast(FilmicLuminanceToneMap(hdr * 1.15)), 0.0);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // 2. Populate 18x18 RCAS tile (256 threads fill 324 slots: 256 + 68)
+    const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
+    ivec2 rcasOrigin = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(1);
+    ivec2 maxP = max(targetSize - ivec2(1), ivec2(0));
+    vec2 minUv = 0.5 * pc.u_InvTargetResolution;
+    vec2 maxUv = vec2(1.0) - minUv;
+    vec2 dUv = pc.u_InvTargetResolution * 0.65;
+
+    for (uint k = tid; k < 324u; k += 256u) {
+        ivec2 local = ivec2(int(k % 18u), int(k / 18u));
+        ivec2 p = clamp(rcasOrigin + local, ivec2(0), maxP);
+
+        vec2 pp = (vec2(p) + 0.5) * 0.5 - 0.5;
+        vec2 fpF = floor(pp);
+        vec2 fxy = pp - fpF;
+        ivec2 baseOff = ivec2(fpF) - qEasuOrigin;
+        int i0 = clamp(baseOff.y, 1, 9) * 12 + clamp(baseOff.x, 1, 9);
+
+        vec3 b = s_easuTile[uint(i0 - 12)].rgb;
+        vec3 c = s_easuTile[uint(i0 - 11)].rgb;
+        vec3 e = s_easuTile[uint(i0 -  1)].rgb;
+        vec3 f = s_easuTile[uint(i0     )].rgb;
+        vec3 g = s_easuTile[uint(i0 +  1)].rgb;
+        vec3 h = s_easuTile[uint(i0 +  2)].rgb;
+        vec3 i = s_easuTile[uint(i0 + 11)].rgb;
+        vec3 j = s_easuTile[uint(i0 + 12)].rgb;
+        vec3 k1 = s_easuTile[uint(i0 + 13)].rgb;
+        vec3 l = s_easuTile[uint(i0 + 14)].rgb;
+        vec3 n = s_easuTile[uint(i0 + 24)].rgb;
+        vec3 o = s_easuTile[uint(i0 + 25)].rgb;
+
+        vec3 easuSrgb = clamp(EasuFilter12(b, c, e, f, g, h, i, j, k1, l, n, o, fxy), vec3(0.0), vec3(1.0));
+        vec3 tileSrgb = easuSrgb;
+
+        if (hasGuide) {
+            if (hasCbrHistory) {
+                // Full-res Stage 1 HDR (1080p/4K) fused onto graded 540p guide via bandwidth-matched
+                // HDR-to-SDR luminance ratio + high-frequency chroma delta (eliminates 540p blur & Laplacian halos).
+                vec3 hC = max(texelFetch(u_HistoryColor, p, 0).rgb, vec3(0.0));
+                if (!any(isnan(hC)) && !any(isinf(hC))) {
+                    vec2 pUv = (vec2(p) + 0.5) * pc.u_InvTargetResolution;
+                    vec3 hLow = 0.25 * (
+                        max(textureLod(u_HistoryColor, clamp(pUv + vec2(-dUv.x, -dUv.y), minUv, maxUv), 0.0).rgb, vec3(0.0)) +
+                        max(textureLod(u_HistoryColor, clamp(pUv + vec2( dUv.x, -dUv.y), minUv, maxUv), 0.0).rgb, vec3(0.0)) +
+                        max(textureLod(u_HistoryColor, clamp(pUv + vec2(-dUv.x,  dUv.y), minUv, maxUv), 0.0).rgb, vec3(0.0)) +
+                        max(textureLod(u_HistoryColor, clamp(pUv + vec2( dUv.x,  dUv.y), minUv, maxUv), 0.0).rgb, vec3(0.0))
+                    );
+                    if (!any(isnan(hLow)) && !any(isinf(hLow))) {
+                        vec3 toneH = sqrt(clamp(hC   / (vec3(1.0) + hC),   vec3(0.0), vec3(1.0)));
+                        vec3 toneL = sqrt(clamp(hLow / (vec3(1.0) + hLow), vec3(0.0), vec3(1.0)));
+                        float lumH = dot(toneH, kLuma);
+                        float lumL = dot(toneL, kLuma);
+                        float curL = max(dot(easuSrgb, kLuma), 1e-4);
+
+                        float rawRatio = clamp(lumH / max(lumL, 0.015), 0.45, 2.25);
+                        float veilMismatch = max(curL - lumL, 0.0);
+                        float veilWeight = 1.0 - 0.55 * smoothstep(0.22, 0.58, veilMismatch);
+                        float highlightKnee = 1.0 - 0.45 * smoothstep(0.75, 0.98, curL);
+                        float ratio = 1.0 + (rawRatio - 1.0) * veilWeight * mix(0.65, 1.0, highlightKnee);
+
+                        float guidedL = clamp(curL * ratio, 0.0, 1.0);
+                        vec3 chromaDelta = (toneH - vec3(lumH)) - (toneL - vec3(lumL));
+                        float chromaFade = 0.55 * veilWeight * smoothstep(0.01, 0.08, curL);
+                        vec3 guidedSrgb = easuSrgb * (guidedL / curL) + chromaDelta * chromaFade;
+                        guidedSrgb = max(guidedSrgb, vec3(0.0));
+                        float adjL = max(dot(guidedSrgb, kLuma), 1e-4);
+                        guidedSrgb *= guidedL / adjL;
+                        tileSrgb = clamp(guidedSrgb, vec3(0.0), vec3(1.0));
+                    }
+                }
+            } else {
+                // 1x spatial mode without Stage 1 CBR history: quarter-res HDR Laplacian detail guidance
+                float hB = s_easuTile[uint(i0 - 12)].a;
+                float hC = s_easuTile[uint(i0 - 11)].a;
+                float hE = s_easuTile[uint(i0 -  1)].a;
+                float hF = s_easuTile[uint(i0     )].a;
+                float hG = s_easuTile[uint(i0 +  1)].a;
+                float hH = s_easuTile[uint(i0 +  2)].a;
+                float hI = s_easuTile[uint(i0 + 11)].a;
+                float hJ = s_easuTile[uint(i0 + 12)].a;
+                float hK = s_easuTile[uint(i0 + 13)].a;
+                float hL = s_easuTile[uint(i0 + 14)].a;
+                float hN = s_easuTile[uint(i0 + 24)].a;
+                float hO = s_easuTile[uint(i0 + 25)].a;
+                float lapF = hF - 0.25 * (hB + hE + hG + hJ);
+                float lapG = hG - 0.25 * (hC + hF + hH + hK);
+                float lapJ = hJ - 0.25 * (hF + hI + hK + hN);
+                float lapK = hK - 0.25 * (hG + hJ + hL + hO);
+                float gLumRange = dot(max(max(f, g), max(j, k1)) - min(min(f, g), min(j, k1)), kLuma);
+                float fogMismatch = max(dot(f, kLuma) - hF, 0.0);
+                float fogGate = (1.0 - smoothstep(0.18, 0.42, fogMismatch)) * smoothstep(0.004, 0.035, gLumRange + 0.012);
+                float detail = clamp(mix(mix(lapF, lapG, fxy.x), mix(lapJ, lapK, fxy.x), fxy.y) * 1.35 * fogGate, -0.15, 0.15);
+                float curL = max(dot(easuSrgb, kLuma), 1e-4);
+                float scaleL = clamp((curL + detail) / curL, 0.55, 1.75);
+                float shadowMix = 0.12 * (1.0 - smoothstep(0.02, 0.16, curL));
+                tileSrgb = clamp(mix(easuSrgb * scaleL, easuSrgb + vec3(detail), shadowMix), vec3(0.0), vec3(1.0));
+            }
+        }
+        s_rcasTile[k] = vec4(tileSrgb, 1.0);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (oob) {
+        return;
+    }
+
+    // 3. Seam-free 5-tap display-space RCAS using the 1-texel apron inside s_rcasTile[18x18]
+    int lx = int(gl_LocalInvocationID.x) + 1;
+    int ly = int(gl_LocalInvocationID.y) + 1;
+    mediump vec3 outSrgb = s_rcasTile[uint(ly * 18 + lx)].rgb;
+    if (cam.u_SharpeningStrength > 0.0 && pc.u_DebugView == 0u) {
+        mediump vec3 rn = s_rcasTile[uint((ly - 1) * 18 + lx)].rgb;
+        mediump vec3 rs = s_rcasTile[uint((ly + 1) * 18 + lx)].rgb;
+        mediump vec3 rw = s_rcasTile[uint(ly * 18 + (lx - 1))].rgb;
+        mediump vec3 re = s_rcasTile[uint(ly * 18 + (lx + 1))].rgb;
+        mediump vec3 mn4 = min(min(rn, rs), min(rw, re));
+        mediump vec3 mx4 = max(max(rn, rs), max(rw, re));
+        mediump vec3 mn5 = min(mn4, outSrgb);
+        mediump vec3 mx5 = max(mx4, outSrgb);
+        mediump vec3 headroom = min(max(mn5, vec3(0.0)), max(vec3(1.0) - mx5, vec3(0.0)));
+        mediump vec3 amp = sqrt(clamp(min(headroom, max(mx5 - mn5, vec3(0.0))) / max(mx5, vec3(1e-5)),
+                                      vec3(0.0), vec3(1.0)));
+        mediump float w = max(-0.1875 * clamp(cam.u_SharpeningStrength, 0.0, 1.0) * min(amp.r, min(amp.g, amp.b)), -0.1875);
+        mediump vec3 sharp = clamp((outSrgb + w * (rn + rs + rw + re)) / max(1.0 + 4.0 * w, 1e-4), vec3(0.0), vec3(1.0));
+        if (!any(isnan(vec3(sharp))) && !any(isinf(vec3(sharp)))) {
+            outSrgb = sharp;
+        }
+    }
+
+    vec3 outCol = encodeSrgb ? outSrgb : SrgbFastToLinear(outSrgb);
+    if (any(isnan(outCol)) || any(isinf(outCol))) {
+        outCol = vec3(0.0);
+    }
+    imageStore(u_OutputImage, pixelCoord, vec4(outCol, 1.0));
+}

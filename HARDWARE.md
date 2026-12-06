@@ -115,9 +115,9 @@ The central reason unmodified RDR2 struggles on integrated GPUs is **pixel shadi
 
 By installing the **CBR Mod**, the primary scene viewport is scaled down by $50\%$ on each axis (rendering only **$25\%$ of the total pixels**), while our Vulkan compute reconstruction shader (`cbr_reconstruct_1x.spv`) temporally synthesizes the missing samples using motion-compensated history buffers.
 
-### 4.1 Side-by-Side Benchmark Matrix
+### 4.1 Side-by-Side Benchmark Matrix (*Historical Pre-Live `1×` Estimates*)
 
-*All tests executed in Red Dead Redemption 2 Build v1491 on ASUS VivoBook 16X M1603QA (Ryzen 5 5600H, Vega 7 @ 1800 MHz, 16 GB DDR4-3200 Dual-Channel, Windows 11, Vulkan API, Texture Quality: High, Anisotropic Filtering: 4×, All Other Graphics Settings: Low/Off).*
+*Historical theoretical comparison against native rendering on ASUS VivoBook 16X M1603QA (Ryzen 5 5600H, Vega 7, 16 GB DDR4-3200, Vulkan API, High textures, Low/Off post effects). For observed live `v1491` `2× MSAA` Vega 7 telemetry (where `c56621a` showed ~14–16 FPS / 6.26–10.01 ms Stage 1 prior to `705c8e1`'s Stage 2 shader split, `kEnableICtCp` specialization dead-stripping, and `ScopeSampleRateShading`), see `cbr.log` & `docs/AMD_VEGA_OPTIMIZATION.md`.*
 
 ```
 +------------------------------------+----------------+----------------+----------------+----------------+
@@ -174,13 +174,13 @@ Our newly implemented `msaaSamples = 1` setting and companion compute shader `cb
 
 Because the ASUS VivoBook 16X has a default dedicated UMA allocation of **512 MB** (`AdapterRAM = 536,870,912`), buffer sizing is vital. The table below illustrates why running the default 4K configuration caused performance regression, and how the 720p/1080p single-sample modes resolve it:
 
-| Configuration Profile | Quarter Color | Quarter Depth | History Color (A+B) | History Depth (A+B) | Output Target (Item M-06) | Total CBR VRAM Footprint | Impact on 512 MB UMA Carve-out |
+| Configuration Profile | Quarter Color | Quarter Depth | History Color (A+B) | History Depth (A+B) | Stage-2 Guide+Present (1× Mode) | Total Tracked CBR Footprint | Impact on 512 MB UMA Carve-out |
 |---|---|---|---|---|---|---|---|
-| **4K Target (2× MSAA - Default)** | 33.18 MB | 16.59 MB | 132.71 MB | 66.36 MB | 0.00 MB | **248.83 MB (237.30 MiB)** | **Consumes 46.3% of VRAM** |
-| **1080p Target (2× MSAA)** | 8.29 MB | 4.15 MB | 33.18 MB | 16.59 MB | 0.00 MB | **62.21 MB (59.33 MiB)** | Consumes 11.6% of VRAM |
-| **1080p Target (1× Single-Sample)**| 4.15 MB | 2.07 MB | 33.18 MB | 16.59 MB | 0.00 MB | **55.99 MB (53.40 MiB)** | **Consumes only 10.4% of VRAM** |
-| **720p Target (2× MSAA)** | 3.69 MB | 1.84 MB | 14.75 MB | 7.37 MB | 0.00 MB | **27.65 MB (26.37 MiB)** | Consumes 5.2% of VRAM |
-| **720p Target (1× Single-Sample)** | 1.84 MB | 0.92 MB | 14.75 MB | 7.37 MB | 0.00 MB | **24.88 MB (23.73 MiB)** | **Consumes only 4.6% of VRAM** |
+| **4K Target (2× MSAA - Default)** | 33.18 MB | 16.59 MB | 132.71 MB | 66.36 MB | 0.00 MB *(core)* | **248.83 MB (237.30 MiB)** | **Consumes 46.3% of VRAM** |
+| **1080p Target (2× MSAA)** | 8.29 MB | 4.15 MB | 33.18 MB | 16.59 MB | *(allocates on composite)* | **62.21 MB (59.33 MiB)** | Consumes 11.6% of VRAM |
+| **1080p Target (1× Single-Sample)**| 4.15 MB | 2.07 MB | 33.18 MB | 16.59 MB | 20.74 MB *(M-NEW-10)* | **76.72 MB (73.17 MiB)** | **Consumes ~14.3% of VRAM** |
+| **720p Target (2× MSAA)** | 3.69 MB | 1.84 MB | 14.75 MB | 7.37 MB | *(allocates on composite)* | **27.65 MB (26.37 MiB)** | Consumes 5.2% of VRAM |
+| **720p Target (1× Single-Sample)** | 1.84 MB | 0.92 MB | 14.75 MB | 7.37 MB | 9.22 MB *(M-NEW-10)* | **34.10 MB (32.52 MiB)** | **Consumes ~6.4% of VRAM** |
 
 ---
 
@@ -232,45 +232,48 @@ By default, the ASUS BIOS allocates only 512 MB to `AdapterRAM`. This forces RDR
 
 Depending on whether you prioritize **maximum frame rates (60 FPS)** or **crisp visual fidelity (1080p)**, choose one of the two profiles below and save it to `cbr.ini` in your RDR2 root game directory (where `RDR2.exe` is located):
 
-#### Profile A: High Performance (Smooth 45–60 FPS @ 720p Native HUD) — *RECOMMENDED*
+#### Profile A: High Performance (720p `1×` Spatial Mode) — *Fastest Spatial Fallback*
 ```ini
 [General]
 Enabled = true
 TargetWidth = 1280
 TargetHeight = 720
-MsaaSamples = 1                  ; Single-Sample APU Mode (zero MSAA overhead)
+MsaaSamples = 1                  ; 1x Single-Sample spatial EASU+RCAS fallback (no checkerboard recon)
 PreferredApi = Vulkan            ; Vulkan has direct GCN hardware access & lower CPU overhead
-MipLodBias = -0.50               ; Sharpens textures to compensate for 360p geometry
+MipLodBias = -1.0                ; Restores sharp sampling on repeating anisotropic textures
 
 [Reconstruction]
 DepthTolerance = 0.012
-EnableColorClamping = true       ; Prevents edge ghosting behind moving horses and Arthur
-ColorSpace = YCoCg               ; Lowest ALU cost on Vega 7
-HistoryWeight = 0.88             ; Balances temporal stability with responsive camera turns
-EnableSpatialFallback = true     ; Cardinal 4-tap filter fills disoccluded disocclusions
-EnableMotionDilation = false     ; CRITICAL FOR VEGA: Disables 9-tap depth dilation (ASO Mode)
+EnableColorClamping = true
+ColorSpace = YCoCg               ; Lowest ALU cost (kEnableICtCp=0 dead-strips ICtCp transforms)
+HistoryWeight = 0.90
+EnableSpatialFallback = true
+EnableMotionDilation = false     ; Minimizes memory traffic when testing 1x mode
 
 [Jitter]
 JitterPattern = Checkerboard
 JitterScale = 1.0
-JitterCompensation = 1
+JitterCompensation = 0.0         ; Keep 0.0 (whole-pixel shift is absorbed by MapPixelToSample)
+SamplingStrategy = StrategyA
+ScopeSampleRateShading = true
+ShiftOnlyGeometryPasses = true
 
 [Debug]
 ShowOverlay = false
-DebugView = 0
+DebugView = 0                    ; Cycle 0..6 live via F9 (F11/Insert toggles Telemetry OSD)
 LogToFile = true
 LogLevel = Info
 ```
 
-#### Profile B: Balanced Quality (Crisp 30–45 FPS @ 1080p Native HUD)
+#### Profile B: Sony 2× MSAA Checkerboard (1080p Native-Quarter CBR)
 ```ini
 [General]
 Enabled = true
 TargetWidth = 1920
 TargetHeight = 1080
-MsaaSamples = 1                  ; Single-Sample APU Mode
+MsaaSamples = 2                  ; True 2x MSAA CBR (use RDR2 Resolution Scale=1/2, MSAA=2x, TAA=Off)
 PreferredApi = Vulkan
-MipLodBias = -0.50
+MipLodBias = -1.0
 
 [Reconstruction]
 DepthTolerance = 0.010
@@ -278,12 +281,16 @@ EnableColorClamping = true
 ColorSpace = YCoCg
 HistoryWeight = 0.90
 EnableSpatialFallback = true
-EnableMotionDilation = false
+EnableMotionDilation = true      ; Reuses Step-1 cardinalLinear depths on reconstructed pixels
+SharpeningStrength = 0.0         ; Stage 2 18x18 RCAS when > 0.0
 
 [Jitter]
 JitterPattern = Checkerboard
 JitterScale = 1.0
-JitterCompensation = 1
+JitterCompensation = 0.0         ; Must stay 0.0
+SamplingStrategy = StrategyA     ; StrategyB auto-falls back if VK_EXT_sample_locations unsupported
+ScopeSampleRateShading = true
+ShiftOnlyGeometryPasses = true
 
 [Debug]
 ShowOverlay = false
@@ -301,30 +308,10 @@ Open RDR2's in-game **Settings $\rightarrow$ Graphics** (or edit `Documents\Rock
 * **Advanced Graphics:** Unlocked
 * **Graphics API:** **Vulkan** (*Crucial: Do not use DirectX 12; Vulkan provides better frame pacing on AMD APUs*)
 * **Async Compute (`asyncComputeEnabled` in `system.xml`):** **False** (*Crucial: Prevents cross-queue family hazards on shared scene attachments*)
-* **Resolution:** Set to match your `cbr.ini` `TargetWidth` and `TargetHeight` (`1280x720` or `1920x1080`)
-* **Refresh Rate:** 60 Hz
-* **V-Sync:** Off (use AMD FreeSync if external monitor supports it)
-* **Triple Buffering:** Off
-* **Texture Quality:** **High** (*Vega 7 handles High textures easily when UMA is set to 2 GB; High textures dramatically improve visual fidelity*)
-* **Anisotropic Filtering:** **4×** or **8×** (Minimal performance impact on Vega)
-* **Lighting Quality:** **Low**
-* **Global Illumination Quality:** **Low**
-* **Shadow Quality:** **Low**
-* **Far Shadow Quality:** **Low**
-* **Screen Space Ambient Occlusion (SSAO):** **Low** or **Medium**
-* **Reflection Quality:** **Low**
-* **Mirror Quality:** **Low**
-* **Water Quality:** **Low**
-* **Volumetrics Quality:** **Low** (*Volumetrics are the heaviest pass in RDR2*)
-* **Particle Quality:** **Low**
-* **Tessellation Quality:** **Low**
-* **TAA (Temporal Anti-Aliasing):** **Medium** (*Essential for RDR2 vegetation and hair reconstruction*)
-* **FXAA:** Off
-* **MSAA:** **Off** (*Crucial: Must match `MsaaSamples = 1` in `cbr.ini`*)
-* **Tree Quality:** **Low**
-* **Parallax Occlusion Mapping Quality:** **Low**
-* **Decal Quality:** **Medium**
-* **Fur Quality:** **Medium**
+* **Resolution:** Match `cbr.ini` `TargetWidth` × `TargetHeight` (`1920x1080` or `1280x720`)
+* **Resolution Scale:** **1/2 (`0.500×`)** when running Native-Quarter `2×` MSAA CBR (`960×540 -> 1080p`)
+* **TAA / FXAA / FSR 2.0:** **Off** for true `2×` MSAA CBR (prevents RAGE TAA from pre-blurring sub-pixel checkerboard geometry before Stage 1); for `MsaaSamples = 1` spatial fallback only, TAA can optionally smooth foliage
+* **MSAA:** **2×** (`<msaa value="1" />` in `system.xml`) for `MsaaSamples = 2` CBR, or **Off** (`<msaa value="0" />`) for `MsaaSamples = 1` spatial fallback
 
 ---
 
@@ -346,11 +333,9 @@ In the AMD Software: Adrenalin Edition control panel, configure the following se
 2. **Base Game Experience:**  
    Running vanilla RDR2 at native 1080p yields an unplayable **14–20 FPS**. Dropping to native 720p achieves an average of **~30 FPS** in wilderness areas, but suffers severe frame drops down to **16–22 FPS** in Valentine and Saint Denis, with noticeable blurriness.
 
-3. **CBR Mod Experience (The Game Changer):**  
-   With the **CBR Mod configured in Single-Sample APU Mode (`msaaSamples = 1`)**:
-   * **At 720p CBR:** Frame rates jump to **~53 FPS average** in the wilderness and **~44 FPS** in towns, delivering a silky-smooth, console-grade experience on an ultra-thin laptop.
-   * **At 1080p CBR:** Frame rates reach **~39 FPS average** in the wilderness and **~34 FPS** in towns, maintaining sharp 1080p UI text and HUD elements while reducing fragment shading by 75%.
-   * **Bandwidth & Memory:** The CBR buffers consume only **32.26 MB** (at 720p) and **72.58 MB** (at 1080p), effortlessly accommodating the laptop's UMA constraints.
+3. **CBR Mod Architecture & VRAM Summary:**
+   * With **`MsaaSamples = 2` (Native-Quarter Sony CBR):** Core CBR targets use **59.33 MiB (`62.21 MB`)** at `1080p` (`237.30 MiB / 248.83 MB` at `4K`) plus Stage 2 `swapchainGuide`/`presentOut` when compositing, with standalone `cbr_guided_present.comp` (`18×18` RCAS), `kEnableICtCp` specialization dead-stripping, `ScopeSampleRateShading`, and `ShiftOnlyGeometryPasses`.
+   * With **`MsaaSamples = 1` (Single-Sample Spatial Mode):** Tracked footprint is **32.52 MiB (`34.10 MB`)** at `720p` and **73.17 MiB (`76.72 MB`)** at `1080p` (including `M-NEW-10` `swapchainGuide`/`presentOut`). Live `v1491` benchmarks with `705c8e1` optimizations can be recorded via **`F11`** (Stage 1 + Stage 2 GPU durations) and **`F9`** (`DebugView 0..6`).
 
 ---
 

@@ -28,12 +28,15 @@ jobs:
           glslangValidator -V shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct.spv
           glslangValidator -V -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_1x.spv
           glslangValidator -V shaders/cbr_reconstruct_quad.comp -o shaders/spv/cbr_reconstruct_quad.spv
+          glslangValidator -V shaders/cbr_guided_present.comp -o shaders/spv/cbr_guided_present.spv
           glslangValidator -V shaders/cbr_resolve_simple.comp -o shaders/spv/cbr_resolve_simple.spv
           # glslang's HLSL front-end is a syntax/semantics gate that runs everywhere.
           glslangValidator -D -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_hlsl.spv
+          glslangValidator -D -DCBR_SINGLE_SAMPLE=1 -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_1x_hlsl.spv
           # The production HLSL compiler (dxc) is used when installed. Never swallow its failures.
           if command -v dxc >/dev/null 2>&1; then
             dxc -T cs_6_0 -E CSMain shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct.dxil
+            dxc -T cs_6_0 -E CSMain -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct_1x.dxil
           else
             echo "::warning::dxc not installed on this runner; HLSL verified with the glslang front-end only"
           fi
@@ -48,7 +51,9 @@ jobs:
           name: compiled-spirv
           path: shaders/spv/
       - name: Verify shader mapping equivalence
-        run: python3 tests/check_shader_mapping.py
+        run: |
+          python3 tests/check_shader_mapping.py
+          python3 scripts/audit_verify.py
 
   windows-syntax-check:
     runs-on: ubuntu-latest
@@ -66,7 +71,7 @@ jobs:
           done
 
   windows-release:
-    needs: [tests-and-shaders]
+    needs: [tests-and-shaders, windows-syntax-check]
     runs-on: windows-latest
     permissions:
       contents: write # needed only here to publish GitHub Releases
@@ -99,15 +104,17 @@ jobs:
             "1. Ensure you have an ASI Loader installed:",
             "   Place 'dinput8.dll' (from ScriptHookRDR2 or an ASI Loader) into your",
             "   main Red Dead Redemption 2 folder (where RDR2.exe is located).",
-            "2. Copy 'rdr2-cbr.asi' and 'cbr.ini' into the main RDR2 folder:",
+            "2. Copy 'rdr2-cbr.asi', 'cbr.ini', and the 'shaders/' folder into the main RDR2 folder:",
             "   Red Dead Redemption 2/",
             "   ├── RDR2.exe",
             "   ├── dinput8.dll",
             "   ├── rdr2-cbr.asi",
-            "   └── cbr.ini",
+            "   ├── cbr.ini",
+            "   └── shaders/",
             "3. (Optional) Adjust display resolution in cbr.ini (default 3840x2160 for 4K).",
             "4. Launch Red Dead Redemption 2 in Story Mode (Single Player).",
             "   Check 'cbr.log' in the game folder to verify mod initialization.",
+            "   In-game hotkeys: F11 / Insert toggles Telemetry OSD, F9 cycles DebugView (0..6).",
             "",
             "NOTE: Do NOT launch Red Dead Online with modified game files or ASI loaders.",
             "================================================================================"

@@ -48,6 +48,7 @@ This document contains the complete, unabridged source code, shaders, configurat
 4. [GPU Compute Shaders (`shaders/`)](#sec-shaders)
    - [`shaders/cbr_reconstruct.comp`](#shaderscbrreconstructcomp)
    - [`shaders/cbr_reconstruct_quad.comp`](#shaderscbrreconstructquadcomp)
+   - [`shaders/cbr_guided_present.comp`](#shaderscbrguidedpresentcomp)
    - [`shaders/cbr_reconstruct.hlsl`](#shaderscbrreconstructhlsl)
    - [`shaders/cbr_resolve_simple.comp`](#shaderscbrresolvesimplecomp)
 5. [Tests, Scripts & CI](#sec-tests)
@@ -192,6 +193,7 @@ set(CBR_SOURCES
 set(CBR_SHADERS
     ${CBR_SHADER_DIR}/cbr_reconstruct.comp
     ${CBR_SHADER_DIR}/cbr_reconstruct_quad.comp
+    ${CBR_SHADER_DIR}/cbr_guided_present.comp
     ${CBR_SHADER_DIR}/cbr_reconstruct.hlsl
     ${CBR_SHADER_DIR}/cbr_resolve_simple.comp
 )
@@ -272,7 +274,7 @@ set(CBR_SHADER_OUT_DIR "$<TARGET_FILE_DIR:rdr2-cbr>/shaders")
 set(CBR_COMPILED_SHADERS "")
 
 if(CBR_GLSLANG)
-    foreach(shader cbr_reconstruct cbr_reconstruct_quad cbr_resolve_simple)
+    foreach(shader cbr_reconstruct cbr_reconstruct_quad cbr_guided_present cbr_resolve_simple)
         add_custom_command(
             OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/${shader}.spv
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
@@ -438,7 +440,7 @@ DepthTolerance = 0.010
 ; Enable 3x3 color neighborhood clamping to prevent ghosting on dynamic objects
 EnableColorClamping = true
 
-; Color space for neighborhood clamping: YCoCg (recommended) or RGB
+; Color space for neighborhood clamping: YCoCg (recommended), RGB, or ICtCp (HDR10)
 ColorSpace = YCoCg
 
 ; Temporal history blend weight for valid reprojected samples (0.0 to 1.0)
@@ -497,6 +499,14 @@ EnableProjectionJitterWrite = false
 ; Default: 0 (automatic heuristic detection). Set to hex/decimal handle from RenderDoc capture if needed.
 ForcedSceneRenderPassHandle = 0
 
+; Scope forced 2x MSAA per-sample shading strictly to geometry/MRT/alpha-to-coverage pipelines
+; (keeps single-target deferred fullscreen lighting at 1x shader invocations on Vega/APUs). Default: true
+ScopeSampleRateShading = true
+
+; Exclude non-geometry fullscreen quad passes (<= 2 draws, single color attachment) from Strategy A +0.5px viewport shift.
+; Prevents horizontal 1px edge clipping and UV drift on deferred post-FX passes. Default: true
+ShiftOnlyGeometryPasses = true
+
 ; Sampling Strategy: StrategyA (ViewportShift) or StrategyB (ProgrammableSampleLocations)
 ; - StrategyA: Shorter pass jitter via 0.5px horizontal viewport offset on odd frames.
 ; - StrategyB: Hardware programmable 2x MSAA sample locations (VK_EXT_sample_locations)
@@ -505,16 +515,17 @@ ForcedSceneRenderPassHandle = 0
 SamplingStrategy = StrategyA
 
 [Debug]
-; Show in-game ImGui overlay (Toggle key: F11 or Insert)
+; Show in-game Telemetry OSD overlay (Toggle key: F11 or Insert; DebugView cycler: F9)
 ShowOverlay = false
 
-; Debug visualization mode:
+; Debug visualization mode (cycle live in-game with F9):
 ; 0 = Normal CBR Output
 ; 1 = Checkerboard Subpixel Mask (visualize active vs reconstructed pixels)
 ; 2 = Disocclusion Heatmap (Green = Temporal History, Red = Spatial Fallback)
 ; 3 = Motion Vector Field
 ; 4 = Quarter-Resolution Raw Unresolved Buffer
 ; 5 = Naive Spatial Baseline Resolve (A/B comparison against temporal CBR)
+; 6 = Raw Stage 1 HDR Reconstruction (simple Filmic tonemap, bypasses Stage 2 guide)
 DebugView = 0
 
 ; Log diagnostic messages to cbr.log
@@ -564,12 +575,16 @@ cbr.log
 cbr_debug.txt
 imgui.ini
 *.bak
+SYSTEM_AND_GAME_STATS.md
 
-# Temporary / OS
+# Temporary / OS / Local artifacts
 .DS_Store
 Thumbs.db
 temp/
 tmp/
+CODEBASE_CORE.md
+*.mp4
+vendor/minhook/build/
 ```
 
 <a id="gitattributes"></a>
@@ -742,10 +757,21 @@ public:
         return m_lastDispatchedFrame.load(std::memory_order_acquire) ==
                m_frameIndex.load(std::memory_order_acquire);
     }
+    bool TryClaimFrameDispatch() {
+        const uint32_t cur = m_frameIndex.load(std::memory_order_acquire);
+        return m_lastDispatchedFrame.exchange(cur, std::memory_order_acq_rel) != cur;
+    }
 
     // Performance metrics
     float GetLastReconstructionDurationMs() const { return m_lastReconDurationMs.load(); }
+    float GetLastStage1DurationMs() const { return m_lastStage1DurationMs.load(std::memory_order_acquire); }
+    float GetLastStage2DurationMs() const { return m_lastStage2DurationMs.load(std::memory_order_acquire); }
     void  SetLastReconstructionDurationMs(float durationMs) { m_lastReconDurationMs.store(durationMs); }
+    void  SetLastStageDurationsMs(float stage1Ms, float stage2Ms) {
+        m_lastStage1DurationMs.store(stage1Ms, std::memory_order_release);
+        m_lastStage2DurationMs.store(stage2Ms, std::memory_order_release);
+        m_lastReconDurationMs.store(stage1Ms + stage2Ms, std::memory_order_release);
+    }
 
     CBRConfig GetCachedFrameConfig() const {
         std::lock_guard<std::mutex> lock(m_frameConfigMutex);
@@ -769,8 +795,13 @@ private:
     std::atomic<uint32_t>      m_lastDispatchedFrame{ kNoFrame };
     // PreferredApi = Auto and no runtime was loaded yet: re-detect on each hook attempt
     std::atomic<bool>          m_apiPending{ false };
+    std::atomic<uint32_t>      m_pollAttempt{ 0 };
+    std::atomic<bool>          m_startupAntiCheatChecked{ false };
+    std::atomic<bool>          m_antiCheatBlocked{ false };
     std::atomic<void*>         m_activeCandidateCmdBuffer{ nullptr };
     std::atomic<float>         m_lastReconDurationMs{ 0.0f };
+    std::atomic<float>         m_lastStage1DurationMs{ 0.0f };
+    std::atomic<float>         m_lastStage2DurationMs{ 0.0f };
     std::atomic<GraphicsApi>   m_activeApi{ GraphicsApi::Vulkan };
     std::filesystem::path      m_moduleDirectory;
     mutable std::mutex         m_frameConfigMutex;
@@ -954,7 +985,8 @@ enum class DebugViewMode : uint32_t {
     DisocclusionHeatmap = 2,
     MotionVectors = 3,
     QuarterResRaw = 4,
-    SpatialUpscaleBaseline = 5
+    SpatialUpscaleBaseline = 5,
+    RawStage1Hdr = 6
 };
 
 struct CBRConfig {
@@ -1006,10 +1038,12 @@ struct CBRConfig {
     uint64_t      forcedSceneRenderPassHandle{ 0 }; // 0 = auto-detect; nonzero = force exact VkRenderPass handle (Item H-03)
     bool          cameraMatrixVerified{ false }; // false = untrusted; true = verified ViewProj matrix (Item H-05)
     bool          enableProjectionJitterWrite{ false }; // false = safe viewport shift only; true = opt-in game memory writes (Item H-06)
+    bool          scopeSampleRateShading{ true }; // Scope 2x forced sample shading to geometry/MRT/A2C pipelines (skip fullscreen deferred lighting)
+    bool          shiftOnlyGeometryPasses{ true }; // Exclude single-target <=2-draw fullscreen passes from Strategy A viewport shift
 
     // Debug
     bool        showOverlay{ false };
-    uint32_t    debugView{ 0 }; // 0=Normal, 1=Mask, 2=Disocclusion, 3=Motion, 4=Raw, 5=SpatialUpscaleBaseline
+    uint32_t    debugView{ 0 }; // 0=Normal, 1=Mask, 2=Disocclusion, 3=Motion, 4=Raw, 5=SpatialUpscaleBaseline, 6=RawStage1Hdr
     bool        logToFile{ true };
     std::string logLevel{ "Info" };
 };
@@ -1475,6 +1509,7 @@ public:
 #pragma once
 
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -1530,9 +1565,33 @@ public:
     bool InitializeDX12(void* d3d12Device);
     void Shutdown();
 
-    // Dispatch compute shader
-    void DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex);
-    void DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
+    using RawVkDeviceProcFn = void* (*)(void* device, const char* name);
+    void SetRawVulkanDeviceProcResolver(RawVkDeviceProcFn fn) {
+        m_rawVkDeviceProcFn.store(fn, std::memory_order_release);
+    }
+
+    // Dispatch compute shader (returns true only when work was actually submitted)
+    bool DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex, bool suppressRcas = false);
+    void DispatchVulkanTonemapPresent(void* vkCommandBuffer, uint32_t frameIndex,
+                                      uint32_t justWrittenHistoryIdx,
+                                      bool hasGuide, bool encodeSrgb);
+    bool ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer, uint32_t frameIndex,
+                                           void* gameColorImage, uint32_t colorAspect,
+                                           uint32_t colorLayout, bool colorNeedsFormatBlit,
+                                           void* swapchainImage, uint32_t swapchainInitialLayout,
+                                           bool hasGuide, bool encodeSrgb);
+    bool ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffer, uint32_t frameIndex,
+                                            void* gameColorImage, uint32_t colorAspect,
+                                            uint32_t colorLayout,
+                                            void* gameDepthImage, uint32_t depthAspect,
+                                            uint32_t depthLayout,
+                                            void* gameVelocityImage, uint32_t velocityAspect,
+                                            uint32_t velocityLayout,
+                                            void* swapchainImage, uint32_t swapchainInitialLayout,
+                                            bool hasGuide, bool encodeSrgb,
+                                            bool velocityNeedsResolve = false,
+                                            bool velocityNeedsBlit = false);
+    bool DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
 
     // Updates descriptor set with active Vulkan image views and samplers
     bool UpdateVulkanDescriptors(void* quarterColorView, void* quarterDepthView,
@@ -1548,6 +1607,20 @@ public:
                                         void* velocityView,
                                         void* outputImageView, void* outputDepthView,
                                         void* linearSampler, void* pointSampler);
+
+    struct VulkanImageTransition {
+        void*    image{ nullptr };
+        uint32_t oldLayout{ 0 };
+        uint32_t newLayout{ 0 };
+        uint32_t srcAccess{ 0 };
+        uint32_t dstAccess{ 0 };
+        uint32_t aspectMask{ 1 };
+    };
+
+    // Helper function to batch multiple image layout transitions into one vkCmdPipelineBarrier
+    static void TransitionImageBarriers(void* vkCommandBuffer,
+                                        uint32_t srcStage, uint32_t dstStage,
+                                        const VulkanImageTransition* transitions, size_t count);
 
     // Helper function to transition image layouts and insert memory barriers with correct stage/access masks
     static void TransitionImageLayout(void* vkCommandBuffer, void* vkImage,
@@ -1577,13 +1650,28 @@ public:
                                 uint32_t dstFinalLayout = 5 /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */,
                                 uint32_t dstAspectMask = 0 /* 0 => match aspectMask */);
 
+    // Helper function to resolve an MSAA color image into a 1x destination image (e.g. 2x/4x MSAA velocity -> 1x R16G16_SFLOAT)
+    static void ResolveImageRegion(void* vkCommandBuffer, void* srcImage, void* dstImage,
+                                   uint32_t srcX, uint32_t srcY,
+                                   uint32_t dstX, uint32_t dstY,
+                                   uint32_t width, uint32_t height,
+                                   uint32_t aspectMask = 1,
+                                   uint32_t srcOldLayout = 2 /* VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL */,
+                                   uint32_t dstOldLayout = 5 /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */,
+                                   uint32_t srcFinalLayout = 2 /* VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL */,
+                                   uint32_t dstFinalLayout = 5 /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */,
+                                   uint32_t dstAspectMask = 0 /* 0 => match aspectMask */);
+
     void EnsureInitialLayoutsTransitioned(void* vkCommandBuffer);
     void ResetLayoutTransitions() { m_initialLayoutsTransitioned.store(false, std::memory_order_release); }
 
     bool AreDescriptorsBound() const { return m_descriptorsBound.load(); }
+    bool ArePresentDescriptorsBound() const { return m_presentDescriptorsBound.load(); }
 
     void SetShaderDirectory(const std::filesystem::path& dir) { m_shaderDir = dir; }
     const std::filesystem::path& GetShaderDirectory() const { return m_shaderDir; }
+    void SetForceStrategyA(bool force) { m_forceStrategyA.store(force, std::memory_order_release); }
+    bool IsForcingStrategyA() const { return m_forceStrategyA.load(std::memory_order_acquire); }
 
     // Camera-only depth unprojection matrices (Section 5.4)
     bool SetCameraMatrices(const float* currViewProj4x4, const float* prevViewProj4x4 = nullptr);
@@ -1593,11 +1681,15 @@ public:
 
     bool IsInitialized() const { return m_initialized.load(); }
     [[nodiscard]] float GetLastDispatchDurationMs() const { return m_lastDispatchDurationMs.load(std::memory_order_acquire); }
+    [[nodiscard]] float GetLastPresentDurationMs() const { return m_lastPresentDurationMs.load(std::memory_order_acquire); }
     void* GetPipeline() const { return m_pipeline; }
     void* GetPipelineLayout() const { return m_pipelineLayout; }
     void* GetDescriptorSetLayout() const { return m_descriptorSetLayout; }
     void* GetDescriptorPool() const { return m_descriptorPool; }
-    void* GetDescriptorSet(uint32_t index = 0) const { return m_descriptorSets[index < 2 ? index : 0]; }
+    void* GetDescriptorSet(uint32_t index = 0) const {
+        assert(index < 2u);
+        return m_descriptorSets[index < 2u ? index : 0u];
+    }
     void* GetDX12RootSignature() const { return m_d3d12RootSignature; }
     void* GetDX12PipelineState() const { return m_d3d12PipelineState; }
 
@@ -1610,21 +1702,29 @@ private:
 
     bool CreateVulkanPipeline();
     void DestroyVulkanPipeline();
+    void RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint32_t frameIndex,
+                                    uint32_t groupCountX, uint32_t groupCountY,
+                                    uint32_t stageIndex = 0u);
     bool CreateDX12Pipeline();
     void DestroyDX12Pipeline();
 
     std::atomic<bool>     m_initialized{ false };
     std::atomic<bool>     m_descriptorsBound{ false };
+    std::atomic<bool>     m_presentDescriptorsBound{ false };
     std::atomic<bool>     m_isVulkan{ true };
     std::atomic<bool>     m_initialLayoutsTransitioned{ false };
+    std::atomic<bool>     m_forceStrategyA{ false };
     std::filesystem::path m_shaderDir;
 
     void* m_device{ nullptr };
     void* m_pipeline{ nullptr };
+    void* m_presentPipeline{ nullptr };
+    bool  m_ownsPresentPipeline{ false };
     void* m_pipelineLayout{ nullptr };
     void* m_descriptorSetLayout{ nullptr };
     void* m_descriptorPool{ nullptr };
     void* m_descriptorSets[2]{ nullptr, nullptr };
+    void* m_presentDescriptorSets[2]{ nullptr, nullptr };
 
     // Cached Vulkan device function pointers to avoid GetProcAddress overhead in render hot loop
     using PFN_CmdPipelineBarrier = void (*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, const void*, uint32_t, const void*, uint32_t, const void*);
@@ -1633,22 +1733,34 @@ private:
     using PFN_CmdBindDescriptorSets = void (*)(void*, uint32_t, void*, uint32_t, uint32_t, const void* const*, uint32_t, const uint32_t*);
     using PFN_CmdPushConstants = void (*)(void*, void*, uint32_t, uint32_t, uint32_t, const void*);
     using PFN_CmdDispatch = void (*)(void*, uint32_t, uint32_t, uint32_t);
+    using PFN_CmdResetQueryPool = void (*)(void*, void*, uint32_t, uint32_t);
+    using PFN_CmdWriteTimestamp = void (*)(void*, uint32_t, void*, uint32_t);
+    using PFN_GetQueryPoolResults = int (*)(void*, void*, uint32_t, uint32_t, size_t, void*, uint64_t, uint32_t);
 
     PFN_CmdPipelineBarrier    m_pfnCmdPipelineBarrier{ nullptr };
     PFN_CmdBlitImage          m_pfnCmdBlitImage{ nullptr };
     using PFN_CmdCopyImage = void (*)(void*, void*, uint32_t, void*, uint32_t, uint32_t, const void*);
+    using PFN_CmdResolveImage = void (*)(void*, void*, uint32_t, void*, uint32_t, uint32_t, const void*);
     using PFN_CmdClearColorImage = void (*)(void*, void*, uint32_t, const void*, uint32_t, const void*);
     PFN_CmdCopyImage          m_pfnCmdCopyImage{ nullptr };
+    PFN_CmdResolveImage       m_pfnCmdResolveImage{ nullptr };
     PFN_CmdClearColorImage    m_pfnCmdClearColorImage{ nullptr };
     PFN_CmdBindPipeline       m_pfnCmdBindPipeline{ nullptr };
     PFN_CmdBindDescriptorSets m_pfnCmdBindDescriptorSets{ nullptr };
     PFN_CmdPushConstants      m_pfnCmdPushConstants{ nullptr };
     PFN_CmdDispatch           m_pfnCmdDispatch{ nullptr };
+    PFN_CmdResetQueryPool     m_pfnCmdResetQueryPool{ nullptr };
+    PFN_CmdWriteTimestamp     m_pfnCmdWriteTimestamp{ nullptr };
+    PFN_GetQueryPoolResults   m_pfnGetQueryPoolResults{ nullptr };
+    std::atomic<RawVkDeviceProcFn> m_rawVkDeviceProcFn{ nullptr };
 
     // Vulkan camera uniform buffer (binding = 7, persistent coherent mapping)
     void*                     m_cameraUboBuffer{ nullptr };
     void*                     m_cameraUboMemory{ nullptr };
     void*                     m_cameraUboMapped{ nullptr };
+    void*                     m_presentCameraUboBuffer{ nullptr };
+    void*                     m_presentCameraUboMemory{ nullptr };
+    void*                     m_presentCameraUboMapped{ nullptr };
 
     // DirectX 12 Pipeline State (Item H-02)
     void*                     m_d3d12Device{ nullptr };
@@ -1669,9 +1781,10 @@ private:
     // Vulkan & CPU reconstruction duration telemetry (Item M-05)
     void*                     m_vkPhysicalDevice{ nullptr };
     void*                     m_vkQueryPools[2]{ nullptr, nullptr };
-    bool                      m_vkQueryRecorded[2]{ false, false };
+    bool                      m_vkQueryRecorded[2][2]{ { false, false }, { false, false } };
     float                     m_vkTimestampPeriodNs{ 0.0f };
     std::atomic<float>        m_lastDispatchDurationMs{ 0.0f };
+    std::atomic<float>        m_lastPresentDurationMs{ 0.0f };
 };
 
 } // namespace cbr
@@ -1874,6 +1987,8 @@ struct OverlayMetrics {
     double   vramFootprintMB{ 0.0 };
     bool     isHooked{ false };
     float    lastReconDurationMs{ 0.0f };
+    float    lastStage1DurationMs{ 0.0f };
+    float    lastStage2DurationMs{ 0.0f };
     uint32_t jitterPhase{ 0 };
 };
 
@@ -1917,6 +2032,7 @@ private:
     std::atomic<bool>              m_visible{ false };
     std::atomic<bool>              m_initialized{ false };
     std::atomic<bool>              m_lastHotkeyDown{ false };
+    std::atomic<bool>              m_lastDebugHotkeyDown{ false };
     std::atomic<HudRenderCallback> m_hudCallback{ nullptr };
 };
 
@@ -2069,6 +2185,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
 #include <cctype>
 #include <chrono>
 #include <cwchar>
+#include <fstream>
 #include <string>
 
 #if defined(_WIN32)
@@ -2094,6 +2211,104 @@ LogLevel ParseLogLevel(const std::string& name) {
     if (s == "error")                   return LogLevel::Error;
     return LogLevel::Info;
 }
+
+#if defined(_WIN32)
+void LogRageSettingsDiagnostics(const CBRConfig& cfg) {
+    std::filesystem::path xmlPath;
+    auto checkCandidate = [&](const std::filesystem::path& docsDir) {
+        if (!xmlPath.empty() || docsDir.empty()) return;
+        const std::filesystem::path p = docsDir / L"Rockstar Games" / L"Red Dead Redemption 2" / L"Settings" / L"system.xml";
+        std::error_code ec;
+        if (std::filesystem::exists(p, ec)) {
+            xmlPath = p;
+        }
+    };
+
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+                      0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        wchar_t rawPath[MAX_PATH]{};
+        DWORD type = 0;
+        DWORD size = sizeof(rawPath);
+        if (RegQueryValueExW(hKey, L"Personal", nullptr, &type, reinterpret_cast<LPBYTE>(rawPath), &size) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ)) {
+            wchar_t expanded[MAX_PATH]{};
+            if (ExpandEnvironmentStringsW(rawPath, expanded, MAX_PATH) > 0) {
+                checkCandidate(std::filesystem::path(expanded));
+            } else {
+                checkCandidate(std::filesystem::path(rawPath));
+            }
+        }
+        RegCloseKey(hKey);
+    }
+
+    if (xmlPath.empty()) {
+        wchar_t userProf[MAX_PATH]{};
+        const DWORD profLen = GetEnvironmentVariableW(L"USERPROFILE", userProf, MAX_PATH);
+        if (profLen > 0 && profLen < MAX_PATH) {
+            const std::filesystem::path base(userProf);
+            checkCandidate(base / L"OneDrive" / L"Documents");
+            checkCandidate(base / L"Documents");
+        }
+    }
+
+    if (xmlPath.empty()) return;
+
+    std::ifstream in(xmlPath, std::ios::binary);
+    if (!in.is_open()) return;
+    std::string xml(65536u, '\0');
+    in.read(xml.data(), static_cast<std::streamsize>(xml.size()));
+    xml.resize(static_cast<size_t>(in.gcount()));
+    if (xml.empty()) return;
+
+    auto extractTagText = [&](const std::string& tag) -> std::string {
+        const std::string open = "<" + tag + ">";
+        const std::string close = "</" + tag + ">";
+        const size_t p0 = xml.find(open);
+        if (p0 == std::string::npos) return {};
+        const size_t start = p0 + open.size();
+        const size_t p1 = xml.find(close, start);
+        if (p1 == std::string::npos) return {};
+        return xml.substr(start, p1 - start);
+    };
+    auto extractAttrVal = [&](const std::string& tag) -> std::string {
+        const std::string prefix = "<" + tag + " ";
+        const size_t p0 = xml.find(prefix);
+        if (p0 == std::string::npos) return {};
+        const size_t valPos = xml.find("value=\"", p0);
+        if (valPos == std::string::npos || valPos - p0 > 64u) return {};
+        const size_t start = valPos + 7u;
+        const size_t end = xml.find('"', start);
+        if (end == std::string::npos) return {};
+        return xml.substr(start, end - start);
+    };
+
+    const std::string taa = extractTagText("taa");
+    if (!taa.empty() && taa != "kSettingLevel_Off") {
+        CBR_LOG_WARN("RDR2 system.xml has TAA enabled (%s): RAGE TAA blurs sub-pixel detail before CBR runs. Set TAA = Off in-game for sharpest reconstruction.",
+                     taa.c_str());
+    }
+
+    // RDR2 system.xml <msaa value="N"/> mapping: 0=Off, 1=2x MSAA, 2=4x MSAA, 3=8x MSAA
+    const std::string msaaStr = extractAttrVal("msaa");
+    if (!msaaStr.empty()) {
+        if (msaaStr == "0" && cfg.msaaSamples == 2u) {
+            CBR_LOG_WARN("Config mismatch: cbr.ini has MsaaSamples=2, but RDR2 system.xml has msaa=0 (Off). Enable 2x MSAA in-game or set MsaaSamples=1.");
+        } else if (msaaStr == "1" && cfg.msaaSamples == 1u) {
+            CBR_LOG_WARN("Config mismatch: cbr.ini has MsaaSamples=1, but RDR2 system.xml has msaa=1 (2x MSAA). Set MsaaSamples=2 in cbr.ini for true Sony 2x CBR.");
+        } else if (msaaStr != "0" && msaaStr != "1") {
+            CBR_LOG_WARN("RDR2 system.xml has msaa=%s (4x/8x MSAA), which exceeds CBR's 2x sample budget and bypasses quarter capture.",
+                         msaaStr.c_str());
+        }
+    }
+
+    const std::string hdrStr = extractAttrVal("hdr");
+    if (hdrStr == "true") {
+        CBR_LOG_INFO("RDR2 system.xml has HDR enabled (<hdr value=\"true\"/>); ensure Windows HDR is on or turn RDR2 HDR Off to avoid SDR fade/tonemap mismatches.");
+    }
+}
+#endif
 
 } // namespace
 
@@ -2121,7 +2336,10 @@ bool CBREngine::Initialize() {
         CBR_LOG_INFO("Initializing CBREngine for Red Dead Redemption 2...");
 
         // 2a. Anti-Cheat & Online Safety Verification: refuse execution if anti-cheat or online DLLs are detected
-        if (CheckAntiCheatModules()) {
+        const bool blocked = CheckAntiCheatModules();
+        m_antiCheatBlocked.store(blocked, std::memory_order_release);
+        m_startupAntiCheatChecked.store(true, std::memory_order_release);
+        if (blocked) {
             CBR_LOG_ERROR("CRITICAL: CBREngine initialization refused due to detected anti-cheat / online security modules.");
             m_initialized.store(false);
             return;
@@ -2168,6 +2386,13 @@ bool CBREngine::Initialize() {
             ReconstructionPass::Get().InitializeDX12(nullptr);
         }
 
+        if (config.msaaSamples == 1u) {
+            CBR_LOG_WARN("MsaaSamples = 1 configured: active path is single-sample 1x spatial upscale (EASU+RCAS); alternating even/odd checkerboard reconstruction is inactive. Set MsaaSamples = 2 (with in-game 2x MSAA) for true Sony CBR.");
+        }
+#if defined(_WIN32)
+        LogRageSettingsDiagnostics(config);
+#endif
+
         m_initialized.store(true);
         CBR_LOG_INFO("CBREngine initialized successfully. Waiting for graphics hooks.");
     });
@@ -2178,18 +2403,26 @@ bool CBREngine::Initialize() {
 bool CBREngine::TryInstallHooks() {
     if (!m_initialized.load()) return false;
 
-    // Refuse hook installation if anti-cheat or online multiplayer modules/arguments are present (Section 4)
-    if (CheckAntiCheatModules()) {
-        CBR_LOG_ERROR("CRITICAL: Refusing to install graphics hooks due to detected anti-cheat / online security modules.");
+    const uint32_t attempt = m_pollAttempt.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if (m_antiCheatBlocked.load(std::memory_order_acquire)) {
         m_enabled.store(false);
         return false;
     }
 
-    static uint32_t s_pollAttempt = 0;
-    ++s_pollAttempt;
-    if (s_pollAttempt == 1 || s_pollAttempt % 40 == 0) {
+    // Refuse hook installation if anti-cheat or online multiplayer modules/arguments appear (M-09: avoid walking
+    // all loaded modules on every 250ms retry; Initialize() already checked once, re-verify every 40 attempts).
+    if (!m_startupAntiCheatChecked.exchange(true, std::memory_order_acq_rel) || (attempt % 40u) == 0u) {
+        if (CheckAntiCheatModules()) {
+            CBR_LOG_ERROR("CRITICAL: Refusing to install graphics hooks due to detected anti-cheat / online security modules.");
+            m_antiCheatBlocked.store(true, std::memory_order_release);
+            m_enabled.store(false);
+            return false;
+        }
+    }
+
+    if (attempt == 1 || attempt % 40 == 0) {
         CBR_LOG_INFO("Polling graphics hooks (attempt %u)... Vulkan loaded: %s, D3D12 loaded: %s",
-            s_pollAttempt,
+            attempt,
             HookManager::Get().DetectLoadedApi() == GraphicsApi::Vulkan ? "Yes" : "No",
             HookManager::Get().DetectLoadedApi() == GraphicsApi::D3D12 ? "Yes" : "No");
     }
@@ -2210,9 +2443,19 @@ bool CBREngine::TryInstallHooks() {
     }
 
     if (m_activeApi.load() == GraphicsApi::Vulkan) {
-        return HookManager::Get().IsVulkanHooked() || HookManager::Get().InstallVulkanHooks();
+        if (HookManager::Get().IsVulkanHooked()) return true;
+        if (HookManager::Get().InstallVulkanHooks()) {
+            CrashHandler::RefreshModuleCache();
+            return true;
+        }
+        return false;
     }
-    return HookManager::Get().IsDX12Hooked() || HookManager::Get().InstallDX12Hooks();
+    if (HookManager::Get().IsDX12Hooked()) return true;
+    if (HookManager::Get().InstallDX12Hooks()) {
+        CrashHandler::RefreshModuleCache();
+        return true;
+    }
+    return false;
 }
 
 void CBREngine::Shutdown(bool isProcessExit) {
@@ -2273,36 +2516,40 @@ void CBREngine::OnPostRender() {
 void CBREngine::OnScenePassEnd(void* cmdBufferOrContext) {
     if (!m_enabled.load()) return;
 
+    // At most one reconstruction attempt per frame (TryClaimFrameDispatch prevents duplicate dispatches).
+    if (!TryClaimFrameDispatch()) return;
+
     const uint32_t currentFrame = m_frameIndex.load();
 
-    // At most one reconstruction (and one history swap) per frame. exchange() makes this race-free
-    // if the hook ever fires from more than one thread.
-    if (m_lastDispatchedFrame.exchange(currentFrame) == currentFrame) return;
+    // Mid-frame dispatch: reconstruct immediately when the quarter-resolution 2x MSAA
+    // geometry pass finishes, before post-processing and UI are composited.
+    const auto dispatchStart = std::chrono::steady_clock::now();
+    bool dispatched = false;
+    if (m_activeApi.load() == GraphicsApi::Vulkan) {
+        dispatched = ReconstructionPass::Get().DispatchVulkan(cmdBufferOrContext, currentFrame);
+    } else {
+        dispatched = ReconstructionPass::Get().DispatchDX12(cmdBufferOrContext, currentFrame);
+    }
+    const auto dispatchEnd = std::chrono::steady_clock::now();
+
+    if (!dispatched) {
+        return;
+    }
 
     static std::atomic<bool> s_firstPassLogged{ false };
     if (!s_firstPassLogged.exchange(true)) {
         CBR_LOG_INFO("First scene render pass intercepted mid-frame (%p). Ready for reconstruction dispatch.", cmdBufferOrContext);
     }
 
-    // Mid-frame dispatch: reconstruct immediately when the quarter-resolution 2x MSAA
-    // geometry pass finishes, before post-processing and UI are composited.
-    const auto dispatchStart = std::chrono::steady_clock::now();
-    if (m_activeApi.load() == GraphicsApi::Vulkan) {
-        ReconstructionPass::Get().DispatchVulkan(cmdBufferOrContext, currentFrame);
-    } else {
-        ReconstructionPass::Get().DispatchDX12(cmdBufferOrContext, currentFrame);
-    }
-    const auto dispatchEnd = std::chrono::steady_clock::now();
-
     const float passDurationMs = ReconstructionPass::Get().GetLastDispatchDurationMs();
     if (passDurationMs > 0.0f) {
-        m_lastReconDurationMs.store(passDurationMs, std::memory_order_release);
+        SetLastStageDurationsMs(passDurationMs, 0.0f);
     } else {
         const float cpuElapsedMs = std::chrono::duration<float, std::milli>(dispatchEnd - dispatchStart).count();
-        m_lastReconDurationMs.store(cpuElapsedMs > 0.001f ? cpuElapsedMs : 0.001f, std::memory_order_release);
+        SetLastStageDurationsMs(cpuElapsedMs > 0.001f ? cpuElapsedMs : 0.001f, 0.0f);
     }
 
-    // Swap history buffers (ping-pong double buffer)
+    // Swap history buffers only when reconstruction actually dispatched (M-NEW-06)
     RenderTargetManager::Get().SwapHistoryBuffers();
 }
 
@@ -2329,8 +2576,11 @@ void CBREngine::OnPostPresent(void* presentTarget) {
 
     if (m_mainPresentTarget.load() == presentTarget) {
         const uint32_t currentFrame = m_frameIndex.fetch_add(1);
+        if (m_lastDispatchedFrame.load(std::memory_order_acquire) != currentFrame) {
+            SetLastStageDurationsMs(0.0f, 0.0f);
+        }
 
-        // Section 4: Periodic late-loaded anti-cheat & online security check (every 300 frames, ~5s at 60 FPS)
+        // Section 4: Periodic late-loaded anti-cheat & crash module cache check (every 300 frames, ~5s at 60 FPS)
         if ((currentFrame % 300u) == 0u && m_enabled.load()) {
             if (CheckAntiCheatModules()) {
                 CBR_LOG_ERROR("CRITICAL: Late-loaded anti-cheat / online security module detected during gameplay! Self-disabling CBR immediately to protect account standing.");
@@ -2338,6 +2588,7 @@ void CBREngine::OnPostPresent(void* presentTarget) {
                 RenderTargetManager::Get().ResetHistory();
                 return;
             }
+            CrashHandler::RefreshModuleCache();
         }
 
         OnBeginFrame();
@@ -2521,7 +2772,8 @@ bool ParseBool(const std::string& val, bool defaultVal) {
     return defaultVal;
 }
 
-uint32_t ParseUInt(const std::string& val, uint32_t defaultVal, uint32_t minVal, uint32_t maxVal) {
+uint32_t ParseUInt(const std::string& val, uint32_t defaultVal, uint32_t minVal, uint32_t maxVal, bool* outClamped = nullptr) {
+    if (outClamped) *outClamped = false;
     if (val.empty()) return defaultVal;
     try {
         // Reject leading '-' (avoid unsigned wrap-around) and trailing text ("4k" -> rejected)
@@ -2532,9 +2784,16 @@ uint32_t ParseUInt(const std::string& val, uint32_t defaultVal, uint32_t minVal,
         if (idx == 0 || idx != val.size()) return defaultVal;
         if (result > static_cast<unsigned long long>(UINT32_MAX)) {
             result = UINT32_MAX;
+            if (outClamped) *outClamped = true;
         }
-        if (result < minVal) result = minVal;
-        if (result > maxVal) result = maxVal;
+        if (result < minVal) {
+            result = minVal;
+            if (outClamped) *outClamped = true;
+        }
+        if (result > maxVal) {
+            result = maxVal;
+            if (outClamped) *outClamped = true;
+        }
         return static_cast<uint32_t>(result);
     } catch (...) {
         return defaultVal;
@@ -2555,23 +2814,36 @@ uint64_t ParseUInt64(const std::string& val, uint64_t defaultVal) {
     }
 }
 
-float ParseFloat(const std::string& val, float defaultVal, float minVal, float maxVal) {
+float ParseFloat(const std::string& val, float defaultVal, float minVal, float maxVal, bool* outClamped = nullptr) {
+    if (outClamped) *outClamped = false;
     if (val.empty()) return defaultVal;
     float result = defaultVal;
     // Locale-independent float parsing (Item 71)
     auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), result);
     if (ec == std::errc() && ptr == val.data() + val.size()) {
         if (std::isnan(result) || std::isinf(result)) return defaultVal;
-        if (result < minVal) result = minVal;
-        if (result > maxVal) result = maxVal;
+        if (result < minVal) {
+            result = minVal;
+            if (outClamped) *outClamped = true;
+        }
+        if (result > maxVal) {
+            result = maxVal;
+            if (outClamped) *outClamped = true;
+        }
         return result;
     }
     try {
         size_t idx = 0;
         result = std::stof(val, &idx);
         if (idx == 0 || idx != val.size() || std::isnan(result) || std::isinf(result)) return defaultVal;
-        if (result < minVal) result = minVal;
-        if (result > maxVal) result = maxVal;
+        if (result < minVal) {
+            result = minVal;
+            if (outClamped) *outClamped = true;
+        }
+        if (result > maxVal) {
+            result = maxVal;
+            if (outClamped) *outClamped = true;
+        }
         return result;
     } catch (...) {
         return defaultVal;
@@ -2637,6 +2909,22 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
 
     CBRConfig parsed = GetConfig(); // start from current settings
     std::vector<std::string> warnings;
+    auto parseClampedUInt = [&](const std::string& k, const std::string& v, uint32_t defVal, uint32_t minVal, uint32_t maxVal) -> uint32_t {
+        bool clamped = false;
+        const uint32_t res = ParseUInt(v, defVal, minVal, maxVal, &clamped);
+        if (clamped) {
+            warnings.emplace_back("Clamped " + k + " '" + v + "' to range [" + std::to_string(minVal) + ", " + std::to_string(maxVal) + "].");
+        }
+        return res;
+    };
+    auto parseClampedFloat = [&](const std::string& k, const std::string& v, float defVal, float minVal, float maxVal) -> float {
+        bool clamped = false;
+        const float res = ParseFloat(v, defVal, minVal, maxVal, &clamped);
+        if (clamped) {
+            warnings.emplace_back("Clamped " + k + " '" + v + "' to valid range.");
+        }
+        return res;
+    };
     std::string line;
     std::string currentSection;
     size_t lineCount = 0;
@@ -2668,9 +2956,9 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
             if (key == "Enabled") {
                 parsed.enabled = ParseBool(val, parsed.enabled);
             } else if (key == "TargetWidth") {
-                parsed.targetWidth = MakeEvenUp(ParseUInt(val, parsed.targetWidth, kMinTargetWidth, kMaxTargetWidth));
+                parsed.targetWidth = MakeEvenUp(parseClampedUInt(key, val, parsed.targetWidth, kMinTargetWidth, kMaxTargetWidth));
             } else if (key == "TargetHeight") {
-                parsed.targetHeight = MakeEvenUp(ParseUInt(val, parsed.targetHeight, kMinTargetHeight, kMaxTargetHeight));
+                parsed.targetHeight = MakeEvenUp(parseClampedUInt(key, val, parsed.targetHeight, kMinTargetHeight, kMaxTargetHeight));
             } else if (key == "PreferredApi") {
                 std::string apiUpper = ToUpper(val);
                 if (apiUpper == "VULKAN") parsed.preferredApi = GraphicsApi::Vulkan;
@@ -2685,9 +2973,9 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                     warnings.emplace_back("Invalid MsaaSamples '" + val + "' (must be 1 or 2); keeping previous.");
                 }
             } else if (key == "MipLodBias") {
-                parsed.mipLodBias = ParseFloat(val, parsed.mipLodBias, -4.0f, 4.0f);
+                parsed.mipLodBias = parseClampedFloat(key, val, parsed.mipLodBias, -4.0f, 4.0f);
             } else if (key == "DepthTolerance") {
-                parsed.depthTolerance = ParseFloat(val, parsed.depthTolerance, 0.0001f, 1.0f);
+                parsed.depthTolerance = parseClampedFloat(key, val, parsed.depthTolerance, 0.0001f, 1.0f);
             } else if (key == "EnableColorClamping") {
                 parsed.enableColorClamping = ParseBool(val, parsed.enableColorClamping);
             } else if (key == "ColorSpace") {
@@ -2700,7 +2988,7 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                     parsed.colorSpace = ColorSpace::YCoCg;
                 }
             } else if (key == "HistoryWeight") {
-                parsed.historyWeight = ParseFloat(val, parsed.historyWeight, 0.0f, 1.0f);
+                parsed.historyWeight = parseClampedFloat(key, val, parsed.historyWeight, 0.0f, 1.0f);
             } else if (key == "EnableSpatialFallback") {
                 parsed.enableSpatialFallback = ParseBool(val, parsed.enableSpatialFallback);
             } else if (key == "EnableMotionDilation") {
@@ -2711,11 +2999,11 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                 else if (dc == "REVERSED") parsed.depthConvention = DepthConvention::Reversed;
                 else warnings.emplace_back("Unknown DepthConvention '" + val + "'; keeping previous.");
             } else if (key == "DepthNear") {
-                parsed.depthNear = ParseFloat(val, parsed.depthNear, 0.001f, 100.0f);
+                parsed.depthNear = parseClampedFloat(key, val, parsed.depthNear, 0.001f, 100.0f);
             } else if (key == "DepthFar") {
-                parsed.depthFar = ParseFloat(val, parsed.depthFar, 0.0f, 1000000.0f);
+                parsed.depthFar = parseClampedFloat(key, val, parsed.depthFar, 0.0f, 1000000.0f);
             } else if (key == "SharpeningStrength") {
-                parsed.sharpeningStrength = ParseFloat(val, parsed.sharpeningStrength, 0.0f, 1.0f);
+                parsed.sharpeningStrength = parseClampedFloat(key, val, parsed.sharpeningStrength, 0.0f, 1.0f);
             } else if (key == "EnableCameraMotionFallback") {
                 parsed.enableCameraMotionFallback = ParseBool(val, parsed.enableCameraMotionFallback);
             } else if (key == "JitterPattern") {
@@ -2724,7 +3012,7 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                 }
                 parsed.jitterPattern = JitterPattern::Checkerboard;
             } else if (key == "JitterScale") {
-                parsed.jitterScale = ParseFloat(val, parsed.jitterScale, 0.1f, 4.0f);
+                parsed.jitterScale = parseClampedFloat(key, val, parsed.jitterScale, 0.1f, 4.0f);
                 if (parsed.jitterScale != 1.0f) {
                     warnings.emplace_back("JitterScale != 1.0 is ignored for 2x MSAA checkerboard geometry.");
                 }
@@ -2743,13 +3031,17 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                     warnings.emplace_back("Invalid ProjectionJitterSign '" + val + "'; keeping previous.");
                 }
             } else if (key == "JitterCompensation") {
-                parsed.jitterCompensation = ParseFloat(val, parsed.jitterCompensation, -1.0f, 1.0f);
+                parsed.jitterCompensation = parseClampedFloat(key, val, parsed.jitterCompensation, -1.0f, 1.0f);
             } else if (key == "CameraMatrixVerified") {
                 parsed.cameraMatrixVerified = ParseBool(val, parsed.cameraMatrixVerified);
             } else if (key == "EnableProjectionJitterWrite") {
                 parsed.enableProjectionJitterWrite = ParseBool(val, parsed.enableProjectionJitterWrite);
             } else if (key == "ForcedSceneRenderPassHandle") {
                 parsed.forcedSceneRenderPassHandle = ParseUInt64(val, parsed.forcedSceneRenderPassHandle);
+            } else if (key == "ScopeSampleRateShading") {
+                parsed.scopeSampleRateShading = ParseBool(val, parsed.scopeSampleRateShading);
+            } else if (key == "ShiftOnlyGeometryPasses") {
+                parsed.shiftOnlyGeometryPasses = ParseBool(val, parsed.shiftOnlyGeometryPasses);
             } else if (key == "SamplingStrategy") {
                 const std::string s = ToUpper(Trim(val));
                 if (s == "STRATEGYA" || s == "VIEWPORTSHIFT" || s == "STRATEGY_A") {
@@ -2760,7 +3052,7 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                     warnings.emplace_back("Invalid SamplingStrategy '" + val + "'; keeping previous.");
                 }
             } else if (key == "DebugView") {
-                parsed.debugView = ParseUInt(val, parsed.debugView, 0, 5);
+                parsed.debugView = parseClampedUInt(key, val, parsed.debugView, 0, 6);
             } else if (key == "ShowOverlay") {
                 parsed.showOverlay = ParseBool(val, parsed.showOverlay);
             } else if (key == "LogToFile") {
@@ -2835,6 +3127,8 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
     file << "CameraMatrixVerified = " << (snapshot.cameraMatrixVerified ? "true" : "false") << "\n";
     file << "EnableProjectionJitterWrite = " << (snapshot.enableProjectionJitterWrite ? "true" : "false") << "\n";
     file << "ForcedSceneRenderPassHandle = " << snapshot.forcedSceneRenderPassHandle << "\n";
+    file << "ScopeSampleRateShading = " << (snapshot.scopeSampleRateShading ? "true" : "false") << "\n";
+    file << "ShiftOnlyGeometryPasses = " << (snapshot.shiftOnlyGeometryPasses ? "true" : "false") << "\n";
     file << "SamplingStrategy = "
          << (snapshot.samplingStrategy == SamplingStrategy::StrategyB ? "StrategyB" : "StrategyA") << "\n\n";
 
@@ -3361,7 +3655,9 @@ void HookManager::Shutdown() {
 ### `src/hooks_vulkan.cpp`
 ```cpp
 #include "cbr/hooks.h"
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <mutex>
@@ -3399,8 +3695,11 @@ struct MinimalVkImageCreateInfo;
 struct MinimalVkImageViewCreateInfo;
 struct MinimalVkFramebufferCreateInfo;
 struct MinimalVkRenderPassCreateInfo;
+struct MinimalVkGraphicsPipelineCreateInfo;
 
 // Function pointer typedefs matching Vulkan loader signatures
+typedef void  (*PFN_vkGetPhysicalDeviceFeatures)(void* physicalDevice, void* pFeatures);
+typedef int   (*PFN_vkCreateGraphicsPipelines)(void* device, void* pipelineCache, uint32_t createInfoCount, const MinimalVkGraphicsPipelineCreateInfo* pCreateInfos, const void* pAllocator, void** pPipelines);
 typedef void* (*PFN_vkGetDeviceProcAddr)(void* device, const char* pName);
 typedef void* (*PFN_vkGetInstanceProcAddr)(void* instance, const char* pName);
 typedef int   (*PFN_vkQueuePresentKHR)(void* queue, const void* pPresentInfo);
@@ -3409,6 +3708,10 @@ typedef void  (*PFN_vkCmdSetViewport)(void* commandBuffer, uint32_t firstViewpor
 typedef void  (*PFN_vkCmdSetScissor)(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const MinimalVkRect2D* pScissors);
 typedef void  (*PFN_vkCmdBeginRenderPass)(void* commandBuffer, const void* pRenderPassBegin, uint32_t contents);
 typedef void  (*PFN_vkCmdEndRenderPass)(void* commandBuffer);
+typedef void  (*PFN_vkCmdBeginRenderPass2)(void* commandBuffer, const void* pRenderPassBegin, const void* pSubpassBeginInfo);
+typedef void  (*PFN_vkCmdEndRenderPass2)(void* commandBuffer, const void* pSubpassEndInfo);
+typedef void  (*PFN_vkCmdSetViewportWithCount)(void* commandBuffer, uint32_t viewportCount, const MinimalVkViewport* pViewports);
+typedef void  (*PFN_vkCmdSetScissorWithCount)(void* commandBuffer, uint32_t scissorCount, const MinimalVkRect2D* pScissors);
 typedef void  (*PFN_vkCmdSetSampleLocationsEXT)(void* commandBuffer, const MinimalVkSampleLocationsInfoEXT* pSampleLocationsInfo);
 typedef int   (*PFN_vkGetSwapchainImagesKHR)(void* device, void* swapchain, uint32_t* pSwapchainImageCount, void** pSwapchainImages);
 struct MinimalVkAcquireNextImageInfoKHR {
@@ -3427,7 +3730,11 @@ typedef int   (*PFN_vkAcquireNextImageKHR)(void* device, void* swapchain, uint64
 typedef int   (*PFN_vkAcquireNextImage2KHR)(void* device, const MinimalVkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex);
 typedef void  (*PFN_vkCmdDraw)(void* commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
 typedef void  (*PFN_vkCmdDrawIndexed)(void* commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance);
+typedef void  (*PFN_vkCmdDrawIndirect)(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride);
+typedef void  (*PFN_vkCmdDrawIndexedIndirect)(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride);
+typedef void  (*PFN_vkCmdDrawIndirectCount)(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride);
 typedef int   (*PFN_vkCreateDevice)(void* physicalDevice, const void* pCreateInfo, const void* pAllocator, void** pDevice);
+typedef void  (*PFN_vkDestroyDevice)(void* device, const void* pAllocator);
 typedef void  (*PFN_vkDestroySwapchainKHR)(void* device, void* swapchain, const void* pAllocator);
 typedef int   (*PFN_vkCreateSampler)(void* device, const MinimalVkSamplerCreateInfo* pCreateInfo, const void* pAllocator, void* pSampler);
 typedef int   (*PFN_vkCreateImage)(void* device, const MinimalVkImageCreateInfo* pCreateInfo, const void* pAllocator, void** pImage);
@@ -3445,6 +3752,8 @@ typedef void  (*PFN_vkGetPhysicalDeviceMemoryProperties)(void* physicalDevice, v
 typedef void  (*PFN_vkCmdResolveImage)(void* commandBuffer, void* srcImage, uint32_t srcImageLayout, void* dstImage, uint32_t dstImageLayout, uint32_t regionCount, const void* pRegions);
 typedef void  (*PFN_vkCmdBeginRendering)(void* commandBuffer, const void* pRenderingInfo);
 typedef void  (*PFN_vkCmdEndRendering)(void* commandBuffer);
+typedef void  (*PFN_vkCmdDispatch)(void* commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ);
+typedef void  (*PFN_vkCmdBlitImage)(void* commandBuffer, void* srcImage, uint32_t srcImageLayout, void* dstImage, uint32_t dstImageLayout, uint32_t regionCount, const void* pRegions, uint32_t filter);
 
 PFN_vkGetDeviceProcAddr                     g_Original_vkGetDeviceProcAddr = nullptr;
 PFN_vkGetInstanceProcAddr                   g_Original_vkGetInstanceProcAddr = nullptr;
@@ -3452,15 +3761,35 @@ PFN_vkQueuePresentKHR                       g_Original_vkQueuePresentKHR = nullp
 PFN_vkCreateSwapchainKHR                    g_Original_vkCreateSwapchainKHR = nullptr;
 PFN_vkDestroySwapchainKHR                   g_Original_vkDestroySwapchainKHR = nullptr;
 PFN_vkCreateDevice                          g_Original_vkCreateDevice = nullptr;
+PFN_vkDestroyDevice                         g_Original_vkDestroyDevice = nullptr;
+PFN_vkCreateGraphicsPipelines               g_Original_vkCreateGraphicsPipelines = nullptr;
 PFN_vkGetSwapchainImagesKHR                 g_Original_vkGetSwapchainImagesKHR = nullptr;
 PFN_vkAcquireNextImageKHR                   g_Original_vkAcquireNextImageKHR = nullptr;
 PFN_vkAcquireNextImage2KHR                  g_Original_vkAcquireNextImage2KHR = nullptr;
 PFN_vkCmdSetViewport                        g_Original_vkCmdSetViewport = nullptr;
 PFN_vkCmdSetScissor                         g_Original_vkCmdSetScissor = nullptr;
+PFN_vkCmdSetViewportWithCount               g_Original_vkCmdSetViewportWithCount = nullptr;
+PFN_vkCmdSetViewportWithCount               g_Original_vkCmdSetViewportWithCountEXT = nullptr;
+PFN_vkCmdSetScissorWithCount                g_Original_vkCmdSetScissorWithCount = nullptr;
+PFN_vkCmdSetScissorWithCount                g_Original_vkCmdSetScissorWithCountEXT = nullptr;
 PFN_vkCmdBeginRenderPass                    g_Original_vkCmdBeginRenderPass = nullptr;
 PFN_vkCmdEndRenderPass                      g_Original_vkCmdEndRenderPass = nullptr;
+PFN_vkCmdBeginRenderPass2                   g_Original_vkCmdBeginRenderPass2 = nullptr;
+PFN_vkCmdEndRenderPass2                     g_Original_vkCmdEndRenderPass2 = nullptr;
+PFN_vkCmdBeginRenderPass2                   g_Original_vkCmdBeginRenderPass2KHR = nullptr;
+PFN_vkCmdEndRenderPass2                     g_Original_vkCmdEndRenderPass2KHR = nullptr;
+PFN_vkCmdBeginRendering                     g_Original_vkCmdBeginRendering = nullptr;
+PFN_vkCmdEndRendering                       g_Original_vkCmdEndRendering = nullptr;
+PFN_vkCmdBeginRendering                     g_Original_vkCmdBeginRenderingKHR = nullptr;
+PFN_vkCmdEndRendering                       g_Original_vkCmdEndRenderingKHR = nullptr;
 PFN_vkCmdDraw                               g_Original_vkCmdDraw = nullptr;
 PFN_vkCmdDrawIndexed                        g_Original_vkCmdDrawIndexed = nullptr;
+PFN_vkCmdDrawIndirect                       g_Original_vkCmdDrawIndirect = nullptr;
+PFN_vkCmdDrawIndexedIndirect                g_Original_vkCmdDrawIndexedIndirect = nullptr;
+PFN_vkCmdDrawIndirectCount                  g_Original_vkCmdDrawIndirectCount = nullptr;
+PFN_vkCmdDrawIndirectCount                  g_Original_vkCmdDrawIndexedIndirectCount = nullptr;
+PFN_vkCmdDrawIndirectCount                  g_Original_vkCmdDrawIndirectCountKHR = nullptr;
+PFN_vkCmdDrawIndirectCount                  g_Original_vkCmdDrawIndexedIndirectCountKHR = nullptr;
 PFN_vkCmdSetSampleLocationsEXT              g_Original_vkCmdSetSampleLocationsEXT = nullptr;
 PFN_vkCreateSampler                         g_Original_vkCreateSampler = nullptr;
 PFN_vkCreateImage                           g_Original_vkCreateImage = nullptr;
@@ -3477,24 +3806,57 @@ PFN_vkEnumeratePhysicalDevices              g_Original_vkEnumeratePhysicalDevice
 PFN_vkGetPhysicalDeviceProperties           g_Original_vkGetPhysicalDeviceProperties = nullptr;
 PFN_vkGetPhysicalDeviceMemoryProperties     g_Original_vkGetPhysicalDeviceMemoryProperties = nullptr;
 PFN_vkCmdResolveImage                       g_Original_vkCmdResolveImage = nullptr;
+PFN_vkCmdDispatch                           g_Original_vkCmdDispatch = nullptr;
+PFN_vkCmdBlitImage                          g_Original_vkCmdBlitImage = nullptr;
 static std::atomic<void*>                   g_pendingResolveColorImage{ nullptr };
+static std::atomic<bool>                    g_sampleRateShadingActive{ false };
+static std::atomic<bool>                    g_extSampleLocationsActive{ false };
 
 std::mutex         g_vkHookMutex;
+std::mutex         g_vkProcResolveMutex;
 std::vector<void*> g_HookedVulkanTargets;
+static std::atomic<void*> g_activeDevice{ nullptr };
+
+void* ResolveRawVkDeviceProc(void* device, const char* pName) {
+    if (g_Original_vkGetDeviceProcAddr && device && pName) {
+        return g_Original_vkGetDeviceProcAddr(device, pName);
+    }
+    return nullptr;
+}
 
 void* Hooked_vkGetDeviceProcAddr(void* device, const char* pName);
 void* Hooked_vkGetInstanceProcAddr(void* instance, const char* pName);
 int   Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const void* pAllocator, void** pDevice);
+void  Hooked_vkDestroyDevice(void* device, const void* pAllocator);
+int   Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t createInfoCount, const MinimalVkGraphicsPipelineCreateInfo* pCreateInfos, const void* pAllocator, void** pPipelines);
 void  Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAllocator);
 int   Hooked_vkGetSwapchainImagesKHR(void* device, void* swapchain, uint32_t* pSwapchainImageCount, void** pSwapchainImages);
 int   Hooked_vkAcquireNextImageKHR(void* device, void* swapchain, uint64_t timeout, void* semaphore, void* fence, uint32_t* pImageIndex);
 int   Hooked_vkAcquireNextImage2KHR(void* device, const MinimalVkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex);
 void  Hooked_vkCmdSetViewport(void* commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const MinimalVkViewport* pViewports);
 void  Hooked_vkCmdSetScissor(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const MinimalVkRect2D* pScissors);
+void  Hooked_vkCmdSetViewportWithCount(void* commandBuffer, uint32_t viewportCount, const MinimalVkViewport* pViewports);
+void  Hooked_vkCmdSetViewportWithCountEXT(void* commandBuffer, uint32_t viewportCount, const MinimalVkViewport* pViewports);
+void  Hooked_vkCmdSetScissorWithCount(void* commandBuffer, uint32_t scissorCount, const MinimalVkRect2D* pScissors);
+void  Hooked_vkCmdSetScissorWithCountEXT(void* commandBuffer, uint32_t scissorCount, const MinimalVkRect2D* pScissors);
 void  Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBegin, uint32_t contents);
 void  Hooked_vkCmdEndRenderPass(void* commandBuffer);
+void  Hooked_vkCmdBeginRenderPass2(void* commandBuffer, const void* pRenderPassBegin, const void* pSubpassBeginInfo);
+void  Hooked_vkCmdEndRenderPass2(void* commandBuffer, const void* pSubpassEndInfo);
+void  Hooked_vkCmdBeginRenderPass2KHR(void* commandBuffer, const void* pRenderPassBegin, const void* pSubpassBeginInfo);
+void  Hooked_vkCmdEndRenderPass2KHR(void* commandBuffer, const void* pSubpassEndInfo);
+void  Hooked_vkCmdBeginRendering(void* commandBuffer, const void* pRenderingInfo);
+void  Hooked_vkCmdEndRendering(void* commandBuffer);
+void  Hooked_vkCmdBeginRenderingKHR(void* commandBuffer, const void* pRenderingInfo);
+void  Hooked_vkCmdEndRenderingKHR(void* commandBuffer);
 void  Hooked_vkCmdDraw(void* commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
 void  Hooked_vkCmdDrawIndexed(void* commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance);
+void  Hooked_vkCmdDrawIndirect(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride);
+void  Hooked_vkCmdDrawIndexedIndirect(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride);
+void  Hooked_vkCmdDrawIndirectCount(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride);
+void  Hooked_vkCmdDrawIndexedIndirectCount(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride);
+void  Hooked_vkCmdDrawIndirectCountKHR(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride);
+void  Hooked_vkCmdDrawIndexedIndirectCountKHR(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride);
 void  Hooked_vkCmdSetSampleLocationsEXT(void* commandBuffer, const MinimalVkSampleLocationsInfoEXT* pSampleLocationsInfo);
 int   Hooked_vkCreateSampler(void* device, const MinimalVkSamplerCreateInfo* pCreateInfo, const void* pAllocator, void* pSampler);
 int   Hooked_vkCreateImage(void* device, const MinimalVkImageCreateInfo* pCreateInfo, const void* pAllocator, void** pImage);
@@ -3511,6 +3873,8 @@ int   Hooked_vkEnumeratePhysicalDevices(void* instance, uint32_t* pPhysicalDevic
 void  Hooked_vkGetPhysicalDeviceProperties(void* physicalDevice, void* pProperties);
 void  Hooked_vkGetPhysicalDeviceMemoryProperties(void* physicalDevice, void* pMemoryProperties);
 void  Hooked_vkCmdResolveImage(void* commandBuffer, void* srcImage, uint32_t srcImageLayout, void* dstImage, uint32_t dstImageLayout, uint32_t regionCount, const void* pRegions);
+void  Hooked_vkCmdDispatch(void* commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ);
+void  Hooked_vkCmdBlitImage(void* commandBuffer, void* srcImage, uint32_t srcImageLayout, void* dstImage, uint32_t dstImageLayout, uint32_t regionCount, const void* pRegions, uint32_t filter);
 
 // VK_ERROR_INITIALIZATION_FAILED: returned if a hook is ever invoked without a valid trampoline,
 // so the failure is visible to the caller instead of silently dropping frames / swapchains.
@@ -3534,10 +3898,38 @@ struct MinimalVkSwapchainCreateInfoKHR {
     int32_t           imageFormat;
     int32_t           imageColorSpace;
     MinimalVkExtent2D imageExtent;
+    uint32_t          imageArrayLayers;
+    uint32_t          imageUsage;
+    uint32_t          imageSharingMode;
+    uint32_t          queueFamilyIndexCount;
+    const uint32_t*   pQueueFamilyIndices;
+    uint32_t          preTransform;
+    uint32_t          compositeAlpha;
+    uint32_t          presentMode;
+    uint32_t          clipped;
+    uint64_t          oldSwapchain;
 };
 static_assert(offsetof(MinimalVkSwapchainCreateInfoKHR, sType) == 0, "ABI drift");
 static_assert(offsetof(MinimalVkSwapchainCreateInfoKHR, imageExtent) == (sizeof(void*) == 8 ? 44 : 28), "ABI drift: imageExtent offset");
-static_assert(sizeof(MinimalVkSwapchainCreateInfoKHR) >= sizeof(uint32_t) + sizeof(void*) + sizeof(uint32_t) + sizeof(uint64_t), "ABI drift");
+static_assert(offsetof(MinimalVkSwapchainCreateInfoKHR, imageUsage) == (sizeof(void*) == 8 ? 56 : 40), "ABI drift: imageUsage offset");
+#if defined(_WIN64) || defined(__x86_64__) || defined(__LP64__)
+static_assert(sizeof(MinimalVkSwapchainCreateInfoKHR) == 104, "VkSwapchainCreateInfoKHR ABI size drift");
+#endif
+
+struct MinimalVkSurfaceCapabilitiesKHR {
+    uint32_t          minImageCount;
+    uint32_t          maxImageCount;
+    MinimalVkExtent2D currentExtent;
+    MinimalVkExtent2D minImageExtent;
+    MinimalVkExtent2D maxImageExtent;
+    uint32_t          maxImageArrayLayers;
+    uint32_t          supportedTransforms;
+    uint32_t          currentTransform;
+    uint32_t          supportedCompositeAlpha;
+    uint32_t          supportedUsageFlags;
+};
+static_assert(sizeof(MinimalVkSurfaceCapabilitiesKHR) == 52, "VkSurfaceCapabilitiesKHR ABI size drift");
+typedef int (*PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(void* physicalDevice, uint64_t surface, MinimalVkSurfaceCapabilitiesKHR* pSurfaceCapabilities);
 
 struct MinimalVkPresentInfoKHR {
     uint32_t     sType;
@@ -3591,6 +3983,104 @@ struct MinimalVkPipelineMultisampleStateCreateInfo {
     uint32_t     alphaToCoverageEnable;
     uint32_t     alphaToOneEnable;
 };
+
+struct MinimalVkPhysicalDeviceFeatures {
+    uint32_t features[55]; // index 6 = sampleRateShading
+};
+static_assert(sizeof(MinimalVkPhysicalDeviceFeatures) == 220, "VkPhysicalDeviceFeatures ABI size mismatch");
+constexpr size_t kVkFeatureSampleRateShadingIndex = 6u;
+
+struct MinimalVkPhysicalDeviceFeatures2 {
+    uint32_t                      sType; // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000
+    const void*                   pNext;
+    MinimalVkPhysicalDeviceFeatures features;
+};
+
+struct MinimalVkDeviceCreateInfo {
+    uint32_t                               sType;
+    const void*                            pNext;
+    uint32_t                               flags;
+    uint32_t                               queueCreateInfoCount;
+    const void*                            pQueueCreateInfos;
+    uint32_t                               enabledLayerCount;
+    const char* const*                     ppEnabledLayerNames;
+    uint32_t                               enabledExtensionCount;
+    const char* const*                     ppEnabledExtensionNames;
+    const MinimalVkPhysicalDeviceFeatures* pEnabledFeatures;
+};
+
+struct MinimalVkGraphicsPipelineCreateInfo {
+    uint32_t                                         sType; // 28
+    const void*                                      pNext;
+    uint32_t                                         flags;
+    uint32_t                                         stageCount;
+    const void*                                      pStages;
+    const void*                                      pVertexInputState;
+    const void*                                      pInputAssemblyState;
+    const void*                                      pTessellationState;
+    const void*                                      pViewportState;
+    const void*                                      pRasterizationState;
+    const MinimalVkPipelineMultisampleStateCreateInfo* pMultisampleState;
+    const void*                                      pDepthStencilState;
+    const void*                                      pColorBlendState;
+    const void*                                      pDynamicState;
+    void*                                            layout;
+    void*                                            renderPass;
+    uint32_t                                         subpass;
+    void*                                            basePipelineHandle;
+    int32_t                                          basePipelineIndex;
+};
+
+struct MinimalVkStencilOpState {
+    int32_t  failOp;
+    int32_t  passOp;
+    int32_t  depthFailOp;
+    int32_t  compareOp;
+    uint32_t compareMask;
+    uint32_t writeMask;
+    uint32_t reference;
+};
+
+struct MinimalVkPipelineDepthStencilStateCreateInfo {
+    uint32_t                sType; // 25
+    const void*             pNext;
+    uint32_t                flags;
+    uint32_t                depthTestEnable;
+    uint32_t                depthWriteEnable;
+    int32_t                 depthCompareOp;
+    uint32_t                depthBoundsTestEnable;
+    uint32_t                stencilTestEnable;
+    MinimalVkStencilOpState front;
+    MinimalVkStencilOpState back;
+    float                   minDepthBounds;
+    float                   maxDepthBounds;
+};
+
+struct MinimalVkPipelineColorBlendStateCreateInfo {
+    uint32_t    sType; // 26
+    const void* pNext;
+    uint32_t    flags;
+    uint32_t    logicOpEnable;
+    int32_t     logicOp;
+    uint32_t    attachmentCount;
+    const void* pAttachments;
+    float       blendConstants[4];
+};
+
+#if defined(_WIN64) || defined(__x86_64__) || defined(_M_X64)
+static_assert(sizeof(MinimalVkPipelineMultisampleStateCreateInfo) == 48, "VkPipelineMultisampleStateCreateInfo ABI size mismatch");
+static_assert(sizeof(MinimalVkPhysicalDeviceFeatures2) == 240, "VkPhysicalDeviceFeatures2 ABI size mismatch");
+static_assert(sizeof(MinimalVkDeviceCreateInfo) == 72, "VkDeviceCreateInfo ABI size mismatch");
+static_assert(sizeof(MinimalVkGraphicsPipelineCreateInfo) == 144, "VkGraphicsPipelineCreateInfo ABI size mismatch");
+static_assert(sizeof(MinimalVkStencilOpState) == 28, "VkStencilOpState ABI size mismatch");
+static_assert(sizeof(MinimalVkPipelineDepthStencilStateCreateInfo) == 104, "VkPipelineDepthStencilStateCreateInfo ABI size mismatch");
+static_assert(sizeof(MinimalVkPipelineColorBlendStateCreateInfo) == 56, "VkPipelineColorBlendStateCreateInfo ABI size mismatch");
+static_assert(offsetof(MinimalVkGraphicsPipelineCreateInfo, pMultisampleState) == 72, "ABI drift: pMultisampleState");
+static_assert(offsetof(MinimalVkGraphicsPipelineCreateInfo, pDepthStencilState) == 80, "ABI drift: pDepthStencilState");
+static_assert(offsetof(MinimalVkGraphicsPipelineCreateInfo, pColorBlendState) == 88, "ABI drift: pColorBlendState");
+static_assert(offsetof(MinimalVkPipelineDepthStencilStateCreateInfo, depthWriteEnable) == 24, "ABI drift: depthWriteEnable");
+static_assert(offsetof(MinimalVkPipelineColorBlendStateCreateInfo, attachmentCount) == 28, "ABI drift: attachmentCount");
+#endif
 
 struct MinimalVkSamplerCreateInfo {
     uint32_t     sType;
@@ -3657,6 +4147,28 @@ static_assert(offsetof(MinimalVkImageCreateInfo, format) == (sizeof(void*) == 8 
 static_assert(offsetof(MinimalVkImageCreateInfo, extent) == (sizeof(void*) == 8 ? 28 : 20), "ABI drift: extent offset");
 static_assert(offsetof(MinimalVkImageCreateInfo, samples) == (sizeof(void*) == 8 ? 48 : 40), "ABI drift: samples offset");
 static_assert(offsetof(MinimalVkImageCreateInfo, usage) == (sizeof(void*) == 8 ? 56 : 48), "ABI drift: usage offset");
+
+struct MinimalVkFullImageCreateInfo {
+    uint32_t          sType;
+    const void*       pNext;
+    uint32_t          flags;
+    uint32_t          imageType;
+    uint32_t          format;
+    MinimalVkExtent3D extent;
+    uint32_t          mipLevels;
+    uint32_t          arrayLayers;
+    uint32_t          samples;
+    uint32_t          tiling;
+    uint32_t          usage;
+    uint32_t          sharingMode;
+    uint32_t          queueFamilyIndexCount;
+    const uint32_t*   pQueueFamilyIndices;
+    uint32_t          initialLayout;
+};
+#if defined(_WIN64) || defined(__x86_64__) || defined(_M_X64)
+static_assert(offsetof(MinimalVkFullImageCreateInfo, initialLayout) == 80, "ABI drift: initialLayout offset");
+static_assert(sizeof(MinimalVkFullImageCreateInfo) == 88, "VkImageCreateInfo size mismatch");
+#endif
 
 struct MinimalVkSubresourceRange {
     uint32_t aspectMask;
@@ -3743,7 +4255,45 @@ struct MinimalVkRenderPassAttachmentBeginInfo {
     const void* const* pAttachments;
 };
 
+union MinimalVkClearValue {
+    float    float32[4];
+    int32_t  int32[4];
+    uint32_t uint32[4];
+};
+
+struct MinimalVkRenderingAttachmentInfo {
+    uint32_t            sType;
+    const void*         pNext;
+    void*               imageView;
+    uint32_t            imageLayout;
+    uint32_t            resolveMode;
+    void*               resolveImageView;
+    uint32_t            resolveImageLayout;
+    uint32_t            loadOp;
+    uint32_t            storeOp;
+    MinimalVkClearValue clearValue;
+};
+
+struct MinimalVkRenderingInfo {
+    uint32_t                              sType;
+    const void*                           pNext;
+    uint32_t                              flags;
+    MinimalVkRect2D                       renderArea;
+    uint32_t                              layerCount;
+    uint32_t                              viewMask;
+    uint32_t                              colorAttachmentCount;
+    const MinimalVkRenderingAttachmentInfo* pColorAttachments;
+    const MinimalVkRenderingAttachmentInfo* pDepthAttachment;
+    const MinimalVkRenderingAttachmentInfo* pStencilAttachment;
+};
+
 #if defined(_WIN64) || defined(__x86_64__) || defined(_M_X64)
+static_assert(sizeof(MinimalVkAttachmentDescription2) == 56, "VkAttachmentDescription2 size mismatch");
+static_assert(sizeof(MinimalVkRenderingAttachmentInfo) == 72, "VkRenderingAttachmentInfo size mismatch");
+static_assert(sizeof(MinimalVkRenderingInfo) == 72, "VkRenderingInfo size mismatch");
+static_assert(offsetof(MinimalVkRenderingInfo, renderArea) == 20, "ABI drift: VkRenderingInfo::renderArea");
+static_assert(offsetof(MinimalVkRenderingInfo, pColorAttachments) == 48, "ABI drift: VkRenderingInfo::pColorAttachments");
+static_assert(offsetof(MinimalVkRenderingInfo, pDepthAttachment) == 56, "ABI drift: VkRenderingInfo::pDepthAttachment");
 static_assert(offsetof(MinimalVkFramebufferCreateInfo, sType) == 0, "ABI drift");
 static_assert(offsetof(MinimalVkFramebufferCreateInfo, attachmentCount) == 32, "ABI drift: attachmentCount offset");
 static_assert(offsetof(MinimalVkFramebufferCreateInfo, pAttachments) == 40, "ABI drift: pAttachments offset");
@@ -3795,12 +4345,44 @@ struct MinimalVkRenderPassBeginInfo {
     const void*     pClearValues;
 };
 
+struct MinimalVkBlitSubresourceLayers {
+    uint32_t aspectMask;
+    uint32_t mipLevel;
+    uint32_t baseArrayLayer;
+    uint32_t layerCount;
+};
+
+struct MinimalVkBlitOffset3D {
+    int32_t x;
+    int32_t y;
+    int32_t z;
+};
+
+struct MinimalVkImageBlit {
+    MinimalVkBlitSubresourceLayers srcSubresource;
+    MinimalVkBlitOffset3D          srcOffsets[2];
+    MinimalVkBlitSubresourceLayers dstSubresource;
+    MinimalVkBlitOffset3D          dstOffsets[2];
+};
+static_assert(sizeof(MinimalVkImageBlit) == 80, "VkImageBlit ABI size mismatch");
+
 // Swapchain backbuffer tracking
 std::mutex g_swapchainMutex;
 std::unordered_map<void*, std::vector<void*>> g_swapchainImages;
 std::atomic<void*> g_activeSwapchain{ nullptr };
 std::atomic<uint32_t> g_activeImageIndex{ 0 };
 std::atomic<void*> g_activePhysicalDevice{ nullptr };
+std::atomic<uint32_t> g_swapchainFormat{ 0 };
+std::atomic<uint32_t> g_swapchainUsage{ 0 };
+std::atomic<uint32_t> g_swapchainWidth{ 0 };
+std::atomic<uint32_t> g_swapchainHeight{ 0 };
+
+inline bool IsSrgbSwapchainFormat(uint32_t fmt) {
+    return fmt == 43u /* R8G8B8A8_SRGB */ ||
+           fmt == 50u /* B8G8R8A8_SRGB */ ||
+           fmt == 56u /* A8B8G8R8_SRGB_PACK32 */ ||
+           fmt == 97u /* R16G16B16A16_SFLOAT */;
+}
 
 inline void* GetActiveSwapchainImage() {
     std::lock_guard<std::mutex> lock(g_swapchainMutex);
@@ -3843,10 +4425,18 @@ struct TrackedRenderPassAttachment {
     int32_t  format{ 0 };
     uint32_t samples{ 1 };
     uint32_t finalLayout{ 2 };
+    uint32_t loadOp{ 2 };
+    uint32_t initialLayout{ 0 };
 };
 
 struct TrackedRenderPass {
     bool                                     isCandidateGeometryPass{ false };
+    uint32_t                                 colorCount{ 0 };
+    bool                                     hasHdrColor{ false };
+    bool                                     hasDepth{ false };
+    bool                                     hasMsaa2x{ false };
+    uint32_t                                 maxDrawsSeen{ 0 };
+    bool                                     seenIndirectCount{ false };
     std::vector<TrackedRenderPassAttachment> attachments;
 };
 
@@ -3855,6 +4445,43 @@ std::unordered_map<void*, VulkanImageMetadata> g_images;
 std::unordered_map<void*, TrackedImageView> g_imageViews;
 std::unordered_map<void*, TrackedFramebuffer> g_framebuffers;
 std::unordered_map<void*, TrackedRenderPass> g_renderPasses;
+
+struct NativeQuarterFrameState {
+    void*    colorImage{ nullptr };
+    void*    depthImage{ nullptr };
+    void*    velocityImage{ nullptr };
+    uint32_t colorAspect{ 1 };
+    uint32_t depthAspect{ 2 };
+    uint32_t velocityAspect{ 1 };
+    uint32_t colorFinalLayout{ 5 };
+    uint32_t depthFinalLayout{ 3 };
+    uint32_t velocityFinalLayout{ 5 };
+    uint32_t colorFormat{ 0 };
+    uint32_t depthFormat{ 0 };
+    uint32_t velocityFormat{ 0 };
+    uint32_t colorSamples{ 1 };
+    uint32_t depthSamples{ 1 };
+    uint32_t frameIndex{ 0 };
+    bool     hasScenePass{ false };
+    bool     consumed{ false };
+};
+std::mutex g_nativeQuarterMutex;
+NativeQuarterFrameState g_nativeQuarterFrame{};
+
+struct FrameVelocityCache {
+    void*    image{ nullptr };
+    uint32_t aspect{ 1 };
+    uint32_t layout{ 5 };
+    uint32_t format{ 0 };
+    uint32_t frameIndex{ 0 };
+};
+FrameVelocityCache g_frameVelocity{};
+
+inline void ResetNativeQuarterFrameState() {
+    std::lock_guard<std::mutex> lock(g_nativeQuarterMutex);
+    g_nativeQuarterFrame = {};
+    g_frameVelocity = {};
+}
 
 struct ResolvedSceneAttachments {
     void*               colorImage{ nullptr };
@@ -3865,6 +4492,8 @@ struct ResolvedSceneAttachments {
     uint32_t            depthAspect{ 2 };
     uint32_t            velocityAspect{ 1 };
     uint32_t            colorFinalLayout{ 2 };
+    uint32_t            colorInitialLayout{ 0 };
+    uint32_t            colorLoadOp{ 2 };
     uint32_t            resolveFinalLayout{ 2 };
     uint32_t            depthFinalLayout{ 3 };
     uint32_t            velocityFinalLayout{ 2 };
@@ -3875,11 +4504,15 @@ struct ResolvedSceneAttachments {
     bool                colorIsSwapchain{ false };
     bool                rpTracked{ false };
     bool                rpCandidateGeometryPass{ true };
+    bool                rpRegistryNonEmpty{ false };
+    uint32_t            rpColorCount{ 0 };
+    uint32_t            rpMaxDrawsSeen{ 0 };
+    bool                rpSeenIndirectCount{ false };
 };
 
 inline bool IsVelocityCandidateFormat(int32_t fmt) {
-    // 2-component velocity vector formats: RG16_UNORM(78)/SNORM(79)/SFLOAT(83)/SINT(84), RG32_SFLOAT(103)/SINT(104)
-    return fmt == 78 || fmt == 79 || fmt == 83 || fmt == 84 || fmt == 103 || fmt == 104;
+    // True 2-component velocity vector formats: RG16_UNORM(77)/SNORM(78)/SFLOAT(83)/SINT(84), RG32_SFLOAT(103)/SINT(104)
+    return fmt == 77 || fmt == 78 || fmt == 83 || fmt == 84 || fmt == 103 || fmt == 104;
 }
 
 inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>& overrideViews,
@@ -3892,12 +4525,15 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
         int32_t             format{ 0 };
         uint32_t            aspectMask{ 0 };
         uint32_t            finalLayout{ 0 };
+        uint32_t            initialLayout{ 0 };
+        uint32_t            loadOp{ 2 };
         bool                hasFinalLayout{ false };
         VulkanImageMetadata meta{};
     };
     std::vector<ViewCandidate> candidates;
     {
         std::lock_guard<std::mutex> lock(g_attachmentMutex);
+        resolved.rpRegistryNonEmpty = !g_renderPasses.empty();
         const TrackedFramebuffer* fbPtr = nullptr;
         if (framebuffer) {
             auto fbit = g_framebuffers.find(framebuffer);
@@ -3912,6 +4548,9 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
                 rpPtr = &rpit->second;
                 resolved.rpTracked = true;
                 resolved.rpCandidateGeometryPass = rpPtr->isCandidateGeometryPass;
+                resolved.rpColorCount = rpPtr->colorCount;
+                resolved.rpMaxDrawsSeen = rpPtr->maxDrawsSeen;
+                resolved.rpSeenIndirectCount = rpPtr->seenIndirectCount;
             }
         }
 
@@ -3941,6 +4580,8 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
             }
             if (rpPtr && idx < rpPtr->attachments.size()) {
                 c.finalLayout = rpPtr->attachments[idx].finalLayout;
+                c.initialLayout = rpPtr->attachments[idx].initialLayout;
+                c.loadOp = rpPtr->attachments[idx].loadOp;
                 c.hasFinalLayout = true;
                 if (c.meta.format == 0 && rpPtr->attachments[idx].format > 0) {
                     c.meta.format = static_cast<uint32_t>(rpPtr->attachments[idx].format);
@@ -3954,6 +4595,7 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
     }
 
     // Check swapchain membership outside g_attachmentMutex to preserve strict lock hierarchy
+    bool velocityMatchedFormat = false;
     for (const auto& c : candidates) {
         const int32_t effectiveFormat = (c.format != 0) ? c.format : static_cast<int32_t>(c.meta.format);
         const bool isDepth = RenderTargetManager::IsVulkanDepthFormat(effectiveFormat) || ((c.aspectMask & 2u) != 0u);
@@ -3973,6 +4615,8 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
                 resolved.colorImage = c.image;
                 resolved.colorAspect = (c.aspectMask != 0u) ? c.aspectMask : 1u;
                 resolved.colorFinalLayout = (c.hasFinalLayout && c.finalLayout != 0u) ? c.finalLayout : 2u;
+                resolved.colorInitialLayout = c.initialLayout;
+                resolved.colorLoadOp = c.loadOp;
                 resolved.colorMeta = c.meta;
                 resolved.colorIsSwapchain = true;
             }
@@ -3992,13 +4636,16 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
             resolved.colorImage = c.image;
             resolved.colorAspect = (c.aspectMask != 0u) ? c.aspectMask : 1u;
             resolved.colorFinalLayout = attLayout;
+            resolved.colorInitialLayout = c.initialLayout;
+            resolved.colorLoadOp = c.loadOp;
             resolved.colorMeta = c.meta;
             resolved.colorIsSwapchain = false;
-        } else if (isVelFormat && !resolved.velocityImage) {
+        } else if (isVelFormat && (!resolved.velocityImage || !velocityMatchedFormat || (effectiveFormat == 83 && resolved.velocityMeta.format != 83u))) {
             resolved.velocityImage = c.image;
             resolved.velocityAspect = (c.aspectMask != 0u) ? c.aspectMask : 1u;
             resolved.velocityFinalLayout = attLayout;
             resolved.velocityMeta = c.meta;
+            velocityMatchedFormat = true;
         } else if (c.meta.samples <= 1u && !resolved.resolveColorImage && resolved.colorMeta.samples > 1u) {
             // Track 1x single-sample resolved offscreen color attachment separately from MSAA capture source (Item C-04)
             resolved.resolveColorImage = c.image;
@@ -4051,16 +4698,114 @@ struct PassSlot {
     std::atomic<uint32_t> velocityFinalLayout{ 2 };
     std::atomic<bool>     colorIsSwapchain{ false };
     std::atomic<bool>     rpCandidateGeometryPass{ true };
+    std::atomic<bool>     nativeQuarterPass{ false };
+    std::atomic<bool>     nativeQuarterJitterCandidate{ false };
+    std::atomic<bool>     nativeQuarterShifted{ false };
     std::atomic<bool>     isCandidateActive{ false }; // Per-command-buffer candidate flag (H-03)
     std::atomic<bool>     hasSavedViewport{ false }; // pendingFullViewport deferred rewrite for candidate pass (P-03)
     std::atomic<bool>     hasSavedScissor{ false };
+    std::atomic<bool>     hasIndirectCountDraws{ false };
     MinimalVkViewport     savedViewport{};
     MinimalVkRect2D       savedScissor{};
 };
 
-constexpr size_t kMaxTrackedPassSlots = 64;
+constexpr size_t kMaxTrackedPassSlots = 256;
 static PassSlot g_passSlots[kMaxTrackedPassSlots];
 static std::atomic<void*> g_verifiedSceneRenderPass{ nullptr };
+static std::atomic<bool>  g_loggedFirstScenePassSuccess{ false };
+
+constexpr uint32_t kMaxDiagHdrEntries = 24;
+struct DiagHdrEntry {
+    void*    rp{ nullptr };
+    uint32_t w{ 0 };
+    uint32_t h{ 0 };
+    uint32_t manyDraws{ 0 };
+};
+std::mutex                g_diagHdrMutex;
+DiagHdrEntry              g_diagHdrEntries[kMaxDiagHdrEntries]{};
+uint32_t                  g_diagHdrCount = 0;
+std::atomic<bool>         g_diagHdrExhausted{ false };
+
+constexpr uint32_t kMaxDiagDispatchEntries = 24;
+struct DiagDispatchEntry {
+    uint32_t gx{ 0 };
+    uint32_t gy{ 0 };
+    uint32_t gz{ 0 };
+};
+std::mutex                g_diagDispatchMutex;
+DiagDispatchEntry         g_diagDispatchEntries[kMaxDiagDispatchEntries]{};
+uint32_t                  g_diagDispatchCount = 0;
+std::atomic<bool>         g_diagDispatchExhausted{ false };
+
+constexpr uint32_t kMaxDiagFrameLines = 160;
+constexpr uint32_t kNoCaptureFrame = 0xFFFFFFFFu;
+std::atomic<uint32_t>     g_diagF1TargetFrame{ kNoCaptureFrame };
+std::atomic<uint32_t>     g_diagF1LineCount{ 0 };
+std::atomic<bool>         g_diagF1Done{ false };
+
+inline void ResetDiagF1Capture() {
+    g_diagF1TargetFrame.store(kNoCaptureFrame, std::memory_order_release);
+    g_diagF1LineCount.store(0u, std::memory_order_release);
+    g_diagF1Done.store(false, std::memory_order_release);
+}
+
+inline bool TryReserveDiagF1Line(uint32_t curFrame, uint32_t& outSeq) {
+    if (g_diagF1Done.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const uint32_t target = g_diagF1TargetFrame.load(std::memory_order_acquire);
+    if (target == kNoCaptureFrame || curFrame < target) {
+        return false;
+    }
+    if (curFrame > target) {
+        if (!g_diagF1Done.exchange(true, std::memory_order_acq_rel)) {
+            const uint32_t rawCaptured = g_diagF1LineCount.load(std::memory_order_relaxed);
+            const uint32_t captured = (rawCaptured < kMaxDiagFrameLines) ? rawCaptured : kMaxDiagFrameLines;
+            CBR_LOG_INFO("[DIAG-F1] Frame %u capture complete (%u lines).", target, captured);
+        }
+        return false;
+    }
+    const uint32_t seq = g_diagF1LineCount.fetch_add(1u, std::memory_order_relaxed);
+    if (seq >= kMaxDiagFrameLines) {
+        if (!g_diagF1Done.exchange(true, std::memory_order_acq_rel)) {
+            CBR_LOG_INFO("[DIAG-F1] Frame %u capture reached cap (%u lines).", target, kMaxDiagFrameLines);
+        }
+        return false;
+    }
+    outSeq = seq + 1u;
+    return true;
+}
+
+inline void ResetDiagnosticsTrackers() {
+    {
+        std::lock_guard<std::mutex> lock(g_diagHdrMutex);
+        g_diagHdrCount = 0;
+        g_diagHdrExhausted.store(false, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_diagDispatchMutex);
+        g_diagDispatchCount = 0;
+        g_diagDispatchExhausted.store(false, std::memory_order_release);
+    }
+    ResetDiagF1Capture();
+    ResetNativeQuarterFrameState();
+}
+
+inline void ResetAllPassSlots() {
+    for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
+        g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
+        g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
+        g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
+        g_passSlots[i].nativeQuarterPass.store(false, std::memory_order_relaxed);
+        g_passSlots[i].nativeQuarterJitterCandidate.store(false, std::memory_order_relaxed);
+        g_passSlots[i].nativeQuarterShifted.store(false, std::memory_order_relaxed);
+        g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
+        g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
+        g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
+        g_passSlots[i].hasSavedScissor.store(false, std::memory_order_relaxed);
+        g_passSlots[i].hasIndirectCountDraws.store(false, std::memory_order_relaxed);
+    }
+}
 
 inline PassSlot* GetOrCreatePassSlot(void* cmdBuffer) {
     if (!cmdBuffer) return nullptr;
@@ -4122,11 +4867,24 @@ inline bool CanDownscaleCommandBuffer(void* commandBuffer) {
     return true;
 }
 
-inline void IncrementDrawCount(void* cmdBuffer) {
-    // Per-command-buffer candidate check (H-03): safe for multi-threaded recording and static viewports
+inline void IncrementDrawCount(void* cmdBuffer, uint32_t count = 1u) {
+    // Count draws for any active render pass on this commandBuffer (supports depthless/fullscreen telemetry + CBR H-03)
+    if (count == 0u) return;
     PassSlot* slot = FindPassSlot(cmdBuffer);
-    if (slot && slot->isCandidateActive.load(std::memory_order_relaxed)) {
-        slot->drawCount.fetch_add(1, std::memory_order_relaxed);
+    if (slot &&
+        slot->renderWidth.load(std::memory_order_relaxed) > 0u &&
+        slot->renderHeight.load(std::memory_order_relaxed) > 0u) {
+        slot->drawCount.fetch_add(count, std::memory_order_relaxed);
+    }
+}
+
+inline void MarkIndirectCountDraw(void* cmdBuffer) {
+    PassSlot* slot = FindPassSlot(cmdBuffer);
+    if (slot &&
+        slot->renderWidth.load(std::memory_order_relaxed) > 0u &&
+        slot->renderHeight.load(std::memory_order_relaxed) > 0u) {
+        slot->hasIndirectCountDraws.store(true, std::memory_order_relaxed);
+        slot->drawCount.fetch_add(1u, std::memory_order_relaxed);
     }
 }
 
@@ -4135,6 +4893,7 @@ int Hooked_vkQueuePresentKHR(void* queue, const void* pPresentInfo) {
         return kVkErrorInitializationFailed;
     }
 
+    static std::atomic<bool> s_loggedFirstPresent{ false };
     g_pendingResolveColorImage.store(nullptr, std::memory_order_relaxed);
 
     void* presentTarget = queue;
@@ -4157,6 +4916,9 @@ int Hooked_vkQueuePresentKHR(void* queue, const void* pPresentInfo) {
             }
         }
     }
+    if (!s_loggedFirstPresent.exchange(true, std::memory_order_relaxed)) {
+        CBR_LOG_INFO("First vkQueuePresentKHR intercepted (queue=%p, target=%p).", queue, presentTarget);
+    }
 
     // Exceptions must never propagate into the game's render thread.
     try {
@@ -4178,38 +4940,98 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
         return kVkErrorInitializationFailed;
     }
     CBR_LOG_INFO("Vulkan Swapchain creation intercepted.");
-    const int result = g_Original_vkCreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
-    if (result == 0) { // VK_SUCCESS
-        uint32_t w = 0, h = 0;
-        if (pCreateInfo) {
-            uint32_t sType = 0;
-            std::memcpy(&sType, pCreateInfo, sizeof(sType));
-            constexpr uint32_t kVkStructureTypeSwapchainCreateInfoKHR = 1000001000;
-            if (sType == kVkStructureTypeSwapchainCreateInfoKHR) {
-                MinimalVkSwapchainCreateInfoKHR info{};
-                std::memcpy(&info, pCreateInfo, sizeof(info));
-                w = info.imageExtent.width;
-                h = info.imageExtent.height;
-                if (w < 2 || h < 2 || w > 16384 || h > 16384) { w = 0; h = 0; } // untrusted: let engine ignore
-            } else {
-                CBR_LOG_WARN("vkCreateSwapchainKHR: unexpected sType (%u), skipping extent extraction.", sType);
+
+    uint32_t w = 0, h = 0;
+    uint32_t swpFmt = 0;
+    uint32_t swpUsage = 0;
+    MinimalVkSwapchainCreateInfoKHR modInfo{};
+    bool hasValidInfo = false;
+    bool passModifiedInfo = false;
+
+    if (pCreateInfo) {
+        uint32_t sType = 0;
+        std::memcpy(&sType, pCreateInfo, sizeof(sType));
+        constexpr uint32_t kVkStructureTypeSwapchainCreateInfoKHR = 1000001000;
+        if (sType == kVkStructureTypeSwapchainCreateInfoKHR) {
+            std::memcpy(&modInfo, pCreateInfo, sizeof(modInfo));
+            hasValidInfo = true;
+            w = modInfo.imageExtent.width;
+            h = modInfo.imageExtent.height;
+            swpFmt = static_cast<uint32_t>(modInfo.imageFormat);
+            swpUsage = modInfo.imageUsage;
+            if (w < 2 || h < 2 || w > 16384 || h > 16384) { w = 0; h = 0; }
+
+            // Ensure TRANSFER_SRC | TRANSFER_DST on swapchain images when surface caps permit so
+            // RAGE 8 Guided Tonemap Present can read/composite cleanly without altering present format.
+#if defined(_WIN32)
+            void* physDev = g_activePhysicalDevice.load(std::memory_order_acquire);
+            if (physDev && modInfo.surface != 0) {
+                HMODULE vkMod = GetModuleHandleA("vulkan-1.dll");
+                auto pfnCaps = vkMod
+                    ? reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+                          reinterpret_cast<void*>(GetProcAddress(vkMod, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")))
+                    : nullptr;
+                if (pfnCaps) {
+                    MinimalVkSurfaceCapabilitiesKHR caps{};
+                    if (pfnCaps(physDev, modInfo.surface, &caps) == 0) {
+                        constexpr uint32_t kTransferBits = 0x00000003u; // TRANSFER_SRC | TRANSFER_DST
+                        const uint32_t extra = (caps.supportedUsageFlags & kTransferBits) & ~modInfo.imageUsage;
+                        if (extra != 0u) {
+                            modInfo.imageUsage |= extra;
+                            swpUsage = modInfo.imageUsage;
+                            passModifiedInfo = true;
+                        }
+                    }
+                }
             }
+#endif
+        } else {
+            CBR_LOG_WARN("vkCreateSwapchainKHR: unexpected sType (%u), skipping extent extraction.", sType);
+        }
+    }
+
+    int result = g_Original_vkCreateSwapchainKHR(
+        device, passModifiedInfo ? static_cast<const void*>(&modInfo) : pCreateInfo, pAllocator, pSwapchain);
+    if (result != 0 && passModifiedInfo) {
+        if (hasValidInfo) {
+            MinimalVkSwapchainCreateInfoKHR origCopy{};
+            std::memcpy(&origCopy, pCreateInfo, sizeof(origCopy));
+            swpUsage = origCopy.imageUsage;
+        }
+        result = g_Original_vkCreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+    }
+
+    if (result == 0) { // VK_SUCCESS
+        if (hasValidInfo) {
+            g_swapchainFormat.store(swpFmt, std::memory_order_release);
+            g_swapchainUsage.store(swpUsage, std::memory_order_release);
+            g_swapchainWidth.store(w, std::memory_order_release);
+            g_swapchainHeight.store(h, std::memory_order_release);
         }
         try {
+            if (device) {
+                g_activeDevice.store(device, std::memory_order_release);
+            }
+            ResetNativeQuarterFrameState();
             CBREngine::Get().OnSwapchainRecreated(w, h);
             void* physDev = g_activePhysicalDevice.load();
-            RenderTargetManager::Get().CreateVulkanResources(device, physDev);
+            const bool rtmOk = RenderTargetManager::Get().CreateVulkanResources(device, physDev);
             ReconstructionPass::Get().ResetLayoutTransitions();
-            ReconstructionPass::Get().InitializeVulkan(device, physDev);
-            const auto& res = RenderTargetManager::Get().GetVulkanResources();
-            ReconstructionPass::Get().UpdateVulkanPingPongDescriptors(
-                res.quarterColor.view, res.quarterDepth.view,
-                res.historyColor[0].view, res.historyDepth[0].view,
-                res.historyColor[1].view, res.historyDepth[1].view,
-                res.velocity.view,
-                res.outputColor.view, res.outputDepth.view,
-                res.linearSampler, res.pointSampler
-            );
+            const bool rpOk = ReconstructionPass::Get().InitializeVulkan(device, physDev);
+            bool descOk = false;
+            if (rtmOk && rpOk) {
+                const auto& res = RenderTargetManager::Get().GetVulkanResources();
+                descOk = ReconstructionPass::Get().UpdateVulkanPingPongDescriptors(
+                    res.quarterColor.view, res.quarterDepth.view,
+                    res.historyColor[0].view, res.historyDepth[0].view,
+                    res.historyColor[1].view, res.historyDepth[1].view,
+                    res.velocity.view,
+                    res.outputColor.view, res.outputDepth.view,
+                    res.linearSampler, res.pointSampler
+                );
+            }
+            CBR_LOG_INFO("Swapchain %ux%u initialized: fmt=%u usage=0x%X RTM=%d, Pipeline=%d, Descriptors=%d (device=%p, physDev=%p).",
+                         w, h, swpFmt, swpUsage, rtmOk ? 1 : 0, rpOk ? 1 : 0, descOk ? 1 : 0, device, physDev);
         } catch (...) {}
     }
     return result;
@@ -4231,17 +5053,165 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
         g_framebuffers.clear();
         g_renderPasses.clear();
     }
-    for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
-        g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
-        g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
-        g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
-        g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
-        g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
-        g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
-        g_passSlots[i].hasSavedScissor.store(false, std::memory_order_relaxed);
-    }
+    ResetAllPassSlots();
+    ResetDiagnosticsTrackers();
     g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
-    return g_Original_vkCreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
+    g_loggedFirstScenePassSuccess.store(false, std::memory_order_relaxed);
+
+    bool sampleRateSupported = false;
+    if (physicalDevice) {
+        PFN_vkGetPhysicalDeviceFeatures pfnGetFeats = nullptr;
+#if defined(_WIN32)
+        HMODULE mod = GetModuleHandleA("vulkan-1.dll");
+        if (mod) {
+            pfnGetFeats = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
+                reinterpret_cast<void*>(GetProcAddress(mod, "vkGetPhysicalDeviceFeatures")));
+        }
+#endif
+        if (!pfnGetFeats && g_Original_vkGetInstanceProcAddr) {
+            pfnGetFeats = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
+                g_Original_vkGetInstanceProcAddr(nullptr, "vkGetPhysicalDeviceFeatures"));
+        }
+        if (pfnGetFeats) {
+            MinimalVkPhysicalDeviceFeatures supported{};
+            pfnGetFeats(physicalDevice, &supported);
+            sampleRateSupported = (supported.features[kVkFeatureSampleRateShadingIndex] != 0u);
+        }
+    }
+
+    bool extSampleLocationsFound = false;
+    bool sampleRateShadingEnabled = false;
+    MinimalVkDeviceCreateInfo modDevInfo{};
+    MinimalVkPhysicalDeviceFeatures modFeatures{};
+    MinimalVkPhysicalDeviceFeatures2 modFeatures2{};
+    bool useModifiedDevInfo = false;
+
+    if (pCreateInfo) {
+        uint32_t devSType = 0;
+        std::memcpy(&devSType, pCreateInfo, sizeof(devSType));
+        constexpr uint32_t kVkStructureTypeDeviceCreateInfo = 3u;
+        constexpr uint32_t kVkStructureTypePhysicalDeviceFeatures2 = 1000059000u;
+        if (devSType == kVkStructureTypeDeviceCreateInfo) {
+            std::memcpy(&modDevInfo, pCreateInfo, sizeof(modDevInfo));
+            if (modDevInfo.enabledExtensionCount > 0u && modDevInfo.enabledExtensionCount < 4096u &&
+                modDevInfo.ppEnabledExtensionNames != nullptr) {
+                for (uint32_t ei = 0u; ei < modDevInfo.enabledExtensionCount; ++ei) {
+                    const char* extName = modDevInfo.ppEnabledExtensionNames[ei];
+                    if (extName && std::strcmp(extName, "VK_EXT_sample_locations") == 0) {
+                        extSampleLocationsFound = true;
+                        break;
+                    }
+                }
+            }
+            if (sampleRateSupported && ConfigManager::Get().GetConfig().msaaSamples == 2u) {
+                if (modDevInfo.pEnabledFeatures != nullptr) {
+                    std::memcpy(&modFeatures, modDevInfo.pEnabledFeatures, sizeof(modFeatures));
+                    if (modFeatures.features[kVkFeatureSampleRateShadingIndex] == 0u) {
+                        modFeatures.features[kVkFeatureSampleRateShadingIndex] = 1u;
+                        modDevInfo.pEnabledFeatures = &modFeatures;
+                        useModifiedDevInfo = true;
+                    }
+                    sampleRateShadingEnabled = true;
+                } else if (modDevInfo.pNext != nullptr) {
+                    uint32_t nextSType = 0u;
+                    std::memcpy(&nextSType, modDevInfo.pNext, sizeof(nextSType));
+                    if (nextSType == kVkStructureTypePhysicalDeviceFeatures2) {
+                        std::memcpy(&modFeatures2, modDevInfo.pNext, sizeof(modFeatures2));
+                        if (modFeatures2.features.features[kVkFeatureSampleRateShadingIndex] == 0u) {
+                            modFeatures2.features.features[kVkFeatureSampleRateShadingIndex] = 1u;
+                            modDevInfo.pNext = &modFeatures2;
+                            useModifiedDevInfo = true;
+                        }
+                        sampleRateShadingEnabled = true;
+                    } else {
+                        // Scan pNext for Features2 before falling back to pEnabledFeatures
+                        bool hasFeatures2 = false;
+                        const void* cursor = modDevInfo.pNext;
+                        for (int hop = 0; hop < 16 && cursor != nullptr; ++hop) {
+                            uint32_t nodeSType = 0u;
+                            std::memcpy(&nodeSType, cursor, sizeof(nodeSType));
+                            if (nodeSType == kVkStructureTypePhysicalDeviceFeatures2) {
+                                MinimalVkPhysicalDeviceFeatures2 f2{};
+                                std::memcpy(&f2, cursor, sizeof(f2));
+                                sampleRateShadingEnabled = (f2.features.features[kVkFeatureSampleRateShadingIndex] != 0u);
+                                hasFeatures2 = true;
+                                break;
+                            }
+                            struct MinimalVkBaseInStructure {
+                                uint32_t    sType;
+                                const void* pNext;
+                            };
+                            MinimalVkBaseInStructure base{};
+                            std::memcpy(&base, cursor, sizeof(base));
+                            cursor = base.pNext;
+                        }
+                        if (!hasFeatures2) {
+                            modFeatures.features[kVkFeatureSampleRateShadingIndex] = 1u;
+                            modDevInfo.pEnabledFeatures = &modFeatures;
+                            useModifiedDevInfo = true;
+                            sampleRateShadingEnabled = true;
+                        }
+                    }
+                } else {
+                    modFeatures.features[kVkFeatureSampleRateShadingIndex] = 1u;
+                    modDevInfo.pEnabledFeatures = &modFeatures;
+                    useModifiedDevInfo = true;
+                    sampleRateShadingEnabled = true;
+                }
+            }
+        }
+    }
+
+    int res = g_Original_vkCreateDevice(
+        physicalDevice, useModifiedDevInfo ? static_cast<const void*>(&modDevInfo) : pCreateInfo, pAllocator, pDevice);
+    if (res != 0 && useModifiedDevInfo) {
+        res = g_Original_vkCreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
+        sampleRateShadingEnabled = false;
+    }
+    if (res == 0 && pDevice && *pDevice) {
+        g_activeDevice.store(*pDevice, std::memory_order_release);
+        g_extSampleLocationsActive.store(extSampleLocationsFound, std::memory_order_release);
+        g_sampleRateShadingActive.store(sampleRateShadingEnabled, std::memory_order_release);
+        ReconstructionPass::Get().SetForceStrategyA(!extSampleLocationsFound);
+        const auto& devCfg = ConfigManager::Get().GetConfig();
+        const char* reqStrat = (devCfg.samplingStrategy == SamplingStrategy::StrategyB) ? "StrategyB" : "StrategyA";
+        const char* effStrat = (devCfg.samplingStrategy == SamplingStrategy::StrategyB && extSampleLocationsFound)
+                                   ? "StrategyB"
+                                   : "StrategyA";
+        CBR_LOG_INFO("vkCreateDevice succeeded: device=%p (physDev=%p, sampleRateShading=%d, extSampleLocations=%d, requestedStrategy=%s, effectiveStrategy=%s).",
+                     *pDevice, physicalDevice, sampleRateShadingEnabled ? 1 : 0, extSampleLocationsFound ? 1 : 0,
+                     reqStrat, effStrat);
+        if (devCfg.samplingStrategy == SamplingStrategy::StrategyB && !extSampleLocationsFound) {
+            CBR_LOG_WARN("SamplingStrategy = StrategyB requested, but VK_EXT_sample_locations is absent on device (extSampleLocations=0). Effective strategy: StrategyA (viewport shift).");
+        }
+    }
+    return res;
+}
+
+void Hooked_vkDestroyDevice(void* device, const void* pAllocator) {
+    if (device) {
+        if (device == g_activeDevice.load(std::memory_order_acquire)) {
+            g_activeDevice.store(nullptr, std::memory_order_release);
+        }
+        if (device == RenderTargetManager::Get().GetVulkanDevice()) {
+            ReconstructionPass::Get().Shutdown();
+            RenderTargetManager::Get().DestroyVulkanResources();
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_attachmentMutex);
+            g_images.clear();
+            g_imageViews.clear();
+            g_framebuffers.clear();
+            g_renderPasses.clear();
+        }
+        g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
+        ResetAllPassSlots();
+        ResetDiagnosticsTrackers();
+        CBR_LOG_INFO("vkDestroyDevice intercepted for device %p.", device);
+    }
+    if (g_Original_vkDestroyDevice) {
+        g_Original_vkDestroyDevice(device, pAllocator);
+    }
 }
 
 void Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAllocator) {
@@ -4256,25 +5226,13 @@ void Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAl
             g_activeImageIndex.store(0);
         }
         g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
-        // Purge tracked image/view/framebuffer/renderpass maps so swapchain recreation / window resize
-        // / alt-tab does not retain stale pointers or match recycled driver handles
-        {
-            std::lock_guard<std::mutex> lock(g_attachmentMutex);
-            g_images.clear();
-            g_imageViews.clear();
-            g_framebuffers.clear();
-            g_renderPasses.clear();
-        }
+        // Preserve device-lifetime g_images/g_imageViews/g_framebuffers/g_renderPasses across swapchain
+        // recreations: RDR2 creates VkRenderPass and offscreen G-Buffer/HDR handles once per device and reuses
+        // them across Alt+Tab / fullscreen toggles. Individual vkDestroy* hooks and vkCreateDevice clear stale handles.
         // Item M-08: Reset pass slot tracking metadata on swapchain destruction
-        for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
-            g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
-            g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
-            g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
-            g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
-            g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
-            g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
-            g_passSlots[i].hasSavedScissor.store(false, std::memory_order_relaxed);
-        }
+        ResetAllPassSlots();
+        ResetDiagF1Capture();
+        ResetNativeQuarterFrameState();
         CBR_LOG_INFO("Vulkan swapchain %p destroyed; resources purged from tracking map.", swapchain);
     }
     if (g_Original_vkDestroySwapchainKHR) {
@@ -4288,11 +5246,27 @@ int Hooked_vkGetSwapchainImagesKHR(void* device, void* swapchain, uint32_t* pSwa
     }
     int result = g_Original_vkGetSwapchainImagesKHR(device, swapchain, pSwapchainImageCount, pSwapchainImages);
     if (result == 0 && pSwapchainImages && pSwapchainImageCount && *pSwapchainImageCount > 0) {
-        std::lock_guard<std::mutex> lock(g_swapchainMutex);
-        auto& imgs = g_swapchainImages[swapchain];
-        imgs.clear();
-        for (uint32_t i = 0; i < *pSwapchainImageCount; ++i) {
-            imgs.push_back(pSwapchainImages[i]);
+        {
+            std::lock_guard<std::mutex> lock(g_swapchainMutex);
+            auto& imgs = g_swapchainImages[swapchain];
+            imgs.clear();
+            for (uint32_t i = 0; i < *pSwapchainImageCount; ++i) {
+                imgs.push_back(pSwapchainImages[i]);
+            }
+        }
+        {
+            VulkanImageMetadata swpMeta{};
+            swpMeta.width = g_swapchainWidth.load(std::memory_order_acquire);
+            swpMeta.height = g_swapchainHeight.load(std::memory_order_acquire);
+            swpMeta.format = g_swapchainFormat.load(std::memory_order_acquire);
+            swpMeta.samples = 1u;
+            swpMeta.usage = g_swapchainUsage.load(std::memory_order_acquire);
+            std::lock_guard<std::mutex> attLock(g_attachmentMutex);
+            for (uint32_t i = 0; i < *pSwapchainImageCount; ++i) {
+                if (pSwapchainImages[i]) {
+                    g_images[pSwapchainImages[i]] = swpMeta;
+                }
+            }
         }
         CBR_LOG_INFO("vkGetSwapchainImagesKHR: %u swapchain image(s) captured for swapchain %p (device %p).",
                      *pSwapchainImageCount, swapchain, device);
@@ -4331,31 +5305,90 @@ int Hooked_vkCreateImage(void* device, const MinimalVkImageCreateInfo* pCreateIn
     if (!g_Original_vkCreateImage) {
         return kVkErrorInitializationFailed;
     }
-    const int result = g_Original_vkCreateImage(device, pCreateInfo, pAllocator, pImage);
-    if (result == 0 && pImage && *pImage && pCreateInfo) {
-        uint32_t sType = 0;
+
+    uint32_t sType = 0;
+    constexpr uint32_t kVkStructureTypeImageCreateInfo = 14u;
+    if (pCreateInfo) {
         std::memcpy(&sType, pCreateInfo, sizeof(sType));
-        constexpr uint32_t kVkStructureTypeImageCreateInfo = 14;
-        if (sType == kVkStructureTypeImageCreateInfo) {
-            MinimalVkImageCreateInfo info{};
-            std::memcpy(&info, pCreateInfo, sizeof(info));
-            VulkanImageMetadata meta{};
-            meta.width = info.extent.width;
-            meta.height = info.extent.height;
-            meta.format = info.format;
-            meta.samples = info.samples;
-            meta.usage = info.usage;
-            std::lock_guard<std::mutex> lock(g_attachmentMutex);
-            g_images[*pImage] = meta;
+    }
+
+    MinimalVkFullImageCreateInfo augmentedInfo{};
+    bool usedAugmented = false;
+    bool calledOrig = false;
+    int result = -1;
+
+    if (pCreateInfo && sType == kVkStructureTypeImageCreateInfo) {
+        std::memcpy(&augmentedInfo, pCreateInfo, sizeof(augmentedInfo));
+        constexpr uint32_t kVkImageUsageTransferSrcBit = 0x00000001u;
+        constexpr uint32_t kVkImageUsageTransferDstBit = 0x00000002u;
+        constexpr uint32_t kVkImageUsageColorAttBit = 0x00000010u;
+        constexpr uint32_t kVkImageUsageDepthAttBit = 0x00000020u;
+        constexpr uint32_t kVkImageUsageTransientBit = 0x00000040u;
+
+        uint32_t extraUsage = 0u;
+        if (augmentedInfo.imageType == 1u && augmentedInfo.tiling == 0u &&
+            (augmentedInfo.usage & kVkImageUsageTransientBit) == 0u &&
+            augmentedInfo.extent.width >= 64u && augmentedInfo.extent.height >= 64u) {
+            if ((augmentedInfo.usage & kVkImageUsageColorAttBit) != 0u) {
+                extraUsage |= (kVkImageUsageTransferSrcBit | kVkImageUsageTransferDstBit);
+            }
+            if ((augmentedInfo.usage & kVkImageUsageDepthAttBit) != 0u) {
+                extraUsage |= kVkImageUsageTransferSrcBit;
+            }
         }
+        if ((extraUsage & ~augmentedInfo.usage) != 0u) {
+            augmentedInfo.usage |= extraUsage;
+            usedAugmented = true;
+            calledOrig = true;
+            result = g_Original_vkCreateImage(
+                device,
+                reinterpret_cast<const MinimalVkImageCreateInfo*>(&augmentedInfo),
+                pAllocator,
+                pImage);
+            if (result != 0) {
+                usedAugmented = false;
+                result = g_Original_vkCreateImage(device, pCreateInfo, pAllocator, pImage);
+            }
+        }
+    }
+
+    if (!calledOrig) {
+        result = g_Original_vkCreateImage(device, pCreateInfo, pAllocator, pImage);
+    }
+
+    if (result == 0 && pImage && *pImage && pCreateInfo && sType == kVkStructureTypeImageCreateInfo) {
+        MinimalVkImageCreateInfo info{};
+        if (usedAugmented) {
+            std::memcpy(&info, &augmentedInfo, sizeof(info));
+        } else {
+            std::memcpy(&info, pCreateInfo, sizeof(info));
+        }
+        VulkanImageMetadata meta{};
+        meta.width = info.extent.width;
+        meta.height = info.extent.height;
+        meta.format = info.format;
+        meta.samples = info.samples;
+        meta.usage = info.usage;
+        std::lock_guard<std::mutex> lock(g_attachmentMutex);
+        g_images[*pImage] = meta;
     }
     return result;
 }
 
 void Hooked_vkDestroyImage(void* device, void* image, const void* pAllocator) {
     if (image) {
-        std::lock_guard<std::mutex> lock(g_attachmentMutex);
-        g_images.erase(image);
+        {
+            std::lock_guard<std::mutex> lock(g_attachmentMutex);
+            g_images.erase(image);
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_nativeQuarterMutex);
+            if (g_nativeQuarterFrame.colorImage == image ||
+                g_nativeQuarterFrame.depthImage == image ||
+                g_nativeQuarterFrame.velocityImage == image) {
+                g_nativeQuarterFrame = {};
+            }
+        }
     }
     if (g_Original_vkDestroyImage) {
         g_Original_vkDestroyImage(device, image, pAllocator);
@@ -4430,6 +5463,25 @@ void Hooked_vkDestroyFramebuffer(void* device, void* framebuffer, const void* pA
     }
 }
 
+inline bool IsAcceptedDepthFinalLayout(uint32_t finalLayout) {
+    return finalLayout == 1u /* GENERAL */ ||
+           finalLayout == 3u /* DEPTH_STENCIL_ATTACHMENT_OPTIMAL */ ||
+           finalLayout == 4u /* DEPTH_STENCIL_READ_ONLY_OPTIMAL */ ||
+           finalLayout == 5u /* SHADER_READ_ONLY_OPTIMAL */ ||
+           finalLayout == 1000117000u /* DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL */ ||
+           finalLayout == 1000117001u /* DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL */ ||
+           finalLayout == 1000241000u /* DEPTH_READ_ONLY_OPTIMAL */ ||
+           finalLayout == 1000241001u /* DEPTH_ATTACHMENT_OPTIMAL */ ||
+           finalLayout == 1000314000u /* ATTACHMENT_OPTIMAL */ ||
+           finalLayout == 1000314001u /* READ_ONLY_OPTIMAL */;
+}
+
+inline bool IsHdrColorFormat(int32_t fmt) {
+    return fmt == 97  /* R16G16B16A16_SFLOAT */ ||
+           fmt == 122 /* B10G11R11_UFLOAT_PACK32 */ ||
+           fmt == 109 /* R32G32B32A32_SFLOAT */;
+}
+
 inline void RecordTrackedRenderPass(void* rpHandle, const std::vector<TrackedRenderPassAttachment>& atts) {
     TrackedRenderPass rp{};
     rp.attachments = atts;
@@ -4439,19 +5491,25 @@ inline void RecordTrackedRenderPass(void* rpHandle, const std::vector<TrackedRen
     bool hasVelocityFmt = false;
     bool depthFinalLayoutValid = false;
     uint32_t colorCount = 0;
+    int32_t depthFmt = 0;
+    uint32_t depthLayout = 0;
+    int32_t firstColorFmt = 0;
     for (const auto& att : rp.attachments) {
         if (RenderTargetManager::IsVulkanDepthFormat(att.format)) {
             hasDepth = true;
-            // Accepted depth final layouts (H-02): DEPTH_STENCIL_ATTACHMENT_OPTIMAL (3),
-            // DEPTH_STENCIL_READ_ONLY_OPTIMAL (4), SHADER_READ_ONLY_OPTIMAL (5), or DEPTH_READ_ONLY_OPTIMAL (1000241000)
-            if (att.finalLayout == 3u || att.finalLayout == 4u || att.finalLayout == 5u || att.finalLayout == 1000241000u) {
+            if (depthFmt == 0) {
+                depthFmt = att.format;
+                depthLayout = att.finalLayout;
+            }
+            if (IsAcceptedDepthFinalLayout(att.finalLayout)) {
                 depthFinalLayoutValid = true;
             }
         } else {
             ++colorCount;
-            if (att.format == 97 /* R16G16B16A16_SFLOAT */ ||
-                att.format == 122 /* B10G11R11_UFLOAT_PACK32 */ ||
-                att.format == 109 /* R32G32B32A32_SFLOAT */) {
+            if (firstColorFmt == 0) {
+                firstColorFmt = att.format;
+            }
+            if (IsHdrColorFormat(att.format)) {
                 hasHdrColor = true;
             }
             if (IsVelocityCandidateFormat(att.format)) {
@@ -4462,6 +5520,10 @@ inline void RecordTrackedRenderPass(void* rpHandle, const std::vector<TrackedRen
             }
         }
     }
+    rp.colorCount = colorCount;
+    rp.hasHdrColor = hasHdrColor;
+    rp.hasDepth = hasDepth;
+    rp.hasMsaa2x = hasMsaa2x;
     const uint32_t targetSamples = RenderTargetManager::Get().GetDimensions().msaaSamples;
     const auto& config = ConfigManager::Get().GetConfig();
     if (config.forcedSceneRenderPassHandle != 0) {
@@ -4472,10 +5534,19 @@ inline void RecordTrackedRenderPass(void* rpHandle, const std::vector<TrackedRen
     }
     if (rp.isCandidateGeometryPass) {
         for (const auto& att : rp.attachments) {
-            if (att.format == 126 || att.format == 130) {
+            if (att.format == 124 || att.format == 126 || att.format == 129 || att.format == 130) {
                 RenderTargetManager::Get().SetPreferredVulkanDepthFormat(static_cast<uint32_t>(att.format));
                 break;
             }
+        }
+    }
+    if (rp.isCandidateGeometryPass || (hasDepth && colorCount > 0)) {
+        static std::atomic<uint32_t> s_rpLogCount{ 0 };
+        if (s_rpLogCount.fetch_add(1, std::memory_order_relaxed) < 32u) {
+            CBR_LOG_INFO("Tracked VkRenderPass %p: candidate=%d hdr=%d depth=%d(fmt=%d,layout=%u) colors=%u(firstFmt=%d) msaa2x=%d vel=%d",
+                         rpHandle, rp.isCandidateGeometryPass ? 1 : 0, hasHdrColor ? 1 : 0,
+                         hasDepth ? 1 : 0, depthFmt, depthLayout, colorCount, firstColorFmt,
+                         hasMsaa2x ? 1 : 0, hasVelocityFmt ? 1 : 0);
         }
     }
     std::lock_guard<std::mutex> lock(g_attachmentMutex);
@@ -4500,7 +5571,7 @@ int Hooked_vkCreateRenderPass(void* device, const MinimalVkRenderPassCreateInfo*
                 for (uint32_t i = 0; i < info.attachmentCount; ++i) {
                     MinimalVkAttachmentDescription desc{};
                     std::memcpy(&desc, &info.pAttachments[i], sizeof(desc));
-                    atts.push_back({ desc.format, desc.samples, desc.finalLayout });
+                    atts.push_back({ desc.format, desc.samples, desc.finalLayout, desc.loadOp, desc.initialLayout });
                 }
                 RecordTrackedRenderPass(*pRenderPass, atts);
             }
@@ -4528,7 +5599,7 @@ inline int HandleCreateRenderPass2(Fn origFn, void* device, const void* pCreateI
                 for (uint32_t i = 0; i < info.attachmentCount; ++i) {
                     MinimalVkAttachmentDescription2 desc{};
                     std::memcpy(&desc, &info.pAttachments[i], sizeof(desc));
-                    atts.push_back({ desc.format, desc.samples, desc.finalLayout });
+                    atts.push_back({ desc.format, desc.samples, desc.finalLayout, desc.loadOp, desc.initialLayout });
                 }
                 RecordTrackedRenderPass(*pRenderPass, atts);
             }
@@ -4626,137 +5697,723 @@ void Hooked_vkGetPhysicalDeviceMemoryProperties(void* physicalDevice, void* pMem
     }
 }
 
-void Hooked_vkCmdSetViewport(void* commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const MinimalVkViewport* pViewports) {
-    if (!g_Original_vkCmdSetViewport) return;
+inline uint32_t SafeViewportExtentU32(float val) {
+    if (!std::isfinite(val)) return 0u;
+    const float absVal = std::fabs(val);
+    if (absVal >= static_cast<float>(0x7FFFFFFFu)) return 0u;
+    return static_cast<uint32_t>(absVal);
+}
 
-    if (!pViewports || viewportCount == 0 || !CBREngine::Get().IsEnabled()) {
+inline float ComputeStrategyJitterOrSampleLoc(void* commandBuffer) {
+    const auto config = CBREngine::Get().GetCachedFrameConfig();
+    const uint32_t currentFrame = CBREngine::Get().GetCurrentFrameIndex();
+    const bool extActive = g_extSampleLocationsActive.load(std::memory_order_acquire);
+    const bool useStrategyB = (config.samplingStrategy == SamplingStrategy::StrategyB) && extActive;
+
+    if (config.samplingStrategy == SamplingStrategy::StrategyB && !extActive) {
+        static std::atomic<bool> s_warnedExtFallback{ false };
+        if (!s_warnedExtFallback.exchange(true, std::memory_order_relaxed)) {
+            CBR_LOG_WARN("SamplingStrategy=StrategyB requested, but VK_EXT_sample_locations is not enabled on this Vulkan device; falling back to Strategy A (0.5px checkerboard viewport jitter).");
+        }
+        ReconstructionPass::Get().SetForceStrategyA(true);
+    }
+
+    if (!useStrategyB) {
+        if (config.jitterDirection != 0) {
+            PatternScanner::UpdateCameraJitter(currentFrame, true);
+        }
+        if (config.jitterDirection != 0 && PatternScanner::GetCameraProjectionMatrix() == nullptr) {
+            return JitterManager::Get().GetQuarterViewportShiftX(currentFrame);
+        }
+    } else if (g_Original_vkCmdSetSampleLocationsEXT) {
+        MinimalVkSampleLocationsInfoEXT sampleInfo{};
+        MinimalVkSampleLocationEXT sampleLocs[2]{};
+        ConfigureCheckerboardSampleLocations(currentFrame, sampleInfo, sampleLocs);
+        g_Original_vkCmdSetSampleLocationsEXT(commandBuffer, &sampleInfo);
+    }
+    return 0.0f;
+}
+
+inline MinimalVkViewport BuildQuarterViewport(const MinimalVkViewport& orig, const TargetDimensions& dims, float shiftX) {
+    MinimalVkViewport redirected = orig;
+    redirected.width = static_cast<float>(dims.quarterWidth);
+    if (orig.height < 0.0f) {
+        // Preserve VK_KHR_maintenance1 negative-height Y-flip while targeting top-left [0..quarterHeight)
+        const float topEdge = orig.y + orig.height;
+        redirected.y = topEdge + static_cast<float>(dims.quarterHeight);
+        redirected.height = -static_cast<float>(dims.quarterHeight);
+    } else {
+        redirected.height = static_cast<float>(dims.quarterHeight);
+    }
+    redirected.x += shiftX;
+    return redirected;
+}
+
+inline void ApplyAnySetViewport(void* commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const MinimalVkViewport* pViewports) {
+    if (g_Original_vkCmdSetViewport) {
         g_Original_vkCmdSetViewport(commandBuffer, firstViewport, viewportCount, pViewports);
+    } else if (firstViewport == 0u) {
+        if (g_Original_vkCmdSetViewportWithCount) {
+            g_Original_vkCmdSetViewportWithCount(commandBuffer, viewportCount, pViewports);
+        } else if (g_Original_vkCmdSetViewportWithCountEXT) {
+            g_Original_vkCmdSetViewportWithCountEXT(commandBuffer, viewportCount, pViewports);
+        }
+    }
+}
+
+inline void ApplyAnySetScissor(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const MinimalVkRect2D* pScissors) {
+    if (g_Original_vkCmdSetScissor) {
+        g_Original_vkCmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
+    } else if (firstScissor == 0u) {
+        if (g_Original_vkCmdSetScissorWithCount) {
+            g_Original_vkCmdSetScissorWithCount(commandBuffer, scissorCount, pScissors);
+        } else if (g_Original_vkCmdSetScissorWithCountEXT) {
+            g_Original_vkCmdSetScissorWithCountEXT(commandBuffer, scissorCount, pScissors);
+        }
+    }
+}
+
+template <typename OrigFn>
+inline void HandleSetViewportCommon(void* commandBuffer, uint32_t firstViewport, uint32_t viewportCount,
+                                    const MinimalVkViewport* pViewports, OrigFn&& callOrig) {
+    if (!pViewports || viewportCount == 0 || !CBREngine::Get().IsEnabled()) {
+        callOrig(viewportCount, pViewports);
         return;
     }
 
     const auto dims = RenderTargetManager::Get().GetDimensions();
-    if (viewportCount == 1 &&
-        CanDownscaleCommandBuffer(commandBuffer) &&
-        RenderTargetManager::Get().IsTargetInterceptCandidate(
-            static_cast<uint32_t>(pViewports[0].width),
-            static_cast<uint32_t>(pViewports[0].height),
-            0)) {
+    const uint32_t vpW = SafeViewportExtentU32(pViewports[0].width);
+    const uint32_t vpH = SafeViewportExtentU32(pViewports[0].height);
+    const bool isFullTarget = RenderTargetManager::Get().IsTargetInterceptCandidate(vpW, vpH, 0);
+    const bool isQuarterExtent = (dims.msaaSamples == 2u && vpW == dims.quarterWidth && vpH == dims.quarterHeight);
 
-        // Mark this command buffer as actively executing the intercepted scene geometry pass
+    if (viewportCount == 1 && isFullTarget && CanDownscaleCommandBuffer(commandBuffer)) {
         CBREngine::Get().MarkCandidatePassActive(commandBuffer);
-
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
             slot->viewportDownscaled.store(true, std::memory_order_release);
             slot->savedViewport = pViewports[0];
             slot->hasSavedViewport.store(true, std::memory_order_release);
         }
-
-        MinimalVkViewport redirected = pViewports[0];
-        redirected.width = static_cast<float>(dims.quarterWidth);
-        redirected.height = static_cast<float>(dims.quarterHeight);
-
-        const auto config = CBREngine::Get().GetCachedFrameConfig();
-        const uint32_t currentFrame = CBREngine::Get().GetCurrentFrameIndex();
-
-        if (config.samplingStrategy == SamplingStrategy::StrategyA) {
-            // Ensure projection matrix jitter is applied immediately prior to scene geometry draws (Item H-01)
-            if (config.jitterDirection != 0) {
-                PatternScanner::UpdateCameraJitter(currentFrame, true);
-            }
-            // Strategy A: Viewport Shift Jittering (0.5px horizontal shift on odd frames)
-            // Mutual exclusivity guard: If the game's camera projection matrix is actively hooked and
-            // jittered by PatternScanner, do NOT apply viewport shifting to prevent double-jittering.
-            if (config.jitterDirection != 0 && PatternScanner::GetCameraProjectionMatrix() == nullptr) {
-                const float shift = JitterManager::Get().GetQuarterViewportShiftX(currentFrame);
-                redirected.x += shift;
-            }
-        } else if (config.samplingStrategy == SamplingStrategy::StrategyB) {
-            // Strategy B: Hardware Programmable Sample Locations (VK_EXT_sample_locations)
-            // Viewport is stationary (shift = 0.0f). Alternate dynamic sample locations.
-            if (g_Original_vkCmdSetSampleLocationsEXT) {
-                MinimalVkSampleLocationsInfoEXT sampleInfo{};
-                MinimalVkSampleLocationEXT sampleLocs[2]{};
-                ConfigureCheckerboardSampleLocations(currentFrame, sampleInfo, sampleLocs);
-                g_Original_vkCmdSetSampleLocationsEXT(commandBuffer, &sampleInfo);
-            }
-        }
-
-        g_Original_vkCmdSetViewport(commandBuffer, firstViewport, 1, &redirected);
+        const float shiftX = ComputeStrategyJitterOrSampleLoc(commandBuffer);
+        MinimalVkViewport redirected = BuildQuarterViewport(pViewports[0], dims, shiftX);
+        callOrig(1u, &redirected);
         return;
     }
 
-    // Stash pre-pass candidate viewport for deferred rewrite in Hooked_vkCmdBeginRenderPass (P-03)
-    if (viewportCount == 1 &&
-        RenderTargetManager::Get().IsTargetInterceptCandidate(
-            static_cast<uint32_t>(pViewports[0].width),
-            static_cast<uint32_t>(pViewports[0].height),
-            0)) {
+    if (viewportCount == 1 && isQuarterExtent) {
+        PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
+        if (slot) {
+            slot->savedViewport = pViewports[0];
+            slot->hasSavedViewport.store(true, std::memory_order_release);
+            if (slot->nativeQuarterJitterCandidate.load(std::memory_order_acquire) &&
+                !CBREngine::Get().HasDispatchedThisFrame()) {
+                CBREngine::Get().MarkCandidatePassActive(commandBuffer);
+                const float shiftX = ComputeStrategyJitterOrSampleLoc(commandBuffer);
+                MinimalVkViewport shifted = BuildQuarterViewport(pViewports[0], dims, shiftX);
+                slot->nativeQuarterShifted.store(true, std::memory_order_release);
+                callOrig(1u, &shifted);
+                return;
+            }
+        }
+    }
+
+    if (viewportCount == 1 && isFullTarget) {
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
             slot->savedViewport = pViewports[0];
             slot->hasSavedViewport.store(true, std::memory_order_release);
         }
+    } else if (firstViewport == 0u) {
+        PassSlot* slot = FindPassSlot(commandBuffer);
+        if (slot && !slot->isCandidateActive.load(std::memory_order_acquire)) {
+            slot->hasSavedViewport.store(false, std::memory_order_release);
+        }
     }
 
-    g_Original_vkCmdSetViewport(commandBuffer, firstViewport, viewportCount, pViewports);
+    callOrig(viewportCount, pViewports);
 }
 
-void Hooked_vkCmdSetScissor(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const MinimalVkRect2D* pScissors) {
-    if (!g_Original_vkCmdSetScissor) return;
-
+template <typename OrigFn>
+inline void HandleSetScissorCommon(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount,
+                                   const MinimalVkRect2D* pScissors, OrigFn&& callOrig) {
     if (!pScissors || scissorCount == 0 || !CBREngine::Get().IsEnabled()) {
-        g_Original_vkCmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
+        callOrig(scissorCount, pScissors);
         return;
     }
 
     const auto dims = RenderTargetManager::Get().GetDimensions();
-    if (scissorCount == 1 &&
-        CanDownscaleCommandBuffer(commandBuffer) &&
-        RenderTargetManager::Get().IsTargetInterceptCandidate(
-            pScissors[0].extent.width,
-            pScissors[0].extent.height,
-            0)) {
+    const bool isFullTarget = RenderTargetManager::Get().IsTargetInterceptCandidate(
+        pScissors[0].extent.width, pScissors[0].extent.height, 0);
 
+    if (scissorCount == 1 && isFullTarget && CanDownscaleCommandBuffer(commandBuffer)) {
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
             slot->savedScissor = pScissors[0];
             slot->hasSavedScissor.store(true, std::memory_order_release);
         }
-
         MinimalVkRect2D redirected = pScissors[0];
         redirected.extent.width = dims.quarterWidth;
         redirected.extent.height = dims.quarterHeight;
-
-        g_Original_vkCmdSetScissor(commandBuffer, firstScissor, 1, &redirected);
+        callOrig(1u, &redirected);
         return;
     }
 
-    // Stash pre-pass candidate scissor for deferred rewrite in Hooked_vkCmdBeginRenderPass (P-03)
-    if (scissorCount == 1 &&
-        RenderTargetManager::Get().IsTargetInterceptCandidate(
-            pScissors[0].extent.width,
-            pScissors[0].extent.height,
-            0)) {
+    if (scissorCount == 1 && isFullTarget) {
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
             slot->savedScissor = pScissors[0];
             slot->hasSavedScissor.store(true, std::memory_order_release);
         }
+    } else if (firstScissor == 0u) {
+        PassSlot* slot = FindPassSlot(commandBuffer);
+        if (slot && !slot->isCandidateActive.load(std::memory_order_acquire)) {
+            slot->hasSavedScissor.store(false, std::memory_order_release);
+        }
     }
 
-    g_Original_vkCmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
+    callOrig(scissorCount, pScissors);
 }
 
-void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBegin, uint32_t contents) {
-    if (!g_Original_vkCmdBeginRenderPass) return;
+void Hooked_vkCmdSetViewport(void* commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const MinimalVkViewport* pViewports) {
+    if (!g_Original_vkCmdSetViewport) return;
+    HandleSetViewportCommon(commandBuffer, firstViewport, viewportCount, pViewports,
+        [&](uint32_t cnt, const MinimalVkViewport* vps) {
+            g_Original_vkCmdSetViewport(commandBuffer, firstViewport, cnt, vps);
+        });
+}
 
-    bool restoreViewport = false;
-    bool restoreScissor = false;
+void Hooked_vkCmdSetViewportWithCount(void* commandBuffer, uint32_t viewportCount, const MinimalVkViewport* pViewports) {
+    if (!g_Original_vkCmdSetViewportWithCount) return;
+    HandleSetViewportCommon(commandBuffer, 0u, viewportCount, pViewports,
+        [&](uint32_t cnt, const MinimalVkViewport* vps) {
+            g_Original_vkCmdSetViewportWithCount(commandBuffer, cnt, vps);
+        });
+}
+
+void Hooked_vkCmdSetViewportWithCountEXT(void* commandBuffer, uint32_t viewportCount, const MinimalVkViewport* pViewports) {
+    if (!g_Original_vkCmdSetViewportWithCountEXT) return;
+    HandleSetViewportCommon(commandBuffer, 0u, viewportCount, pViewports,
+        [&](uint32_t cnt, const MinimalVkViewport* vps) {
+            g_Original_vkCmdSetViewportWithCountEXT(commandBuffer, cnt, vps);
+        });
+}
+
+void Hooked_vkCmdSetScissor(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const MinimalVkRect2D* pScissors) {
+    if (!g_Original_vkCmdSetScissor) return;
+    HandleSetScissorCommon(commandBuffer, firstScissor, scissorCount, pScissors,
+        [&](uint32_t cnt, const MinimalVkRect2D* scs) {
+            g_Original_vkCmdSetScissor(commandBuffer, firstScissor, cnt, scs);
+        });
+}
+
+void Hooked_vkCmdSetScissorWithCount(void* commandBuffer, uint32_t scissorCount, const MinimalVkRect2D* pScissors) {
+    if (!g_Original_vkCmdSetScissorWithCount) return;
+    HandleSetScissorCommon(commandBuffer, 0u, scissorCount, pScissors,
+        [&](uint32_t cnt, const MinimalVkRect2D* scs) {
+            g_Original_vkCmdSetScissorWithCount(commandBuffer, cnt, scs);
+        });
+}
+
+void Hooked_vkCmdSetScissorWithCountEXT(void* commandBuffer, uint32_t scissorCount, const MinimalVkRect2D* pScissors) {
+    if (!g_Original_vkCmdSetScissorWithCountEXT) return;
+    HandleSetScissorCommon(commandBuffer, 0u, scissorCount, pScissors,
+        [&](uint32_t cnt, const MinimalVkRect2D* scs) {
+            g_Original_vkCmdSetScissorWithCountEXT(commandBuffer, cnt, scs);
+        });
+}
+
+struct BeginPassQualifyResult {
+    PassSlot*         slot{ nullptr };
+    bool              passCandidate{ false };
+    bool              nativeQuarter2xShift{ false };
+    bool              restoreViewport{ false };
+    bool              restoreScissor{ false };
     MinimalVkViewport restoredVp{};
-    MinimalVkRect2D restoredSc{};
-    PassSlot* slot = nullptr;
-    bool passCandidate = false;
+    MinimalVkRect2D   restoredSc{};
+};
+
+inline bool PrepareAndCopyQuarterInputs(void* commandBuffer,
+                                         void* gameColorImage, uint32_t colorAspect, uint32_t colorFinalLayout,
+                                         void* gameDepthImage, uint32_t depthAspect, uint32_t depthFinalLayout,
+                                         void* gameVelocityImage, uint32_t velocityAspect, uint32_t velocityFinalLayout,
+                                         bool& outCopiedColor, bool& outCopiedDepth) {
+    outCopiedColor = false;
+    outCopiedDepth = false;
+
+    auto& rtm = RenderTargetManager::Get();
+    if (!rtm.AreVulkanResourcesCreated()) {
+        return false;
+    }
+
+    // Recreate quarterDepth BEFORE recording any barriers or copies into commandBuffer if scene depth format differs (F-01)
+    if (gameDepthImage) {
+        const VulkanImageMetadata depthMetaPre = LookupImageMetadata(gameDepthImage);
+        const auto& curRes = rtm.GetVulkanResources();
+        if ((depthMetaPre.format == 124u || depthMetaPre.format == 126u ||
+             depthMetaPre.format == 129u || depthMetaPre.format == 130u) &&
+            curRes.quarterDepth.format != 0u &&
+            depthMetaPre.format != curRes.quarterDepth.format) {
+            void* activeDev = rtm.GetVulkanDevice();
+            if (!activeDev) activeDev = g_activeDevice.load(std::memory_order_acquire);
+            void* physDev = g_activePhysicalDevice.load(std::memory_order_acquire);
+            CBR_LOG_INFO("Depth format mismatch (scene=%u vs quarterDepth=%u); recreating Vulkan resources & descriptors (F-01).",
+                         depthMetaPre.format, curRes.quarterDepth.format);
+            rtm.SetPreferredVulkanDepthFormat(depthMetaPre.format);
+            if (activeDev && rtm.CreateVulkanResources(activeDev, physDev)) {
+                ReconstructionPass::Get().ResetLayoutTransitions();
+                ReconstructionPass::Get().InitializeVulkan(activeDev, physDev);
+                const auto& newRes = rtm.GetVulkanResources();
+                ReconstructionPass::Get().UpdateVulkanPingPongDescriptors(
+                    newRes.quarterColor.view, newRes.quarterDepth.view,
+                    newRes.historyColor[0].view, newRes.historyDepth[0].view,
+                    newRes.historyColor[1].view, newRes.historyDepth[1].view,
+                    newRes.velocity.view,
+                    newRes.outputColor.view, newRes.outputDepth.view,
+                    newRes.linearSampler, newRes.pointSampler
+                );
+            }
+        }
+    }
+
+    // Transition newly created images out of UNDEFINED and clear history buffers to zero before first copy/dispatch (Item C-03)
+    ReconstructionPass::Get().EnsureInitialLayoutsTransitioned(commandBuffer);
+
+    const auto& res = rtm.GetVulkanResources();
+    const auto dims = rtm.GetDimensions();
+
+    if (gameColorImage) {
+        const VulkanImageMetadata colorMeta = LookupImageMetadata(gameColorImage);
+        if (rtm.CanCopyToQuarterColor(colorMeta)) {
+            if (dims.msaaSamples == 1u && colorMeta.format != 0u && colorMeta.format != 97u) {
+                // 1x APU mode: hardware blit converts B10G11R11 / R32G32B32A32 -> R16G16B16A16_SFLOAT (C-06).
+                ReconstructionPass::BlitToImage(
+                    commandBuffer,
+                    gameColorImage, res.quarterColor.image,
+                    dims.quarterWidth, dims.quarterHeight,
+                    dims.quarterWidth, dims.quarterHeight,
+                    5 /* SHADER_READ_ONLY_OPTIMAL */,
+                    colorFinalLayout,
+                    rtm.GetVulkanImageLayout(res.quarterColor.image),
+                    0 /* VK_FILTER_NEAREST */
+                );
+            } else {
+                ReconstructionPass::CopyImageRegion(
+                    commandBuffer,
+                    gameColorImage, res.quarterColor.image,
+                    0, 0, 0, 0,
+                    dims.quarterWidth, dims.quarterHeight,
+                    colorAspect,
+                    colorFinalLayout,
+                    rtm.GetVulkanImageLayout(res.quarterColor.image),
+                    colorFinalLayout,
+                    5 /* SHADER_READ_ONLY_OPTIMAL */,
+                    res.quarterColor.aspectMask
+                );
+            }
+            outCopiedColor = true;
+        } else {
+            static std::atomic<bool> s_warnedColorCopy{ false };
+            if (!s_warnedColorCopy.exchange(true)) {
+                CBR_LOG_WARN("vkCmdCopyImage skipped for scene color (%ux%u, samples=%u, fmt=%u, usage=0x%X): incompatible with quarterColor (%ux%u, samples=%u).",
+                             colorMeta.width, colorMeta.height, colorMeta.samples, colorMeta.format, colorMeta.usage,
+                             dims.quarterWidth, dims.quarterHeight, dims.msaaSamples);
+            }
+        }
+    }
+
+    if (gameDepthImage) {
+        const VulkanImageMetadata depthMeta = LookupImageMetadata(gameDepthImage);
+        if (rtm.CanCopyToQuarterDepth(depthMeta)) {
+            const uint32_t srcDepthAspect = (depthAspect & 2u) ? 2u : depthAspect;
+            const uint32_t dstDepthAspect = (res.quarterDepth.aspectMask & 2u) ? 2u : res.quarterDepth.aspectMask;
+            ReconstructionPass::CopyImageRegion(
+                commandBuffer,
+                gameDepthImage, res.quarterDepth.image,
+                0, 0, 0, 0,
+                dims.quarterWidth, dims.quarterHeight,
+                srcDepthAspect,
+                depthFinalLayout,
+                rtm.GetVulkanImageLayout(res.quarterDepth.image),
+                depthFinalLayout,
+                5 /* SHADER_READ_ONLY_OPTIMAL */,
+                dstDepthAspect
+            );
+            outCopiedDepth = true;
+        } else {
+            static std::atomic<bool> s_warnedDepthCopy{ false };
+            if (!s_warnedDepthCopy.exchange(true)) {
+                CBR_LOG_WARN("vkCmdCopyImage skipped for scene depth (fmt=%u, samples=%u, usage=0x%X): incompatible with quarterDepth (fmt=%u, samples=%u).",
+                             depthMeta.format, depthMeta.samples, depthMeta.usage, res.quarterDepth.format, dims.msaaSamples);
+            }
+        }
+    }
+
+    if (gameVelocityImage) {
+        const VulkanImageMetadata velMeta = LookupImageMetadata(gameVelocityImage);
+        if (rtm.CanCopyToVelocity(velMeta)) {
+            if (velMeta.format != 0u && velMeta.format != 83u) {
+                ReconstructionPass::BlitToImage(
+                    commandBuffer,
+                    gameVelocityImage, res.velocity.image,
+                    dims.quarterWidth, dims.quarterHeight,
+                    dims.quarterWidth, dims.quarterHeight,
+                    5 /* SHADER_READ_ONLY_OPTIMAL */,
+                    velocityFinalLayout,
+                    rtm.GetVulkanImageLayout(res.velocity.image),
+                    0 /* VK_FILTER_NEAREST */
+                );
+            } else {
+                ReconstructionPass::CopyImageRegion(
+                    commandBuffer,
+                    gameVelocityImage, res.velocity.image,
+                    0, 0, 0, 0,
+                    dims.quarterWidth, dims.quarterHeight,
+                    velocityAspect,
+                    velocityFinalLayout,
+                    rtm.GetVulkanImageLayout(res.velocity.image),
+                    velocityFinalLayout,
+                    5 /* SHADER_READ_ONLY_OPTIMAL */,
+                    res.velocity.aspectMask
+                );
+            }
+        } else if (rtm.CanResolveToVelocity(velMeta)) {
+            ReconstructionPass::ResolveImageRegion(
+                commandBuffer,
+                gameVelocityImage, res.velocity.image,
+                0, 0, 0, 0,
+                dims.quarterWidth, dims.quarterHeight,
+                velocityAspect,
+                velocityFinalLayout,
+                rtm.GetVulkanImageLayout(res.velocity.image),
+                velocityFinalLayout,
+                5 /* SHADER_READ_ONLY_OPTIMAL */,
+                res.velocity.aspectMask
+            );
+        } else {
+            static std::atomic<bool> s_warnedVelCopy{ false };
+            if (!s_warnedVelCopy.exchange(true)) {
+                CBR_LOG_WARN("vkCmdCopyImage/Resolve skipped for scene velocity (%ux%u, fmt=%u, samples=%u, usage=0x%X): incompatible with 1x R16G16F velocity buffer.",
+                             velMeta.width, velMeta.height, velMeta.format, velMeta.samples, velMeta.usage);
+            }
+        }
+    }
+
+    return outCopiedColor && outCopiedDepth;
+}
+
+inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
+                                             const ResolvedSceneAttachments& resolved,
+                                             uint32_t w,
+                                             uint32_t h) {
+    if (!commandBuffer || !resolved.colorIsSwapchain || !resolved.colorImage) {
+        return;
+    }
+    const auto dims = RenderTargetManager::Get().GetDimensions();
+    if (w != dims.fullWidth || h != dims.fullHeight || dims.quarterWidth == 0u || dims.quarterHeight == 0u) {
+        return;
+    }
+    if (CBREngine::Get().HasDispatchedThisFrame()) {
+        return;
+    }
+    // Only trigger on a swapchain pass that preserves the already-rendered world image (LoadOp=LOAD or HUD depth pass)
+    if (resolved.colorInitialLayout == 0u || (resolved.colorLoadOp != 0u && resolved.depthImage == nullptr)) {
+        return;
+    }
+
+    const uint32_t swpUsage = g_swapchainUsage.load(std::memory_order_acquire);
+    if (swpUsage == 0u || (swpUsage & 0x00000002u /* TRANSFER_DST_BIT */) == 0u) {
+        return;
+    }
+
+    auto& rtm = RenderTargetManager::Get();
+    if (!rtm.AreVulkanResourcesCreated()) {
+        return;
+    }
+
+    const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+    NativeQuarterFrameState snap{};
+    {
+        std::lock_guard<std::mutex> lock(g_nativeQuarterMutex);
+        if (!g_nativeQuarterFrame.hasScenePass || g_nativeQuarterFrame.consumed ||
+            g_nativeQuarterFrame.frameIndex != curFrame ||
+            !g_nativeQuarterFrame.colorImage || !g_nativeQuarterFrame.depthImage) {
+            return;
+        }
+        if (dims.msaaSamples == 2u) {
+            if (!ReconstructionPass::Get().AreDescriptorsBound() ||
+                !ReconstructionPass::Get().ArePresentDescriptorsBound()) {
+                return;
+            }
+        } else if (dims.msaaSamples != 1u || !ReconstructionPass::Get().ArePresentDescriptorsBound()) {
+            return;
+        }
+        g_nativeQuarterFrame.consumed = true;
+        snap = g_nativeQuarterFrame;
+    }
+
+    try {
+        const auto colorMeta = LookupImageMetadata(snap.colorImage);
+        if (!rtm.CanCopyToQuarterColor(colorMeta)) {
+            if (dims.msaaSamples == 2u && colorMeta.samples == 1u) {
+                static std::atomic<bool> s_warnedNative1xWith2xConfig{ false };
+                if (!s_warnedNative1xWith2xConfig.exchange(true)) {
+                    CBR_LOG_WARN("MsaaSamples=2 configured, but RDR2 rendered 960x540 at 1x MSAA. Enable 2x MSAA in RDR2 settings for true 2x diagonal checkerboard, or set MsaaSamples=1.");
+                }
+            }
+            return;
+        }
+
+        const auto& res = rtm.GetVulkanResources();
+        if (!res.presentOut.image) {
+            return;
+        }
+
+        const bool hasGuide = ((swpUsage & 0x00000001u /* TRANSFER_SRC_BIT */) != 0u) && (res.swapchainGuide.image != nullptr);
+        const uint32_t swpFmt = g_swapchainFormat.load(std::memory_order_acquire);
+        const bool encodeSrgb = !IsSrgbSwapchainFormat(swpFmt);
+
+        if (dims.msaaSamples == 2u) {
+            const auto depthMeta = LookupImageMetadata(snap.depthImage);
+            if (!rtm.CanCopyToQuarterDepth(depthMeta)) {
+                return;
+            }
+            void* velImg = snap.velocityImage;
+            uint32_t velAsp = snap.velocityAspect;
+            uint32_t velLay = snap.velocityFinalLayout;
+            uint32_t velFmt = 0u;
+            uint32_t velSamples = 0u;
+            bool velResolve = false;
+            bool velBlit = false;
+            if (velImg) {
+                const auto velMeta = LookupImageMetadata(velImg);
+                velFmt = velMeta.format;
+                velSamples = velMeta.samples;
+                if (rtm.CanCopyToVelocity(velMeta)) {
+                    velBlit = (velMeta.format != 0u && velMeta.format != 83u);
+                } else if (rtm.CanResolveToVelocity(velMeta)) {
+                    velResolve = true;
+                } else {
+                    velImg = nullptr;
+                }
+            }
+            if (!CBREngine::Get().TryClaimFrameDispatch()) {
+                return;
+            }
+            if (!ReconstructionPass::Get().ExecuteNativeQuarter2xCbrComposite(
+                    commandBuffer,
+                    snap.frameIndex,
+                    snap.colorImage, snap.colorAspect, snap.colorFinalLayout,
+                    snap.depthImage, snap.depthAspect, snap.depthFinalLayout,
+                    velImg, velAsp, velLay,
+                    resolved.colorImage, resolved.colorInitialLayout,
+                    hasGuide,
+                    encodeSrgb,
+                    velResolve,
+                    velBlit)) {
+                return;
+            }
+            CBREngine::Get().SetLastStageDurationsMs(
+                ReconstructionPass::Get().GetLastDispatchDurationMs(),
+                ReconstructionPass::Get().GetLastPresentDurationMs());
+
+            static std::atomic<bool> s_loggedNative2xCbr{ false };
+            if (!s_loggedNative2xCbr.exchange(true, std::memory_order_relaxed)) {
+                CBR_LOG_INFO("Sony 2x MSAA Checkerboard active! %ux%u->%ux%u hdrColor=%p(fmt=%u,s=%u) depth=%p(fmt=%u,s=%u) vel=%p(fmt=%u,s=%u,resolve=%d) strat=%s sampleShading=%d guide=%d srgb=%d",
+                             dims.quarterWidth, dims.quarterHeight, dims.fullWidth, dims.fullHeight,
+                             snap.colorImage, snap.colorFormat, colorMeta.samples,
+                             snap.depthImage, snap.depthFormat, depthMeta.samples,
+                             velImg, velFmt, velSamples, velResolve ? 1 : 0,
+                             ReconstructionPass::Get().IsForcingStrategyA() ? "StrategyA" : "Config",
+                             g_sampleRateShadingActive.load() ? 1 : 0,
+                             hasGuide ? 1 : 0, encodeSrgb ? 1 : 0);
+            }
+            return;
+        }
+
+        if (!CBREngine::Get().TryClaimFrameDispatch()) {
+            return;
+        }
+
+        const bool needsFormatBlit = (colorMeta.format != 0u && colorMeta.format != 97u);
+
+        // Single-pass 12-tap EASU + pre-TAA luma detail + 16x16 LDS 5-tap RCAS
+        if (!ReconstructionPass::Get().ExecuteNativeQuarterEasuComposite(
+                commandBuffer,
+                snap.frameIndex,
+                snap.colorImage, snap.colorAspect, snap.colorFinalLayout,
+                needsFormatBlit,
+                resolved.colorImage, resolved.colorInitialLayout,
+                hasGuide,
+                encodeSrgb)) {
+            return;
+        }
+
+        CBREngine::Get().SetLastStageDurationsMs(
+            0.0f,
+            ReconstructionPass::Get().GetLastPresentDurationMs());
+
+        static std::atomic<bool> s_loggedNativeComposite{ false };
+        if (!s_loggedNativeComposite.exchange(true, std::memory_order_relaxed)) {
+            CBR_LOG_INFO("Native EASU+RCAS composite active! %ux%u->%ux%u hdrColor=%p(fmt=%u,l=%u,blit=%d) depth=%p(fmt=%u) vel=%p swapFmt=%u loadOp=%u initLayout=%u guide=%d srgb=%d",
+                         dims.quarterWidth, dims.quarterHeight, dims.fullWidth, dims.fullHeight,
+                         snap.colorImage, snap.colorFormat, snap.colorFinalLayout, needsFormatBlit ? 1 : 0,
+                         snap.depthImage, snap.depthFormat, snap.velocityImage,
+                         swpFmt, resolved.colorLoadOp, resolved.colorInitialLayout,
+                         hasGuide ? 1 : 0, encodeSrgb ? 1 : 0);
+        }
+    } catch (...) {
+    }
+}
+
+inline BeginPassQualifyResult PrepareCandidatePassBegin(void* commandBuffer,
+                                                        void* renderPass,
+                                                        void* framebuffer,
+                                                        uint32_t w,
+                                                        uint32_t h,
+                                                        const ResolvedSceneAttachments& resolved,
+                                                        bool matching,
+                                                        bool candidateAllowed) {
+    BeginPassQualifyResult out{};
+    const auto dims = RenderTargetManager::Get().GetDimensions();
+    const bool isFullExtent = (w == dims.fullWidth && h == dims.fullHeight);
+    const bool isNativeQuarter = (!isFullExtent && w == dims.quarterWidth && h == dims.quarterHeight && !resolved.colorIsSwapchain);
+    if (matching) {
+        const auto config = CBREngine::Get().GetCachedFrameConfig();
+        if (isFullExtent && !resolved.colorIsSwapchain &&
+            config.samplingStrategy == SamplingStrategy::StrategyA && config.jitterDirection != 0) {
+            PatternScanner::UpdateCameraJitter(CBREngine::Get().GetCurrentFrameIndex(), true);
+        }
+        if (config.cameraMatrixVerified) {
+            float* camProj = PatternScanner::GetCameraProjectionMatrix();
+            if (camProj) {
+                ReconstructionPass::Get().SetCameraMatrices(camProj, nullptr);
+            }
+        }
+    }
+
+    PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
+    out.slot = slot;
+    if (!slot) {
+        return out;
+    }
+
+    void* verifiedRp = g_verifiedSceneRenderPass.load(std::memory_order_acquire);
+    const bool wasProvisionallyDownscaled = slot->viewportDownscaled.load(std::memory_order_acquire) ||
+                                            slot->nativeQuarterShifted.load(std::memory_order_acquire);
+    const bool passCandidate = isFullExtent &&
+                               candidateAllowed &&
+                               !resolved.colorIsSwapchain &&
+                               !CBREngine::Get().HasDispatchedThisFrame() &&
+                               (!verifiedRp || !renderPass || renderPass == verifiedRp);
+    const bool isFullscreenSingleTargetQuad =
+        CBREngine::Get().GetCachedFrameConfig().shiftOnlyGeometryPasses &&
+        resolved.rpTracked &&
+        !resolved.rpSeenIndirectCount &&
+        resolved.rpMaxDrawsSeen > 0u &&
+        resolved.rpMaxDrawsSeen <= 2u &&
+        resolved.rpColorCount == 1u &&
+        (resolved.colorImage != nullptr);
+
+    const bool nativeQuarter2xShift = isNativeQuarter &&
+                                      (dims.msaaSamples == 2u) &&
+                                      !resolved.colorIsSwapchain &&
+                                      !isFullscreenSingleTargetQuad &&
+                                      (resolved.depthImage != nullptr) &&
+                                      !IsVelocityCandidateFormat(static_cast<int32_t>(resolved.colorMeta.format)) &&
+                                      (resolved.colorMeta.samples == 2u || resolved.depthMeta.samples == 2u) &&
+                                      !CBREngine::Get().HasDispatchedThisFrame();
+
+    if (isNativeQuarter && (dims.msaaSamples == 2u) && isFullscreenSingleTargetQuad) {
+        static std::atomic<uint32_t> s_skippedQuadLogs{ 0 };
+        if (s_skippedQuadLogs.fetch_add(1, std::memory_order_relaxed) < 8u) {
+            CBR_LOG_INFO("Strategy A: Excluding non-geometry fullscreen pass rp=%p (%ux%u, maxDraws=%u, colors=%u) from +0.5px viewport shift.",
+                         renderPass, w, h, resolved.rpMaxDrawsSeen, resolved.rpColorCount);
+        }
+    }
+
+    if (wasProvisionallyDownscaled && !passCandidate && !nativeQuarter2xShift) {
+        slot->viewportDownscaled.store(false, std::memory_order_release);
+        slot->nativeQuarterShifted.store(false, std::memory_order_release);
+        CBREngine::Get().ConsumeCandidatePassActive(commandBuffer);
+        if (slot->hasSavedViewport.load(std::memory_order_acquire)) {
+            out.restoreViewport = true;
+            out.restoredVp = slot->savedViewport;
+        }
+        if (slot->hasSavedScissor.load(std::memory_order_acquire)) {
+            out.restoreScissor = true;
+            out.restoredSc = slot->savedScissor;
+        }
+    }
+
+    slot->hasMatchingExtent.store(matching, std::memory_order_release);
+    slot->nativeQuarterPass.store(isNativeQuarter, std::memory_order_release);
+    slot->nativeQuarterJitterCandidate.store(nativeQuarter2xShift, std::memory_order_release);
+    if (!passCandidate) {
+        slot->viewportDownscaled.store(false, std::memory_order_release);
+    }
+    if (!nativeQuarter2xShift) {
+        slot->nativeQuarterShifted.store(false, std::memory_order_release);
+    }
+    slot->drawCount.store(0, std::memory_order_release);
+    slot->hasIndirectCountDraws.store(false, std::memory_order_release);
+    slot->activeFramebuffer.store(framebuffer, std::memory_order_release);
+    slot->activeRenderPass.store(renderPass, std::memory_order_release);
+    slot->renderWidth.store(w, std::memory_order_release);
+    slot->renderHeight.store(h, std::memory_order_release);
+    slot->sceneColorImage.store(resolved.colorImage, std::memory_order_release);
+    slot->sceneResolveColorImage.store(resolved.resolveColorImage, std::memory_order_release);
+    slot->sceneDepthImage.store(resolved.depthImage, std::memory_order_release);
+    slot->sceneVelocityImage.store(resolved.velocityImage, std::memory_order_release);
+    slot->colorAspect.store(resolved.colorAspect, std::memory_order_release);
+    slot->depthAspect.store(resolved.depthAspect, std::memory_order_release);
+    slot->velocityAspect.store(resolved.velocityAspect, std::memory_order_release);
+    slot->colorFinalLayout.store(resolved.colorFinalLayout, std::memory_order_release);
+    slot->resolveFinalLayout.store(resolved.resolveFinalLayout, std::memory_order_release);
+    slot->depthFinalLayout.store(resolved.depthFinalLayout, std::memory_order_release);
+    slot->velocityFinalLayout.store(resolved.velocityFinalLayout, std::memory_order_release);
+    slot->colorIsSwapchain.store(resolved.colorIsSwapchain, std::memory_order_release);
+    slot->rpCandidateGeometryPass.store(candidateAllowed, std::memory_order_release);
+    slot->isCandidateActive.store(passCandidate, std::memory_order_release);
+    out.passCandidate = passCandidate;
+    out.nativeQuarter2xShift = nativeQuarter2xShift;
+    return out;
+}
+
+inline void FinalizeCandidatePassBegin(void* commandBuffer, const BeginPassQualifyResult& q) {
+    if (q.slot && (q.passCandidate || q.nativeQuarter2xShift)) {
+        if (q.slot->hasSavedViewport.load(std::memory_order_acquire)) {
+            const auto dims = RenderTargetManager::Get().GetDimensions();
+            const float shiftX = ComputeStrategyJitterOrSampleLoc(commandBuffer);
+            MinimalVkViewport redirected = BuildQuarterViewport(q.slot->savedViewport, dims, shiftX);
+            ApplyAnySetViewport(commandBuffer, 0u, 1u, &redirected);
+            if (q.passCandidate) {
+                q.slot->viewportDownscaled.store(true, std::memory_order_release);
+            } else {
+                q.slot->nativeQuarterShifted.store(true, std::memory_order_release);
+            }
+            CBREngine::Get().MarkCandidatePassActive(commandBuffer);
+        }
+        if (q.passCandidate && q.slot->hasSavedScissor.load(std::memory_order_acquire)) {
+            const auto dims = RenderTargetManager::Get().GetDimensions();
+            MinimalVkRect2D redirected = q.slot->savedScissor;
+            redirected.extent.width = dims.quarterWidth;
+            redirected.extent.height = dims.quarterHeight;
+            ApplyAnySetScissor(commandBuffer, 0u, 1u, &redirected);
+        }
+    }
+
+    if (q.restoreViewport) {
+        ApplyAnySetViewport(commandBuffer, 0u, 1u, &q.restoredVp);
+    }
+    if (q.restoreScissor) {
+        ApplyAnySetScissor(commandBuffer, 0u, 1u, &q.restoredSc);
+    }
+}
+
+template <typename OrigFn>
+inline void HandleBeginRenderPassCommon(void* commandBuffer, const void* pRenderPassBegin, OrigFn&& callOrig) {
+    BeginPassQualifyResult q{};
 
     if (pRenderPassBegin && CBREngine::Get().IsEnabled()) {
         uint32_t sType = 0;
@@ -4771,19 +6428,6 @@ void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBeg
             const uint32_t h = info.renderArea.extent.height;
             const bool matching = ((w == dims.fullWidth && h == dims.fullHeight) ||
                                    (w == dims.quarterWidth && h == dims.quarterHeight));
-
-            if (matching) {
-                const auto config = CBREngine::Get().GetCachedFrameConfig();
-                if (config.samplingStrategy == SamplingStrategy::StrategyA && config.jitterDirection != 0) {
-                    PatternScanner::UpdateCameraJitter(CBREngine::Get().GetCurrentFrameIndex(), true);
-                }
-                if (config.cameraMatrixVerified) {
-                    float* camProj = PatternScanner::GetCameraProjectionMatrix();
-                    if (camProj) {
-                        ReconstructionPass::Get().SetCameraMatrices(camProj, nullptr);
-                    }
-                }
-            }
 
             // Support VK_KHR_imageless_framebuffer / Vulkan 1.2 VkRenderPassAttachmentBeginInfo in pNext chain (Item C-01)
             std::vector<void*> overrideViews;
@@ -4811,123 +6455,125 @@ void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBeg
                 }
             }
 
-            slot = GetOrCreatePassSlot(commandBuffer);
-            if (slot) {
-                ResolvedSceneAttachments resolved{};
-                if (matching && (info.framebuffer || !overrideViews.empty())) {
-                    resolved = ResolveAttachmentViews(overrideViews, info.framebuffer, info.renderPass);
-                } else if (info.renderPass) {
-                    resolved = ResolveAttachmentViews({}, nullptr, info.renderPass);
-                }
+            ResolvedSceneAttachments resolved{};
+            if (matching && (info.framebuffer || !overrideViews.empty())) {
+                resolved = ResolveAttachmentViews(overrideViews, info.framebuffer, info.renderPass);
+            } else if (info.renderPass) {
+                resolved = ResolveAttachmentViews({}, nullptr, info.renderPass);
+            }
 
-                void* verifiedRp = g_verifiedSceneRenderPass.load(std::memory_order_acquire);
-                const bool wasProvisionallyDownscaled = slot->viewportDownscaled.load(std::memory_order_acquire);
-                passCandidate = matching &&
-                                !resolved.colorIsSwapchain &&
-                                (!resolved.rpTracked || resolved.rpCandidateGeometryPass) &&
-                                !CBREngine::Get().HasDispatchedThisFrame() &&
-                                (!verifiedRp || !info.renderPass || info.renderPass == verifiedRp);
-
-                if (wasProvisionallyDownscaled && !passCandidate) {
-                    // Provisional downscale happened before vkCmdBeginRenderPass, but this pass is NOT an offscreen scene pass!
-                    // Restore native full-resolution viewport and scissor.
-                    slot->viewportDownscaled.store(false, std::memory_order_release);
-                    CBREngine::Get().ConsumeCandidatePassActive(commandBuffer);
-                    if (slot->hasSavedViewport.load(std::memory_order_acquire)) {
-                        restoreViewport = true;
-                        restoredVp = slot->savedViewport;
-                        slot->hasSavedViewport.store(false, std::memory_order_release);
-                    }
-                    if (slot->hasSavedScissor.load(std::memory_order_acquire)) {
-                        restoreScissor = true;
-                        restoredSc = slot->savedScissor;
-                        slot->hasSavedScissor.store(false, std::memory_order_release);
-                    }
-                } else if (!wasProvisionallyDownscaled && !passCandidate) {
-                    slot->hasSavedViewport.store(false, std::memory_order_relaxed);
-                    slot->hasSavedScissor.store(false, std::memory_order_relaxed);
-                }
-
-                slot->hasMatchingExtent.store(matching, std::memory_order_release);
-                if (!passCandidate) {
-                    slot->viewportDownscaled.store(false, std::memory_order_release);
-                }
-                slot->drawCount.store(0, std::memory_order_release);
-                slot->activeFramebuffer.store(info.framebuffer, std::memory_order_release);
-                slot->activeRenderPass.store(info.renderPass, std::memory_order_release);
-                slot->renderWidth.store(w, std::memory_order_release);
-                slot->renderHeight.store(h, std::memory_order_release);
-                slot->sceneColorImage.store(resolved.colorImage, std::memory_order_release);
-                slot->sceneResolveColorImage.store(resolved.resolveColorImage, std::memory_order_release);
-                slot->sceneDepthImage.store(resolved.depthImage, std::memory_order_release);
-                slot->sceneVelocityImage.store(resolved.velocityImage, std::memory_order_release);
-                slot->colorAspect.store(resolved.colorAspect, std::memory_order_release);
-                slot->depthAspect.store(resolved.depthAspect, std::memory_order_release);
-                slot->velocityAspect.store(resolved.velocityAspect, std::memory_order_release);
-                slot->colorFinalLayout.store(resolved.colorFinalLayout, std::memory_order_release);
-                slot->resolveFinalLayout.store(resolved.resolveFinalLayout, std::memory_order_release);
-                slot->depthFinalLayout.store(resolved.depthFinalLayout, std::memory_order_release);
-                slot->velocityFinalLayout.store(resolved.velocityFinalLayout, std::memory_order_release);
-                slot->colorIsSwapchain.store(resolved.colorIsSwapchain, std::memory_order_release);
-                slot->rpCandidateGeometryPass.store(!resolved.rpTracked || resolved.rpCandidateGeometryPass, std::memory_order_release);
-                slot->isCandidateActive.store(passCandidate, std::memory_order_release);
+            const bool hasHdrAndDepth = (resolved.colorImage != nullptr) &&
+                                        (resolved.depthImage != nullptr) &&
+                                        IsHdrColorFormat(static_cast<int32_t>(resolved.colorMeta.format));
+            const bool candidateAllowed = resolved.rpTracked
+                ? resolved.rpCandidateGeometryPass
+                : (!resolved.rpRegistryNonEmpty && !resolved.colorIsSwapchain && hasHdrAndDepth);
+            q = PrepareCandidatePassBegin(commandBuffer, info.renderPass, info.framebuffer, w, h, resolved, matching, candidateAllowed);
+            if (matching && w == dims.fullWidth && h == dims.fullHeight && resolved.colorIsSwapchain) {
+                TryConsumeNativeQuarterComposite(commandBuffer, resolved, w, h);
             }
         }
     }
 
-    g_Original_vkCmdBeginRenderPass(commandBuffer, pRenderPassBegin, contents);
+    callOrig();
+    FinalizeCandidatePassBegin(commandBuffer, q);
+}
 
-    // Deferred rewrite for pre-pass candidate viewport & scissor (audit C-04 / P-03)
-    // pendingFullViewport: rewrite pre-stashed full-res viewport inside qualified candidate pass
-    if (slot && passCandidate) {
-        const bool pendingFullViewport = slot->hasSavedViewport.load(std::memory_order_acquire);
-        if (pendingFullViewport) {
+template <typename OrigFn>
+inline void HandleBeginRenderingCommon(void* commandBuffer, const void* pRenderingInfo, OrigFn&& callOrig) {
+    static std::atomic<bool> s_loggedDynRender{ false };
+    if (!s_loggedDynRender.exchange(true, std::memory_order_relaxed)) {
+        CBR_LOG_INFO("Dynamic rendering (vkCmdBeginRendering) intercepted.");
+    }
+
+    BeginPassQualifyResult q{};
+    if (pRenderingInfo && CBREngine::Get().IsEnabled()) {
+        uint32_t sType = 0;
+        std::memcpy(&sType, pRenderingInfo, sizeof(sType));
+        constexpr uint32_t kVkStructureTypeRenderingInfo = 1000044000u;
+        if (sType == kVkStructureTypeRenderingInfo) {
+            MinimalVkRenderingInfo info{};
+            std::memcpy(&info, pRenderingInfo, sizeof(info));
             const auto dims = RenderTargetManager::Get().GetDimensions();
-            MinimalVkViewport redirected = slot->savedViewport;
-            redirected.width = static_cast<float>(dims.quarterWidth);
-            redirected.height = static_cast<float>(dims.quarterHeight);
-            const auto config = CBREngine::Get().GetCachedFrameConfig();
-            const uint32_t currentFrame = CBREngine::Get().GetCurrentFrameIndex();
-            if (config.samplingStrategy == SamplingStrategy::StrategyA &&
-                config.jitterDirection != 0 && PatternScanner::GetCameraProjectionMatrix() == nullptr) {
-                redirected.x += JitterManager::Get().GetQuarterViewportShiftX(currentFrame);
-            } else if (config.samplingStrategy == SamplingStrategy::StrategyB && g_Original_vkCmdSetSampleLocationsEXT) {
-                MinimalVkSampleLocationsInfoEXT sampleInfo{};
-                MinimalVkSampleLocationEXT sampleLocs[2]{};
-                ConfigureCheckerboardSampleLocations(currentFrame, sampleInfo, sampleLocs);
-                g_Original_vkCmdSetSampleLocationsEXT(commandBuffer, &sampleInfo);
+            const uint32_t w = info.renderArea.extent.width;
+            const uint32_t h = info.renderArea.extent.height;
+            const bool matching = ((w == dims.fullWidth && h == dims.fullHeight) ||
+                                   (w == dims.quarterWidth && h == dims.quarterHeight));
+
+            std::vector<void*> dynViews;
+            if (matching) {
+                if (info.colorAttachmentCount > 0u && info.colorAttachmentCount < 16u && info.pColorAttachments) {
+                    for (uint32_t ci = 0; ci < info.colorAttachmentCount; ++ci) {
+                        MinimalVkRenderingAttachmentInfo att{};
+                        std::memcpy(&att, &info.pColorAttachments[ci], sizeof(att));
+                        if (att.imageView) dynViews.push_back(att.imageView);
+                        if (att.resolveImageView) dynViews.push_back(att.resolveImageView);
+                    }
+                }
+                if (info.pDepthAttachment) {
+                    MinimalVkRenderingAttachmentInfo depthAtt{};
+                    std::memcpy(&depthAtt, info.pDepthAttachment, sizeof(depthAtt));
+                    if (depthAtt.imageView) dynViews.push_back(depthAtt.imageView);
+                }
             }
-            if (g_Original_vkCmdSetViewport) {
-                g_Original_vkCmdSetViewport(commandBuffer, 0u, 1u, &redirected);
+
+            ResolvedSceneAttachments resolved{};
+            if (!dynViews.empty()) {
+                resolved = ResolveAttachmentViews(dynViews, nullptr, nullptr);
             }
-            slot->viewportDownscaled.store(true, std::memory_order_release);
-            CBREngine::Get().MarkCandidatePassActive(commandBuffer);
-            slot->hasSavedViewport.store(false, std::memory_order_release);
-        }
-        if (slot->hasSavedScissor.load(std::memory_order_acquire)) {
-            const auto dims = RenderTargetManager::Get().GetDimensions();
-            MinimalVkRect2D redirected = slot->savedScissor;
-            redirected.extent.width = dims.quarterWidth;
-            redirected.extent.height = dims.quarterHeight;
-            if (g_Original_vkCmdSetScissor) {
-                g_Original_vkCmdSetScissor(commandBuffer, 0u, 1u, &redirected);
+            const bool hasHdrAndDepth = (resolved.colorImage != nullptr) &&
+                                        (resolved.depthImage != nullptr) &&
+                                        IsHdrColorFormat(static_cast<int32_t>(resolved.colorMeta.format));
+            q = PrepareCandidatePassBegin(commandBuffer, nullptr, nullptr, w, h, resolved, matching, hasHdrAndDepth);
+            if (matching && w == dims.fullWidth && h == dims.fullHeight && resolved.colorIsSwapchain) {
+                TryConsumeNativeQuarterComposite(commandBuffer, resolved, w, h);
             }
-            slot->hasSavedScissor.store(false, std::memory_order_release);
         }
     }
 
-    if (restoreViewport && g_Original_vkCmdSetViewport) {
-        g_Original_vkCmdSetViewport(commandBuffer, 0, 1, &restoredVp);
-    }
-    if (restoreScissor && g_Original_vkCmdSetScissor) {
-        g_Original_vkCmdSetScissor(commandBuffer, 0, 1, &restoredSc);
-    }
+    callOrig();
+    FinalizeCandidatePassBegin(commandBuffer, q);
+}
+
+void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBegin, uint32_t contents) {
+    if (!g_Original_vkCmdBeginRenderPass) return;
+    HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, [&]() {
+        g_Original_vkCmdBeginRenderPass(commandBuffer, pRenderPassBegin, contents);
+    });
+}
+
+void Hooked_vkCmdBeginRenderPass2(void* commandBuffer, const void* pRenderPassBegin, const void* pSubpassBeginInfo) {
+    if (!g_Original_vkCmdBeginRenderPass2) return;
+    HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, [&]() {
+        g_Original_vkCmdBeginRenderPass2(commandBuffer, pRenderPassBegin, pSubpassBeginInfo);
+    });
+}
+
+void Hooked_vkCmdBeginRenderPass2KHR(void* commandBuffer, const void* pRenderPassBegin, const void* pSubpassBeginInfo) {
+    if (!g_Original_vkCmdBeginRenderPass2KHR) return;
+    HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, [&]() {
+        g_Original_vkCmdBeginRenderPass2KHR(commandBuffer, pRenderPassBegin, pSubpassBeginInfo);
+    });
+}
+
+void Hooked_vkCmdBeginRendering(void* commandBuffer, const void* pRenderingInfo) {
+    if (!g_Original_vkCmdBeginRendering) return;
+    HandleBeginRenderingCommon(commandBuffer, pRenderingInfo, [&]() {
+        g_Original_vkCmdBeginRendering(commandBuffer, pRenderingInfo);
+    });
+}
+
+void Hooked_vkCmdBeginRenderingKHR(void* commandBuffer, const void* pRenderingInfo) {
+    if (!g_Original_vkCmdBeginRenderingKHR) return;
+    HandleBeginRenderingCommon(commandBuffer, pRenderingInfo, [&]() {
+        g_Original_vkCmdBeginRenderingKHR(commandBuffer, pRenderingInfo);
+    });
 }
 
 void Hooked_vkCmdDraw(void* commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) {
     if (!g_Original_vkCmdDraw) return;
     if (CBREngine::Get().IsEnabled()) {
-        IncrementDrawCount(commandBuffer);
+        IncrementDrawCount(commandBuffer, 1u);
     }
     g_Original_vkCmdDraw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
 }
@@ -4935,15 +6581,136 @@ void Hooked_vkCmdDraw(void* commandBuffer, uint32_t vertexCount, uint32_t instan
 void Hooked_vkCmdDrawIndexed(void* commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) {
     if (!g_Original_vkCmdDrawIndexed) return;
     if (CBREngine::Get().IsEnabled()) {
-        IncrementDrawCount(commandBuffer);
+        IncrementDrawCount(commandBuffer, 1u);
     }
     g_Original_vkCmdDrawIndexed(commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 }
 
-void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
-    if (!g_Original_vkCmdEndRenderPass) return;
+void Hooked_vkCmdDrawIndirect(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride) {
+    if (!g_Original_vkCmdDrawIndirect) return;
+    if (CBREngine::Get().IsEnabled()) {
+        IncrementDrawCount(commandBuffer, drawCount);
+    }
+    g_Original_vkCmdDrawIndirect(commandBuffer, buffer, offset, drawCount, stride);
+}
 
-    g_Original_vkCmdEndRenderPass(commandBuffer);
+void Hooked_vkCmdDrawIndexedIndirect(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride) {
+    if (!g_Original_vkCmdDrawIndexedIndirect) return;
+    if (CBREngine::Get().IsEnabled()) {
+        IncrementDrawCount(commandBuffer, drawCount);
+    }
+    g_Original_vkCmdDrawIndexedIndirect(commandBuffer, buffer, offset, drawCount, stride);
+}
+
+void Hooked_vkCmdDrawIndirectCount(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
+    if (!g_Original_vkCmdDrawIndirectCount) return;
+    if (CBREngine::Get().IsEnabled() && maxDrawCount > 0u) {
+        MarkIndirectCountDraw(commandBuffer);
+    }
+    g_Original_vkCmdDrawIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+}
+
+void Hooked_vkCmdDrawIndexedIndirectCount(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
+    if (!g_Original_vkCmdDrawIndexedIndirectCount) return;
+    if (CBREngine::Get().IsEnabled() && maxDrawCount > 0u) {
+        MarkIndirectCountDraw(commandBuffer);
+    }
+    g_Original_vkCmdDrawIndexedIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+}
+
+void Hooked_vkCmdDrawIndirectCountKHR(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
+    if (!g_Original_vkCmdDrawIndirectCountKHR) return;
+    if (CBREngine::Get().IsEnabled() && maxDrawCount > 0u) {
+        MarkIndirectCountDraw(commandBuffer);
+    }
+    g_Original_vkCmdDrawIndirectCountKHR(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+}
+
+void Hooked_vkCmdDrawIndexedIndirectCountKHR(void* commandBuffer, void* buffer, uint64_t offset, void* countBuffer, uint64_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride) {
+    if (!g_Original_vkCmdDrawIndexedIndirectCountKHR) return;
+    if (CBREngine::Get().IsEnabled() && maxDrawCount > 0u) {
+        MarkIndirectCountDraw(commandBuffer);
+    }
+    g_Original_vkCmdDrawIndexedIndirectCountKHR(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+}
+
+void Hooked_vkCmdDispatch(void* commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) {
+    if (!g_Original_vkCmdDispatch) return;
+    if ((!g_diagF1Done.load(std::memory_order_relaxed) || !g_diagDispatchExhausted.load(std::memory_order_relaxed)) &&
+        CBREngine::Get().IsEnabled()) {
+        const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+        if (!g_diagF1Done.load(std::memory_order_relaxed) &&
+            groupCountY >= 16u &&
+            (static_cast<uint64_t>(groupCountX) * static_cast<uint64_t>(groupCountY)) >= 510ULL) {
+            uint32_t f1Seq = 0;
+            if (TryReserveDiagF1Line(curFrame, f1Seq)) {
+                CBR_LOG_INFO("[DIAG-F1] #%03u DISP: f=%u cmd=%p groups=(%u,%u,%u) (8x=%ux%u, 16x=%ux%u)",
+                             f1Seq, curFrame, commandBuffer, groupCountX, groupCountY, groupCountZ,
+                             groupCountX * 8u, groupCountY * 8u,
+                             groupCountX * 16u, groupCountY * 16u);
+            }
+        }
+        if (!g_diagDispatchExhausted.load(std::memory_order_relaxed) && curFrame >= 90u) {
+            bool shouldLogDisp = false;
+            {
+                std::lock_guard<std::mutex> dispLock(g_diagDispatchMutex);
+                bool seen = false;
+                for (uint32_t i = 0; i < g_diagDispatchCount; ++i) {
+                    if (g_diagDispatchEntries[i].gx == groupCountX &&
+                        g_diagDispatchEntries[i].gy == groupCountY &&
+                        g_diagDispatchEntries[i].gz == groupCountZ) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen && g_diagDispatchCount < kMaxDiagDispatchEntries) {
+                    g_diagDispatchEntries[g_diagDispatchCount++] = { groupCountX, groupCountY, groupCountZ };
+                    shouldLogDisp = true;
+                    if (g_diagDispatchCount >= kMaxDiagDispatchEntries) {
+                        g_diagDispatchExhausted.store(true, std::memory_order_release);
+                    }
+                }
+            }
+            if (shouldLogDisp) {
+                CBR_LOG_INFO("[DIAG-DISP] vkCmdDispatch frame=%u cmd=%p groups=(%u,%u,%u) (8x=%ux%u, 16x=%ux%u)",
+                             curFrame, commandBuffer, groupCountX, groupCountY, groupCountZ,
+                             groupCountX * 8u, groupCountY * 8u,
+                             groupCountX * 16u, groupCountY * 16u);
+            }
+        }
+    }
+    g_Original_vkCmdDispatch(commandBuffer, groupCountX, groupCountY, groupCountZ);
+}
+
+void Hooked_vkCmdBlitImage(void* commandBuffer, void* srcImage, uint32_t srcImageLayout,
+                           void* dstImage, uint32_t dstImageLayout,
+                           uint32_t regionCount, const void* pRegions, uint32_t filter) {
+    if (!g_Original_vkCmdBlitImage) return;
+    if (!g_diagF1Done.load(std::memory_order_relaxed) && CBREngine::Get().IsEnabled()) {
+        const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+        uint32_t f1Seq = 0;
+        if (TryReserveDiagF1Line(curFrame, f1Seq)) {
+            MinimalVkImageBlit r0{};
+            if (regionCount > 0u && pRegions != nullptr) {
+                std::memcpy(&r0, pRegions, sizeof(r0));
+            }
+            const VulkanImageMetadata sMeta = LookupImageMetadata(srcImage);
+            const VulkanImageMetadata dMeta = LookupImageMetadata(dstImage);
+            CBR_LOG_INFO("[DIAG-F1] #%03u BLIT: f=%u cmd=%p src=%p(%ux%u,fmt=%u,u=0x%X) -> dst=%p(%ux%u,fmt=%u,u=0x%X) src=(%d,%d)-(%d,%d) dst=(%d,%d)-(%d,%d) regions=%u filter=%u swapDst=%d",
+                         f1Seq, curFrame, commandBuffer,
+                         srcImage, sMeta.width, sMeta.height, sMeta.format, sMeta.usage,
+                         dstImage, dMeta.width, dMeta.height, dMeta.format, dMeta.usage,
+                         r0.srcOffsets[0].x, r0.srcOffsets[0].y, r0.srcOffsets[1].x, r0.srcOffsets[1].y,
+                         r0.dstOffsets[0].x, r0.dstOffsets[0].y, r0.dstOffsets[1].x, r0.dstOffsets[1].y,
+                         regionCount, filter, IsSwapchainImage(dstImage) ? 1 : 0);
+        }
+    }
+    g_Original_vkCmdBlitImage(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions, filter);
+}
+
+template <typename OrigFn>
+inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
+    callOrig();
 
     if (CBREngine::Get().IsEnabled()) {
         try {
@@ -4951,6 +6718,9 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
             void* activeFb = nullptr;
             void* activeRp = nullptr;
             uint32_t rw = 0, rh = 0;
+            uint32_t draws = 0;
+            bool downscaled = false;
+            bool nativeQuarter = false;
             void* gameColorImage = nullptr;
             void* gameResolveColorImage = nullptr;
             void* gameDepthImage = nullptr;
@@ -4964,12 +6734,19 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
             uint32_t velocityFinalLayout = 2;
             bool colorIsSwapchain = false;
             bool rpCandidate = true;
+            bool hasIndirectCnt = false;
+            bool restoreVpOnEnd = false;
+            bool restoreScOnEnd = false;
+            MinimalVkViewport vpToRestore{};
+            MinimalVkRect2D scToRestore{};
 
             PassSlot* slot = FindPassSlot(commandBuffer);
             if (slot) {
-                const bool downscaled = slot->viewportDownscaled.load(std::memory_order_acquire);
+                downscaled = slot->viewportDownscaled.load(std::memory_order_acquire);
                 const bool matching = slot->hasMatchingExtent.load(std::memory_order_acquire);
-                const uint32_t draws = slot->drawCount.load(std::memory_order_acquire);
+                nativeQuarter = slot->nativeQuarterPass.load(std::memory_order_acquire);
+                draws = slot->drawCount.load(std::memory_order_acquire);
+                hasIndirectCnt = slot->hasIndirectCountDraws.load(std::memory_order_acquire);
                 activeFb = slot->activeFramebuffer.load(std::memory_order_acquire);
                 activeRp = slot->activeRenderPass.load(std::memory_order_acquire);
                 rw = slot->renderWidth.load(std::memory_order_acquire);
@@ -4988,20 +6765,33 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                 colorIsSwapchain = slot->colorIsSwapchain.load(std::memory_order_acquire);
                 rpCandidate = slot->rpCandidateGeometryPass.load(std::memory_order_acquire);
 
-                // Gate on HDR+depth RenderPass candidate (when tracked) AND >= 250 draws to ignore early shadow/depth pre-passes (Item H-03).
-                // Gotcha 10: Require strictly that render dimensions match the main scene target resolution (or quarter downscaled)
-                // so secondary planar mirror reflections (512x512 / 1024x1024) and cubemap passes never corrupt the main camera history.
+                const bool vpModified = downscaled || slot->nativeQuarterShifted.load(std::memory_order_acquire);
+                if (vpModified && slot->hasSavedViewport.load(std::memory_order_acquire)) {
+                    restoreVpOnEnd = true;
+                    vpToRestore = slot->savedViewport;
+                }
+                if (downscaled && slot->hasSavedScissor.load(std::memory_order_acquire)) {
+                    restoreScOnEnd = true;
+                    scToRestore = slot->savedScissor;
+                }
+
+                // Gate on HDR+depth RenderPass candidate (when tracked) AND multi-pass draw threshold (Item H-03).
                 const auto sceneDims = RenderTargetManager::Get().GetDimensions();
                 const bool extentMatchesMainScene = (rw == sceneDims.fullWidth && rh == sceneDims.fullHeight) ||
                                                     (downscaled && (rw == sceneDims.quarterWidth && rh == sceneDims.quarterHeight));
-                isScenePass = (downscaled || matching) && extentMatchesMainScene && rpCandidate && (draws >= 250u) && !colorIsSwapchain;
+                const bool drawThresholdMet = (draws >= 8u) || (hasIndirectCnt && draws >= 2u);
+                isScenePass = (downscaled || matching) && !nativeQuarter && extentMatchesMainScene && rpCandidate && drawThresholdMet && !colorIsSwapchain;
 
                 // Release slot back to pool
                 slot->hasMatchingExtent.store(false, std::memory_order_relaxed);
                 slot->viewportDownscaled.store(false, std::memory_order_relaxed);
+                slot->nativeQuarterPass.store(false, std::memory_order_relaxed);
+                slot->nativeQuarterJitterCandidate.store(false, std::memory_order_relaxed);
+                slot->nativeQuarterShifted.store(false, std::memory_order_relaxed);
                 slot->drawCount.store(0, std::memory_order_relaxed);
                 slot->hasSavedViewport.store(false, std::memory_order_relaxed);
                 slot->hasSavedScissor.store(false, std::memory_order_relaxed);
+                slot->hasIndirectCountDraws.store(false, std::memory_order_relaxed);
                 slot->activeFramebuffer.store(nullptr, std::memory_order_relaxed);
                 slot->activeRenderPass.store(nullptr, std::memory_order_relaxed);
                 slot->renderWidth.store(0, std::memory_order_relaxed);
@@ -5016,8 +6806,124 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                 slot->cmdBuffer.store(nullptr, std::memory_order_release);
             }
 
+            if (restoreVpOnEnd) {
+                ApplyAnySetViewport(commandBuffer, 0u, 1u, &vpToRestore);
+            }
+            if (restoreScOnEnd) {
+                ApplyAnySetScissor(commandBuffer, 0u, 1u, &scToRestore);
+            }
+
+            // Record observed draw high-water mark per VkRenderPass for ShiftOnlyGeometryPasses scoping
+            if (activeRp && rw >= 640u && rh >= 360u && (draws > 0u || hasIndirectCnt)) {
+                std::lock_guard<std::mutex> rpDrawLock(g_attachmentMutex);
+                auto rpIt = g_renderPasses.find(activeRp);
+                if (rpIt != g_renderPasses.end()) {
+                    if (draws > rpIt->second.maxDrawsSeen) {
+                        rpIt->second.maxDrawsSeen = draws;
+                    }
+                    if (hasIndirectCnt) {
+                        rpIt->second.seenIndirectCount = true;
+                    }
+                }
+            }
+
             // Always consume any candidate pass marker for this commandBuffer, while requiring >= 250 draws before dispatch (Item H-03)
             CBREngine::Get().ConsumeCandidatePassActive(commandBuffer);
+
+            if (!g_diagF1Done.load(std::memory_order_relaxed) && rw >= 640u && rh >= 360u && draws >= 1u) {
+                const uint32_t f1Frame = CBREngine::Get().GetCurrentFrameIndex();
+                uint32_t f1Target = g_diagF1TargetFrame.load(std::memory_order_acquire);
+                if (f1Target == kNoCaptureFrame &&
+                    ((f1Frame >= 90u && !colorIsSwapchain && draws >= 20u) || (f1Frame >= 180u))) {
+                    const uint32_t nextCapFrame = f1Frame + 1u;
+                    uint32_t expectedNoFrame = kNoCaptureFrame;
+                    if (g_diagF1TargetFrame.compare_exchange_strong(expectedNoFrame, nextCapFrame, std::memory_order_acq_rel)) {
+                        CBR_LOG_INFO("[DIAG-F1] Armed 1-frame capture (max %u lines) for frame=%u (trigger f=%u rp=%p %ux%u draws=%u).",
+                                     kMaxDiagFrameLines, nextCapFrame, f1Frame, activeRp, rw, rh, draws);
+                    }
+                    f1Target = g_diagF1TargetFrame.load(std::memory_order_acquire);
+                }
+                if (f1Target != kNoCaptureFrame) {
+                    uint32_t f1Seq = 0;
+                    if (TryReserveDiagF1Line(f1Frame, f1Seq)) {
+                        void* f1ColorImg = gameColorImage;
+                        void* f1DepthImg = gameDepthImage;
+                        void* f1VelImg = gameVelocityImage;
+                        if (!f1ColorImg && activeFb) {
+                            const ResolvedSceneAttachments fbResolved = ResolveFramebufferAttachments(activeFb, activeRp);
+                            f1ColorImg = fbResolved.colorImage;
+                            if (!f1DepthImg) f1DepthImg = fbResolved.depthImage;
+                            if (!f1VelImg) f1VelImg = fbResolved.velocityImage;
+                        }
+                        const VulkanImageMetadata f1CMeta = LookupImageMetadata(f1ColorImg);
+                        const VulkanImageMetadata f1DMeta = LookupImageMetadata(f1DepthImg);
+                        const VulkanImageMetadata f1VMeta = LookupImageMetadata(f1VelImg);
+                        CBR_LOG_INFO("[DIAG-F1] #%03u RP: f=%u rp=%p fb=%p %ux%u draws=%u indCnt=%d rpCand=%d swap=%d color=%p(fmt=%u,s=%u,u=0x%X) depth=%p(fmt=%u) vel=%p(fmt=%u)",
+                                     f1Seq, f1Frame, activeRp, activeFb, rw, rh, draws, hasIndirectCnt ? 1 : 0,
+                                     rpCandidate ? 1 : 0, colorIsSwapchain ? 1 : 0,
+                                     f1ColorImg, f1CMeta.format, f1CMeta.samples, f1CMeta.usage,
+                                     f1DepthImg, f1DMeta.format,
+                                     f1VelImg, f1VMeta.format);
+                    }
+                }
+            }
+
+            if (!isScenePass && !g_loggedFirstScenePassSuccess.load(std::memory_order_relaxed) &&
+                rw >= 640u && rh >= 360u && draws >= 10u) {
+                static std::atomic<uint32_t> s_diagNonSceneLogs{ 0 };
+                if (s_diagNonSceneLogs.fetch_add(1, std::memory_order_relaxed) < 25u) {
+                    const VulkanImageMetadata cMeta = LookupImageMetadata(gameColorImage);
+                    const VulkanImageMetadata dMeta = LookupImageMetadata(gameDepthImage);
+                    CBR_LOG_INFO("[DIAG] Non-CBR pass: rp=%p fb=%p extent=%ux%u draws=%u indirectCnt=%d downscaled=%d rpCand=%d swapchain=%d color=%p(fmt=%u,s=%u,u=0x%X) depth=%p(fmt=%u,s=%u,u=0x%X)",
+                                 activeRp, activeFb, rw, rh, draws, hasIndirectCnt ? 1 : 0, downscaled ? 1 : 0,
+                                 rpCandidate ? 1 : 0, colorIsSwapchain ? 1 : 0,
+                                 gameColorImage, cMeta.format, cMeta.samples, cMeta.usage,
+                                 gameDepthImage, dMeta.format, dMeta.samples, dMeta.usage);
+                }
+            }
+
+            if (rpCandidate && !colorIsSwapchain && rw >= 640u && rh >= 360u && draws >= 1u &&
+                !g_diagHdrExhausted.load(std::memory_order_relaxed)) {
+                const uint32_t manyDraws = (draws >= 10u) ? 1u : 0u;
+                bool shouldLogHdr = false;
+                {
+                    std::lock_guard<std::mutex> diagLock(g_diagHdrMutex);
+                    bool seen = false;
+                    for (uint32_t i = 0; i < g_diagHdrCount; ++i) {
+                        if (g_diagHdrEntries[i].rp == activeRp &&
+                            g_diagHdrEntries[i].w == rw &&
+                            g_diagHdrEntries[i].h == rh &&
+                            g_diagHdrEntries[i].manyDraws == manyDraws) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen && g_diagHdrCount < kMaxDiagHdrEntries) {
+                        g_diagHdrEntries[g_diagHdrCount++] = { activeRp, rw, rh, manyDraws };
+                        shouldLogHdr = true;
+                        if (g_diagHdrCount >= kMaxDiagHdrEntries) {
+                            g_diagHdrExhausted.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+                if (shouldLogHdr) {
+                    void* diagColorImg = gameColorImage;
+                    void* diagDepthImg = gameDepthImage;
+                    if (!diagColorImg && activeFb) {
+                        const ResolvedSceneAttachments fbFallback = ResolveFramebufferAttachments(activeFb, activeRp);
+                        diagColorImg = fbFallback.colorImage;
+                        if (!diagDepthImg) diagDepthImg = fbFallback.depthImage;
+                    }
+                    const VulkanImageMetadata hdrColorMeta = LookupImageMetadata(diagColorImg);
+                    const VulkanImageMetadata hdrDepthMeta = LookupImageMetadata(diagDepthImg);
+                    CBR_LOG_INFO("[DIAG-HDR] HDR candidate: rp=%p fb=%p extent=%ux%u draws=%u indirectCnt=%d downscaled=%d scene=%d color=%p(fmt=%u,s=%u,u=0x%X) depth=%p(fmt=%u,s=%u,u=0x%X)",
+                                 activeRp, activeFb, rw, rh, draws, hasIndirectCnt ? 1 : 0, downscaled ? 1 : 0,
+                                 isScenePass ? 1 : 0,
+                                 diagColorImg, hdrColorMeta.format, hdrColorMeta.samples, hdrColorMeta.usage,
+                                 diagDepthImg, hdrDepthMeta.format, hdrDepthMeta.samples, hdrDepthMeta.usage);
+                }
+            }
+
             if (isScenePass && !colorIsSwapchain) {
                 if (activeRp) {
                     g_verifiedSceneRenderPass.store(activeRp, std::memory_order_release);
@@ -5046,126 +6952,29 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                     return;
                 }
 
+                if (!gameVelocityImage) {
+                    const uint32_t curFrameVel = CBREngine::Get().GetCurrentFrameIndex();
+                    std::lock_guard<std::mutex> velLock(g_nativeQuarterMutex);
+                    if (g_frameVelocity.image && g_frameVelocity.frameIndex == curFrameVel) {
+                        gameVelocityImage = g_frameVelocity.image;
+                        velocityAspect = g_frameVelocity.aspect;
+                        velocityFinalLayout = g_frameVelocity.layout;
+                    }
+                }
+
                 auto& rtm = RenderTargetManager::Get();
                 if (rtm.AreVulkanResourcesCreated()) {
-                    // Transition newly created images out of UNDEFINED and clear history buffers to zero before first copy/dispatch (Item C-03)
-                    ReconstructionPass::Get().EnsureInitialLayoutsTransitioned(commandBuffer);
-
                     const auto& res = rtm.GetVulkanResources();
                     const auto dims = rtm.GetDimensions();
 
                     // Step 1: Copy compatible offscreen scene geometry attachments into quarterColor, quarterDepth, and velocity (Item C-01)
                     bool copiedColor = false;
                     bool copiedDepth = false;
-                    if (gameColorImage) {
-                        const VulkanImageMetadata colorMeta = LookupImageMetadata(gameColorImage);
-                        if (rtm.CanCopyToQuarterColor(colorMeta)) {
-                            if (dims.msaaSamples == 1u && colorMeta.format != 0u && colorMeta.format != 97u) {
-                                // 1x APU mode: hardware blit converts B10G11R11 / R32G32B32A32 -> R16G16B16A16_SFLOAT (C-06).
-                                ReconstructionPass::BlitToImage(
-                                    commandBuffer,
-                                    gameColorImage, res.quarterColor.image,
-                                    dims.quarterWidth, dims.quarterHeight,
-                                    dims.quarterWidth, dims.quarterHeight,
-                                    5 /* SHADER_READ_ONLY_OPTIMAL */,
-                                    colorFinalLayout,
-                                    rtm.GetVulkanImageLayout(res.quarterColor.image),
-                                    0 /* VK_FILTER_NEAREST */
-                                );
-                            } else {
-                                ReconstructionPass::CopyImageRegion(
-                                    commandBuffer,
-                                    gameColorImage, res.quarterColor.image,
-                                    0, 0, 0, 0,
-                                    dims.quarterWidth, dims.quarterHeight,
-                                    colorAspect,
-                                    colorFinalLayout,
-                                    rtm.GetVulkanImageLayout(res.quarterColor.image),
-                                    colorFinalLayout,
-                                    5 /* SHADER_READ_ONLY_OPTIMAL */,
-                                    res.quarterColor.aspectMask
-                                );
-                            }
-                            copiedColor = true;
-                        } else {
-                            static std::atomic<bool> s_warnedColorCopy{ false };
-                            if (!s_warnedColorCopy.exchange(true)) {
-                                CBR_LOG_WARN("vkCmdCopyImage skipped for scene color (%ux%u, samples=%u, fmt=%u): incompatible with 2x MSAA quarterColor (%ux%u).",
-                                             colorMeta.width, colorMeta.height, colorMeta.samples, colorMeta.format, dims.quarterWidth, dims.quarterHeight);
-                            }
-                        }
-                    }
-                    if (gameDepthImage) {
-                        const VulkanImageMetadata depthMeta = LookupImageMetadata(gameDepthImage);
-                        if ((depthMeta.format == 126u || depthMeta.format == 130u) &&
-                            res.quarterDepth.format != 0u && depthMeta.format != res.quarterDepth.format) {
-                            rtm.SetPreferredVulkanDepthFormat(depthMeta.format);
-                        }
-                        if (rtm.CanCopyToQuarterDepth(depthMeta)) {
-                            // Enforce aspectMask matches 2u (DEPTH_BIT) so D32_SFLOAT_S8_UINT depth aspect is isolated (VUID-VkImageCopy-aspectMask-00142)
-                            const uint32_t srcDepthAspect = (depthAspect & 2u) ? 2u : depthAspect;
-                            const uint32_t dstDepthAspect = (res.quarterDepth.aspectMask & 2u) ? 2u : res.quarterDepth.aspectMask;
-                            ReconstructionPass::CopyImageRegion(
-                                commandBuffer,
-                                gameDepthImage, res.quarterDepth.image,
-                                0, 0, 0, 0,
-                                dims.quarterWidth, dims.quarterHeight,
-                                srcDepthAspect,
-                                depthFinalLayout,
-                                rtm.GetVulkanImageLayout(res.quarterDepth.image),
-                                depthFinalLayout,
-                                5 /* SHADER_READ_ONLY_OPTIMAL */,
-                                dstDepthAspect
-                            );
-                            copiedDepth = true;
-                        } else {
-                            static std::atomic<bool> s_warnedDepthCopy{ false };
-                            if (!s_warnedDepthCopy.exchange(true)) {
-                                CBR_LOG_WARN("vkCmdCopyImage skipped for scene depth (format=%u, samples=%u): incompatible with 2x MSAA D32_SFLOAT quarterDepth.",
-                                             depthMeta.format, depthMeta.samples);
-                            }
-                        }
-                    }
-                    if (gameVelocityImage) {
-                        const VulkanImageMetadata velMeta = LookupImageMetadata(gameVelocityImage);
-                        if (rtm.CanCopyToVelocity(velMeta)) {
-                            if (velMeta.format != 0u && velMeta.format != 83u) {
-                                // Hardware blit converts R32G32_SFLOAT / RGBA16F -> R16G16_SFLOAT without raw bit corruption (C-05).
-                                ReconstructionPass::BlitToImage(
-                                    commandBuffer,
-                                    gameVelocityImage, res.velocity.image,
-                                    dims.quarterWidth, dims.quarterHeight,
-                                    dims.quarterWidth, dims.quarterHeight,
-                                    5 /* SHADER_READ_ONLY_OPTIMAL */,
-                                    velocityFinalLayout,
-                                    rtm.GetVulkanImageLayout(res.velocity.image),
-                                    0 /* VK_FILTER_NEAREST */
-                                );
-                            } else {
-                                ReconstructionPass::CopyImageRegion(
-                                    commandBuffer,
-                                    gameVelocityImage, res.velocity.image,
-                                    0, 0, 0, 0,
-                                    dims.quarterWidth, dims.quarterHeight,
-                                    velocityAspect,
-                                    velocityFinalLayout,
-                                    rtm.GetVulkanImageLayout(res.velocity.image),
-                                    velocityFinalLayout,
-                                    5 /* SHADER_READ_ONLY_OPTIMAL */,
-                                    res.velocity.aspectMask
-                                );
-                            }
-                        } else {
-                            static std::atomic<bool> s_warnedVelCopy{ false };
-                            if (!s_warnedVelCopy.exchange(true)) {
-                                CBR_LOG_WARN("vkCmdCopyImage skipped for scene velocity (%ux%u, samples=%u): incompatible with 1x velocity buffer.",
-                                             velMeta.width, velMeta.height, velMeta.samples);
-                            }
-                        }
-                    }
-
-                    // Strict C-01 gate: abort dispatch & blit if essential attachments were not captured
-                    if (!copiedColor || !copiedDepth) {
+                    if (!PrepareAndCopyQuarterInputs(commandBuffer,
+                                                     gameColorImage, colorAspect, colorFinalLayout,
+                                                     gameDepthImage, depthAspect, depthFinalLayout,
+                                                     gameVelocityImage, velocityAspect, velocityFinalLayout,
+                                                     copiedColor, copiedDepth)) {
                         static std::atomic<bool> s_warnedSkipPass{ false };
                         if (!s_warnedSkipPass.exchange(true)) {
                             CBR_LOG_WARN("Skipping CBR reconstruction & blit: required attachments not copied (copiedColor=%d, copiedDepth=%d). Preserving native rendering.",
@@ -5205,6 +7014,108 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
                         // Game rendered 2x MSAA without inline resolve attachment; arm vkCmdResolveImage to intercept (Item C-02)
                         g_pendingResolveColorImage.store(gameColorImage, std::memory_order_release);
                     }
+
+                    if (!g_loggedFirstScenePassSuccess.exchange(true, std::memory_order_relaxed)) {
+                        CBR_LOG_INFO("First CBR scene pass executed! rp=%p extent=%ux%u draws=%u downscaled=%d blitSafe=%d vel=%d",
+                                     activeRp, rw, rh, draws, downscaled ? 1 : 0, blitSafe ? 1 : 0, gameVelocityImage ? 1 : 0);
+                    }
+                }
+            } else if (nativeQuarter && !downscaled && !colorIsSwapchain && draws >= 1u) {
+                if (!gameColorImage && activeFb) {
+                    const ResolvedSceneAttachments fallback = ResolveFramebufferAttachments(activeFb, activeRp);
+                    gameColorImage = fallback.colorImage;
+                    gameResolveColorImage = fallback.resolveColorImage;
+                    gameDepthImage = fallback.depthImage;
+                    gameVelocityImage = fallback.velocityImage;
+                    colorAspect = fallback.colorAspect;
+                    depthAspect = fallback.depthAspect;
+                    velocityAspect = fallback.velocityAspect;
+                    colorFinalLayout = fallback.colorFinalLayout;
+                    resolveFinalLayout = fallback.resolveFinalLayout;
+                    depthFinalLayout = fallback.depthFinalLayout;
+                    velocityFinalLayout = fallback.velocityFinalLayout;
+                    colorIsSwapchain = fallback.colorIsSwapchain;
+                }
+                if (!colorIsSwapchain) {
+                    const auto nqDims = RenderTargetManager::Get().GetDimensions();
+                    void* effectiveColor = (nqDims.msaaSamples == 2u && gameColorImage)
+                        ? gameColorImage
+                        : (gameResolveColorImage ? gameResolveColorImage : gameColorImage);
+                    const uint32_t effectiveColorLayout = (effectiveColor == gameResolveColorImage && gameResolveColorImage)
+                        ? resolveFinalLayout
+                        : colorFinalLayout;
+                    const VulkanImageMetadata cMeta = LookupImageMetadata(effectiveColor);
+                    const VulkanImageMetadata dMeta = LookupImageMetadata(gameDepthImage);
+                    const VulkanImageMetadata vMeta = LookupImageMetadata(gameVelocityImage);
+
+                    const bool sampleMatch = (nqDims.msaaSamples == 2u) ? (cMeta.samples == 2u) : (cMeta.samples <= 1u);
+                    const bool isHdrScenePass = (effectiveColor != nullptr) && (gameDepthImage != nullptr) &&
+                                                IsHdrColorFormat(static_cast<int32_t>(cMeta.format)) &&
+                                                sampleMatch;
+                    void* velCandidate = nullptr;
+                    uint32_t velCandAspect = velocityAspect;
+                    uint32_t velCandLayout = velocityFinalLayout;
+                    uint32_t velCandFormat = 0u;
+                    auto isAllowedVelSource = [&](const VulkanImageMetadata& vm) -> bool {
+                        if (vm.samples <= 1u) return true;
+                        return (nqDims.msaaSamples == 2u && vm.format == 83u && (vm.samples == 2u || vm.samples == 4u));
+                    };
+                    if (gameVelocityImage && IsVelocityCandidateFormat(static_cast<int32_t>(vMeta.format)) && isAllowedVelSource(vMeta)) {
+                        velCandidate = gameVelocityImage;
+                        velCandFormat = vMeta.format;
+                    } else if (effectiveColor && IsVelocityCandidateFormat(static_cast<int32_t>(cMeta.format)) && isAllowedVelSource(cMeta)) {
+                        velCandidate = effectiveColor;
+                        velCandAspect = colorAspect;
+                        velCandLayout = effectiveColorLayout;
+                        velCandFormat = cMeta.format;
+                    } else if (gameResolveColorImage) {
+                        const VulkanImageMetadata rMeta = LookupImageMetadata(gameResolveColorImage);
+                        if (IsVelocityCandidateFormat(static_cast<int32_t>(rMeta.format)) && isAllowedVelSource(rMeta)) {
+                            velCandidate = gameResolveColorImage;
+                            velCandAspect = colorAspect;
+                            velCandLayout = resolveFinalLayout;
+                            velCandFormat = rMeta.format;
+                        }
+                    }
+
+                    if (isHdrScenePass || velCandidate) {
+                        const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+                        std::lock_guard<std::mutex> lock(g_nativeQuarterMutex);
+                        if (g_nativeQuarterFrame.frameIndex != curFrame) {
+                            g_nativeQuarterFrame = {};
+                            g_nativeQuarterFrame.frameIndex = curFrame;
+                        }
+                        if (velCandidate &&
+                            (g_frameVelocity.frameIndex != curFrame || g_frameVelocity.format != 83u || velCandFormat == 83u)) {
+                            g_frameVelocity.image = velCandidate;
+                            g_frameVelocity.aspect = velCandAspect;
+                            g_frameVelocity.layout = velCandLayout;
+                            g_frameVelocity.format = velCandFormat;
+                            g_frameVelocity.frameIndex = curFrame;
+                        }
+                        if (!g_nativeQuarterFrame.consumed) {
+                            if (isHdrScenePass) {
+                                g_nativeQuarterFrame.colorImage = effectiveColor;
+                                g_nativeQuarterFrame.depthImage = gameDepthImage;
+                                g_nativeQuarterFrame.colorAspect = colorAspect;
+                                g_nativeQuarterFrame.depthAspect = depthAspect;
+                                g_nativeQuarterFrame.colorFinalLayout = effectiveColorLayout;
+                                g_nativeQuarterFrame.depthFinalLayout = depthFinalLayout;
+                                g_nativeQuarterFrame.colorFormat = cMeta.format;
+                                g_nativeQuarterFrame.depthFormat = dMeta.format;
+                                g_nativeQuarterFrame.colorSamples = cMeta.samples;
+                                g_nativeQuarterFrame.depthSamples = dMeta.samples;
+                                g_nativeQuarterFrame.hasScenePass = true;
+                            }
+                            if (velCandidate &&
+                                (!g_nativeQuarterFrame.velocityImage || g_nativeQuarterFrame.velocityFormat != 83u || velCandFormat == 83u)) {
+                                g_nativeQuarterFrame.velocityImage = velCandidate;
+                                g_nativeQuarterFrame.velocityAspect = velCandAspect;
+                                g_nativeQuarterFrame.velocityFinalLayout = velCandLayout;
+                                g_nativeQuarterFrame.velocityFormat = velCandFormat;
+                            }
+                        }
+                    }
                 }
             }
         } catch (...) {
@@ -5212,8 +7123,57 @@ void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
     }
 }
 
+void Hooked_vkCmdEndRenderPass(void* commandBuffer) {
+    if (!g_Original_vkCmdEndRenderPass) return;
+    HandleEndRenderPassCommon(commandBuffer, [&]() {
+        g_Original_vkCmdEndRenderPass(commandBuffer);
+    });
+}
+
+void Hooked_vkCmdEndRenderPass2(void* commandBuffer, const void* pSubpassEndInfo) {
+    if (!g_Original_vkCmdEndRenderPass2) return;
+    HandleEndRenderPassCommon(commandBuffer, [&]() {
+        g_Original_vkCmdEndRenderPass2(commandBuffer, pSubpassEndInfo);
+    });
+}
+
+void Hooked_vkCmdEndRenderPass2KHR(void* commandBuffer, const void* pSubpassEndInfo) {
+    if (!g_Original_vkCmdEndRenderPass2KHR) return;
+    HandleEndRenderPassCommon(commandBuffer, [&]() {
+        g_Original_vkCmdEndRenderPass2KHR(commandBuffer, pSubpassEndInfo);
+    });
+}
+
+void Hooked_vkCmdEndRendering(void* commandBuffer) {
+    if (!g_Original_vkCmdEndRendering) return;
+    HandleEndRenderPassCommon(commandBuffer, [&]() {
+        g_Original_vkCmdEndRendering(commandBuffer);
+    });
+}
+
+void Hooked_vkCmdEndRenderingKHR(void* commandBuffer) {
+    if (!g_Original_vkCmdEndRenderingKHR) return;
+    HandleEndRenderPassCommon(commandBuffer, [&]() {
+        g_Original_vkCmdEndRenderingKHR(commandBuffer);
+    });
+}
+
 void Hooked_vkCmdResolveImage(void* commandBuffer, void* srcImage, uint32_t srcImageLayout, void* dstImage, uint32_t dstImageLayout, uint32_t regionCount, const void* pRegions) {
     if (!g_Original_vkCmdResolveImage) return;
+
+    if (!g_diagF1Done.load(std::memory_order_relaxed) && CBREngine::Get().IsEnabled()) {
+        const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+        uint32_t f1Seq = 0;
+        if (TryReserveDiagF1Line(curFrame, f1Seq)) {
+            const VulkanImageMetadata sMeta = LookupImageMetadata(srcImage);
+            const VulkanImageMetadata dMeta = LookupImageMetadata(dstImage);
+            CBR_LOG_INFO("[DIAG-F1] #%03u RESOLVE: f=%u cmd=%p src=%p(%ux%u,s=%u,fmt=%u) -> dst=%p(%ux%u,s=%u,fmt=%u) regions=%u swapDst=%d",
+                         f1Seq, curFrame, commandBuffer,
+                         srcImage, sMeta.width, sMeta.height, sMeta.samples, sMeta.format,
+                         dstImage, dMeta.width, dMeta.height, dMeta.samples, dMeta.format,
+                         regionCount, IsSwapchainImage(dstImage) ? 1 : 0);
+        }
+    }
 
     if (CBREngine::Get().IsEnabled() && srcImage) {
         void* pending = g_pendingResolveColorImage.load(std::memory_order_acquire);
@@ -5252,7 +7212,7 @@ void Hooked_vkCmdResolveImage(void* commandBuffer, void* srcImage, uint32_t srcI
 void Hooked_vkCmdSetSampleLocationsEXT(void* commandBuffer, const MinimalVkSampleLocationsInfoEXT* pSampleLocationsInfo) {
     if (!g_Original_vkCmdSetSampleLocationsEXT) return;
 
-    if (CBREngine::Get().IsEnabled()) {
+    if (CBREngine::Get().IsEnabled() && g_extSampleLocationsActive.load(std::memory_order_acquire)) {
         const auto config = CBREngine::Get().GetCachedFrameConfig();
         if (config.samplingStrategy == SamplingStrategy::StrategyB &&
             CBREngine::Get().IsCandidatePassActive(commandBuffer)) {
@@ -5266,6 +7226,108 @@ void Hooked_vkCmdSetSampleLocationsEXT(void* commandBuffer, const MinimalVkSampl
     }
 
     g_Original_vkCmdSetSampleLocationsEXT(commandBuffer, pSampleLocationsInfo);
+}
+
+int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t createInfoCount,
+                                     const MinimalVkGraphicsPipelineCreateInfo* pCreateInfos,
+                                     const void* pAllocator, void** pPipelines) {
+    if (!g_Original_vkCreateGraphicsPipelines) {
+        return kVkErrorInitializationFailed;
+    }
+
+    const auto psoConfig = ConfigManager::Get().GetConfig();
+    if (CBREngine::Get().IsEnabled() &&
+        g_sampleRateShadingActive.load(std::memory_order_acquire) &&
+        psoConfig.msaaSamples == 2u &&
+        pCreateInfos && createInfoCount > 0u && createInfoCount <= 4096u) {
+        constexpr uint32_t kVkStructureTypeGraphicsPipelineCreateInfo = 28u;
+        constexpr uint32_t kVkStructureTypePipelineMultisampleStateCreateInfo = 24u;
+        constexpr uint32_t kVkStructureTypePipelineDepthStencilStateCreateInfo = 25u;
+        constexpr uint32_t kVkStructureTypePipelineColorBlendStateCreateInfo = 26u;
+        bool anyModified = false;
+        uint32_t modCountBatch = 0u;
+        uint32_t scopedOutBatch = 0u;
+        std::vector<MinimalVkGraphicsPipelineCreateInfo> modInfos(createInfoCount);
+        std::vector<MinimalVkPipelineMultisampleStateCreateInfo> modMs(createInfoCount);
+
+        for (uint32_t i = 0u; i < createInfoCount; ++i) {
+            modInfos[i] = pCreateInfos[i];
+            if (modInfos[i].sType == kVkStructureTypeGraphicsPipelineCreateInfo &&
+                modInfos[i].pMultisampleState != nullptr) {
+                std::memcpy(&modMs[i], modInfos[i].pMultisampleState, sizeof(MinimalVkPipelineMultisampleStateCreateInfo));
+                if (modMs[i].sType == kVkStructureTypePipelineMultisampleStateCreateInfo &&
+                    modMs[i].rasterizationSamples == kVkSampleCount2Bit &&
+                    (modMs[i].sampleShadingEnable == 0u || modMs[i].minSampleShading < 0.99f)) {
+                    bool applySampleShading = true;
+                    if (psoConfig.scopeSampleRateShading) {
+                        bool depthWrites = false;
+                        if (modInfos[i].pDepthStencilState != nullptr) {
+                            MinimalVkPipelineDepthStencilStateCreateInfo ds{};
+                            std::memcpy(&ds, modInfos[i].pDepthStencilState, sizeof(ds));
+                            if (ds.sType == kVkStructureTypePipelineDepthStencilStateCreateInfo && ds.depthWriteEnable != 0u) {
+                                depthWrites = true;
+                            }
+                        }
+                        bool mrtColors = false;
+                        if (modInfos[i].pColorBlendState != nullptr) {
+                            MinimalVkPipelineColorBlendStateCreateInfo cb{};
+                            std::memcpy(&cb, modInfos[i].pColorBlendState, sizeof(cb));
+                            if (cb.sType == kVkStructureTypePipelineColorBlendStateCreateInfo && cb.attachmentCount >= 2u) {
+                                mrtColors = true;
+                            }
+                        }
+                        if (!mrtColors && modInfos[i].renderPass != nullptr) {
+                            std::lock_guard<std::mutex> rpLock(g_attachmentMutex);
+                            auto rpIt = g_renderPasses.find(modInfos[i].renderPass);
+                            if (rpIt != g_renderPasses.end() && rpIt->second.colorCount >= 2u) {
+                                mrtColors = true;
+                            }
+                        }
+                        const bool alphaToCoverage = (modMs[i].alphaToCoverageEnable != 0u);
+                        const bool hasInspectableState = (modInfos[i].pDepthStencilState != nullptr) ||
+                                                         (modInfos[i].pColorBlendState != nullptr) ||
+                                                         (modInfos[i].renderPass != nullptr);
+                        if (hasInspectableState && !depthWrites && !mrtColors && !alphaToCoverage) {
+                            applySampleShading = false;
+                            ++scopedOutBatch;
+                        }
+                    }
+
+                    if (applySampleShading) {
+                        modMs[i].sampleShadingEnable = 1u;
+                        modMs[i].minSampleShading = 1.0f;
+                        modInfos[i].pMultisampleState = &modMs[i];
+                        anyModified = true;
+                        ++modCountBatch;
+                    }
+                }
+            }
+        }
+
+        if (scopedOutBatch > 0u) {
+            static std::atomic<uint32_t> s_scopedOutTotal{ 0u };
+            const uint32_t prev = s_scopedOutTotal.fetch_add(scopedOutBatch, std::memory_order_relaxed);
+            if (prev == 0u) {
+                CBR_LOG_INFO("Sony CBR: ScopeSampleRateShading excluded %u non-geometry 2x MSAA pipeline(s) (depthWrite=0, colorCount<=1).",
+                             scopedOutBatch);
+            }
+        }
+
+        if (anyModified) {
+            const int res = g_Original_vkCreateGraphicsPipelines(device, pipelineCache, createInfoCount,
+                                                                 modInfos.data(), pAllocator, pPipelines);
+            if (res == 0) {
+                static std::atomic<bool> s_loggedSampleShading{ false };
+                if (!s_loggedSampleShading.exchange(true, std::memory_order_relaxed)) {
+                    CBR_LOG_INFO("Sony CBR: Enabled per-sample shading (sampleShadingEnable=VK_TRUE, minSampleShading=1.0) on %u 2x MSAA geometry pipeline(s) (scoped=%d).",
+                                 modCountBatch, psoConfig.scopeSampleRateShading ? 1 : 0);
+                }
+                return res;
+            }
+        }
+    }
+
+    return g_Original_vkCreateGraphicsPipelines(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 }
 
 int Hooked_vkCreateSampler(void* device, const MinimalVkSamplerCreateInfo* pCreateInfo, const void* pAllocator, void* pSampler) {
@@ -5304,32 +7366,54 @@ struct VkHookEntry {
 
 inline const VkHookEntry* GetDeviceVkHooks(size_t& outCount) {
     static const VkHookEntry kEntries[] = {
-        { "vkCreateDevice",             reinterpret_cast<void*>(&Hooked_vkCreateDevice),             reinterpret_cast<void**>(&g_Original_vkCreateDevice),             true  },
-        { "vkQueuePresentKHR",          reinterpret_cast<void*>(&Hooked_vkQueuePresentKHR),          reinterpret_cast<void**>(&g_Original_vkQueuePresentKHR),          true  },
-        { "vkCreateSwapchainKHR",       reinterpret_cast<void*>(&Hooked_vkCreateSwapchainKHR),       reinterpret_cast<void**>(&g_Original_vkCreateSwapchainKHR),       true  },
-        { "vkDestroySwapchainKHR",      reinterpret_cast<void*>(&Hooked_vkDestroySwapchainKHR),      reinterpret_cast<void**>(&g_Original_vkDestroySwapchainKHR),      true  },
-        { "vkGetSwapchainImagesKHR",    reinterpret_cast<void*>(&Hooked_vkGetSwapchainImagesKHR),    reinterpret_cast<void**>(&g_Original_vkGetSwapchainImagesKHR),    true  },
-        { "vkAcquireNextImageKHR",      reinterpret_cast<void*>(&Hooked_vkAcquireNextImageKHR),      reinterpret_cast<void**>(&g_Original_vkAcquireNextImageKHR),      true  },
-        { "vkAcquireNextImage2KHR",     reinterpret_cast<void*>(&Hooked_vkAcquireNextImage2KHR),     reinterpret_cast<void**>(&g_Original_vkAcquireNextImage2KHR),     false },
-        { "vkCmdSetViewport",           reinterpret_cast<void*>(&Hooked_vkCmdSetViewport),           reinterpret_cast<void**>(&g_Original_vkCmdSetViewport),           true  },
-        { "vkCmdSetScissor",            reinterpret_cast<void*>(&Hooked_vkCmdSetScissor),            reinterpret_cast<void**>(&g_Original_vkCmdSetScissor),            true  },
-        { "vkCmdBeginRenderPass",       reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderPass),       reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderPass),       true  },
-        { "vkCmdEndRenderPass",         reinterpret_cast<void*>(&Hooked_vkCmdEndRenderPass),         reinterpret_cast<void**>(&g_Original_vkCmdEndRenderPass),         true  },
-        { "vkCmdResolveImage",          reinterpret_cast<void*>(&Hooked_vkCmdResolveImage),          reinterpret_cast<void**>(&g_Original_vkCmdResolveImage),          false },
-        { "vkCmdDraw",                  reinterpret_cast<void*>(&Hooked_vkCmdDraw),                  reinterpret_cast<void**>(&g_Original_vkCmdDraw),                  true  },
-        { "vkCmdDrawIndexed",           reinterpret_cast<void*>(&Hooked_vkCmdDrawIndexed),           reinterpret_cast<void**>(&g_Original_vkCmdDrawIndexed),           true  },
-        { "vkCmdSetSampleLocationsEXT", reinterpret_cast<void*>(&Hooked_vkCmdSetSampleLocationsEXT), reinterpret_cast<void**>(&g_Original_vkCmdSetSampleLocationsEXT), false },
-        { "vkCreateSampler",            reinterpret_cast<void*>(&Hooked_vkCreateSampler),            reinterpret_cast<void**>(&g_Original_vkCreateSampler),            true  },
-        { "vkCreateImage",              reinterpret_cast<void*>(&Hooked_vkCreateImage),              reinterpret_cast<void**>(&g_Original_vkCreateImage),              true  },
-        { "vkDestroyImage",             reinterpret_cast<void*>(&Hooked_vkDestroyImage),             reinterpret_cast<void**>(&g_Original_vkDestroyImage),             true  },
-        { "vkCreateImageView",          reinterpret_cast<void*>(&Hooked_vkCreateImageView),          reinterpret_cast<void**>(&g_Original_vkCreateImageView),          true  },
-        { "vkDestroyImageView",         reinterpret_cast<void*>(&Hooked_vkDestroyImageView),         reinterpret_cast<void**>(&g_Original_vkDestroyImageView),         true  },
-        { "vkCreateFramebuffer",        reinterpret_cast<void*>(&Hooked_vkCreateFramebuffer),        reinterpret_cast<void**>(&g_Original_vkCreateFramebuffer),        true  },
-        { "vkDestroyFramebuffer",       reinterpret_cast<void*>(&Hooked_vkDestroyFramebuffer),       reinterpret_cast<void**>(&g_Original_vkDestroyFramebuffer),       true  },
-        { "vkCreateRenderPass",         reinterpret_cast<void*>(&Hooked_vkCreateRenderPass),         reinterpret_cast<void**>(&g_Original_vkCreateRenderPass),         true  },
-        { "vkCreateRenderPass2",        reinterpret_cast<void*>(&Hooked_vkCreateRenderPass2),        reinterpret_cast<void**>(&g_Original_vkCreateRenderPass2),        true  },
-        { "vkCreateRenderPass2KHR",     reinterpret_cast<void*>(&Hooked_vkCreateRenderPass2KHR),     reinterpret_cast<void**>(&g_Original_vkCreateRenderPass2KHR),     false },
-        { "vkDestroyRenderPass",        reinterpret_cast<void*>(&Hooked_vkDestroyRenderPass),        reinterpret_cast<void**>(&g_Original_vkDestroyRenderPass),        true  }
+        { "vkCreateDevice",                     reinterpret_cast<void*>(&Hooked_vkCreateDevice),                     reinterpret_cast<void**>(&g_Original_vkCreateDevice),                     true  },
+        { "vkDestroyDevice",                    reinterpret_cast<void*>(&Hooked_vkDestroyDevice),                    reinterpret_cast<void**>(&g_Original_vkDestroyDevice),                    false },
+        { "vkCreateGraphicsPipelines",          reinterpret_cast<void*>(&Hooked_vkCreateGraphicsPipelines),          reinterpret_cast<void**>(&g_Original_vkCreateGraphicsPipelines),          false },
+        { "vkQueuePresentKHR",                  reinterpret_cast<void*>(&Hooked_vkQueuePresentKHR),                  reinterpret_cast<void**>(&g_Original_vkQueuePresentKHR),                  true  },
+        { "vkCreateSwapchainKHR",               reinterpret_cast<void*>(&Hooked_vkCreateSwapchainKHR),               reinterpret_cast<void**>(&g_Original_vkCreateSwapchainKHR),               true  },
+        { "vkDestroySwapchainKHR",              reinterpret_cast<void*>(&Hooked_vkDestroySwapchainKHR),              reinterpret_cast<void**>(&g_Original_vkDestroySwapchainKHR),              true  },
+        { "vkGetSwapchainImagesKHR",            reinterpret_cast<void*>(&Hooked_vkGetSwapchainImagesKHR),            reinterpret_cast<void**>(&g_Original_vkGetSwapchainImagesKHR),            true  },
+        { "vkAcquireNextImageKHR",              reinterpret_cast<void*>(&Hooked_vkAcquireNextImageKHR),              reinterpret_cast<void**>(&g_Original_vkAcquireNextImageKHR),              true  },
+        { "vkAcquireNextImage2KHR",             reinterpret_cast<void*>(&Hooked_vkAcquireNextImage2KHR),             reinterpret_cast<void**>(&g_Original_vkAcquireNextImage2KHR),             false },
+        { "vkCmdSetViewport",                   reinterpret_cast<void*>(&Hooked_vkCmdSetViewport),                   reinterpret_cast<void**>(&g_Original_vkCmdSetViewport),                   true  },
+        { "vkCmdSetScissor",                    reinterpret_cast<void*>(&Hooked_vkCmdSetScissor),                    reinterpret_cast<void**>(&g_Original_vkCmdSetScissor),                    true  },
+        { "vkCmdSetViewportWithCount",          reinterpret_cast<void*>(&Hooked_vkCmdSetViewportWithCount),          reinterpret_cast<void**>(&g_Original_vkCmdSetViewportWithCount),          false },
+        { "vkCmdSetViewportWithCountEXT",       reinterpret_cast<void*>(&Hooked_vkCmdSetViewportWithCountEXT),       reinterpret_cast<void**>(&g_Original_vkCmdSetViewportWithCountEXT),       false },
+        { "vkCmdSetScissorWithCount",           reinterpret_cast<void*>(&Hooked_vkCmdSetScissorWithCount),           reinterpret_cast<void**>(&g_Original_vkCmdSetScissorWithCount),           false },
+        { "vkCmdSetScissorWithCountEXT",        reinterpret_cast<void*>(&Hooked_vkCmdSetScissorWithCountEXT),        reinterpret_cast<void**>(&g_Original_vkCmdSetScissorWithCountEXT),        false },
+        { "vkCmdBeginRenderPass",               reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderPass),               reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderPass),               true  },
+        { "vkCmdEndRenderPass",                 reinterpret_cast<void*>(&Hooked_vkCmdEndRenderPass),                 reinterpret_cast<void**>(&g_Original_vkCmdEndRenderPass),                 true  },
+        { "vkCmdBeginRenderPass2",              reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderPass2),              reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderPass2),              false },
+        { "vkCmdEndRenderPass2",                reinterpret_cast<void*>(&Hooked_vkCmdEndRenderPass2),                reinterpret_cast<void**>(&g_Original_vkCmdEndRenderPass2),                false },
+        { "vkCmdBeginRenderPass2KHR",           reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderPass2KHR),           reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderPass2KHR),           false },
+        { "vkCmdEndRenderPass2KHR",             reinterpret_cast<void*>(&Hooked_vkCmdEndRenderPass2KHR),             reinterpret_cast<void**>(&g_Original_vkCmdEndRenderPass2KHR),             false },
+        { "vkCmdBeginRendering",                reinterpret_cast<void*>(&Hooked_vkCmdBeginRendering),                reinterpret_cast<void**>(&g_Original_vkCmdBeginRendering),                false },
+        { "vkCmdEndRendering",                  reinterpret_cast<void*>(&Hooked_vkCmdEndRendering),                  reinterpret_cast<void**>(&g_Original_vkCmdEndRendering),                  false },
+        { "vkCmdBeginRenderingKHR",             reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderingKHR),             reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderingKHR),             false },
+        { "vkCmdEndRenderingKHR",               reinterpret_cast<void*>(&Hooked_vkCmdEndRenderingKHR),               reinterpret_cast<void**>(&g_Original_vkCmdEndRenderingKHR),               false },
+        { "vkCmdResolveImage",                  reinterpret_cast<void*>(&Hooked_vkCmdResolveImage),                  reinterpret_cast<void**>(&g_Original_vkCmdResolveImage),                  false },
+        { "vkCmdDispatch",                      reinterpret_cast<void*>(&Hooked_vkCmdDispatch),                      reinterpret_cast<void**>(&g_Original_vkCmdDispatch),                      false },
+        { "vkCmdBlitImage",                     reinterpret_cast<void*>(&Hooked_vkCmdBlitImage),                     reinterpret_cast<void**>(&g_Original_vkCmdBlitImage),                     false },
+        { "vkCmdDraw",                          reinterpret_cast<void*>(&Hooked_vkCmdDraw),                          reinterpret_cast<void**>(&g_Original_vkCmdDraw),                          true  },
+        { "vkCmdDrawIndexed",                   reinterpret_cast<void*>(&Hooked_vkCmdDrawIndexed),                   reinterpret_cast<void**>(&g_Original_vkCmdDrawIndexed),                   true  },
+        { "vkCmdDrawIndirect",                  reinterpret_cast<void*>(&Hooked_vkCmdDrawIndirect),                  reinterpret_cast<void**>(&g_Original_vkCmdDrawIndirect),                  false },
+        { "vkCmdDrawIndexedIndirect",           reinterpret_cast<void*>(&Hooked_vkCmdDrawIndexedIndirect),           reinterpret_cast<void**>(&g_Original_vkCmdDrawIndexedIndirect),           false },
+        { "vkCmdDrawIndirectCount",             reinterpret_cast<void*>(&Hooked_vkCmdDrawIndirectCount),             reinterpret_cast<void**>(&g_Original_vkCmdDrawIndirectCount),             false },
+        { "vkCmdDrawIndexedIndirectCount",      reinterpret_cast<void*>(&Hooked_vkCmdDrawIndexedIndirectCount),      reinterpret_cast<void**>(&g_Original_vkCmdDrawIndexedIndirectCount),      false },
+        { "vkCmdDrawIndirectCountKHR",          reinterpret_cast<void*>(&Hooked_vkCmdDrawIndirectCountKHR),          reinterpret_cast<void**>(&g_Original_vkCmdDrawIndirectCountKHR),          false },
+        { "vkCmdDrawIndexedIndirectCountKHR",   reinterpret_cast<void*>(&Hooked_vkCmdDrawIndexedIndirectCountKHR),   reinterpret_cast<void**>(&g_Original_vkCmdDrawIndexedIndirectCountKHR),   false },
+        { "vkCmdSetSampleLocationsEXT",         reinterpret_cast<void*>(&Hooked_vkCmdSetSampleLocationsEXT),         reinterpret_cast<void**>(&g_Original_vkCmdSetSampleLocationsEXT),         false },
+        { "vkCreateSampler",                    reinterpret_cast<void*>(&Hooked_vkCreateSampler),                    reinterpret_cast<void**>(&g_Original_vkCreateSampler),                    true  },
+        { "vkCreateImage",                      reinterpret_cast<void*>(&Hooked_vkCreateImage),                      reinterpret_cast<void**>(&g_Original_vkCreateImage),                      true  },
+        { "vkDestroyImage",                     reinterpret_cast<void*>(&Hooked_vkDestroyImage),                     reinterpret_cast<void**>(&g_Original_vkDestroyImage),                     true  },
+        { "vkCreateImageView",                  reinterpret_cast<void*>(&Hooked_vkCreateImageView),                  reinterpret_cast<void**>(&g_Original_vkCreateImageView),                  true  },
+        { "vkDestroyImageView",                 reinterpret_cast<void*>(&Hooked_vkDestroyImageView),                 reinterpret_cast<void**>(&g_Original_vkDestroyImageView),                 true  },
+        { "vkCreateFramebuffer",                reinterpret_cast<void*>(&Hooked_vkCreateFramebuffer),                reinterpret_cast<void**>(&g_Original_vkCreateFramebuffer),                true  },
+        { "vkDestroyFramebuffer",               reinterpret_cast<void*>(&Hooked_vkDestroyFramebuffer),               reinterpret_cast<void**>(&g_Original_vkDestroyFramebuffer),               true  },
+        { "vkCreateRenderPass",                 reinterpret_cast<void*>(&Hooked_vkCreateRenderPass),                 reinterpret_cast<void**>(&g_Original_vkCreateRenderPass),                 true  },
+        { "vkCreateRenderPass2",                reinterpret_cast<void*>(&Hooked_vkCreateRenderPass2),                reinterpret_cast<void**>(&g_Original_vkCreateRenderPass2),                true  },
+        { "vkCreateRenderPass2KHR",             reinterpret_cast<void*>(&Hooked_vkCreateRenderPass2KHR),             reinterpret_cast<void**>(&g_Original_vkCreateRenderPass2KHR),             false },
+        { "vkDestroyRenderPass",                reinterpret_cast<void*>(&Hooked_vkDestroyRenderPass),                reinterpret_cast<void**>(&g_Original_vkDestroyRenderPass),                true  }
     };
     outCount = sizeof(kEntries) / sizeof(kEntries[0]);
     return kEntries;
@@ -5350,15 +7434,25 @@ void* Hooked_vkGetDeviceProcAddr(void* device, const char* pName) {
         return nullptr;
     }
 
+    static std::atomic<bool> s_loggedFirstDevProc{ false };
+    if (device && !s_loggedFirstDevProc.exchange(true, std::memory_order_relaxed)) {
+        CBR_LOG_INFO("Hooked_vkGetDeviceProcAddr active (first device=%p, first proc='%s').", device, pName);
+    }
+
     void* realProc = g_Original_vkGetDeviceProcAddr(device, pName);
     if (!realProc) {
         return nullptr;
+    }
+
+    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+        return reinterpret_cast<void*>(&Hooked_vkGetDeviceProcAddr);
     }
 
     size_t count = 0;
     const VkHookEntry* entries = GetDeviceVkHooks(count);
     for (size_t i = 0; i < count; ++i) {
         if (std::strcmp(pName, entries[i].name) == 0) {
+            std::lock_guard<std::mutex> lock(g_vkProcResolveMutex);
             if (!*entries[i].origSlot) {
                 *entries[i].origSlot = realProc;
             }
@@ -5378,10 +7472,23 @@ void* Hooked_vkGetInstanceProcAddr(void* instance, const char* pName) {
         return nullptr;
     }
 
+    if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) {
+        return reinterpret_cast<void*>(&Hooked_vkGetInstanceProcAddr);
+    }
+
+    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+        std::lock_guard<std::mutex> lock(g_vkProcResolveMutex);
+        if (!g_Original_vkGetDeviceProcAddr) {
+            g_Original_vkGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(realProc);
+        }
+        return reinterpret_cast<void*>(&Hooked_vkGetDeviceProcAddr);
+    }
+
     size_t devCount = 0;
     const VkHookEntry* devEntries = GetDeviceVkHooks(devCount);
     for (size_t i = 0; i < devCount; ++i) {
         if (std::strcmp(pName, devEntries[i].name) == 0) {
+            std::lock_guard<std::mutex> lock(g_vkProcResolveMutex);
             if (!*devEntries[i].origSlot) {
                 *devEntries[i].origSlot = realProc;
             }
@@ -5393,6 +7500,7 @@ void* Hooked_vkGetInstanceProcAddr(void* instance, const char* pName) {
     const VkHookEntry* instEntries = GetInstanceVkHooks(instCount);
     for (size_t i = 0; i < instCount; ++i) {
         if (std::strcmp(pName, instEntries[i].name) == 0) {
+            std::lock_guard<std::mutex> lock(g_vkProcResolveMutex);
             if (!*instEntries[i].origSlot) {
                 *instEntries[i].origSlot = realProc;
             }
@@ -5400,12 +7508,6 @@ void* Hooked_vkGetInstanceProcAddr(void* instance, const char* pName) {
         }
     }
 
-    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
-        if (!g_Original_vkGetDeviceProcAddr) {
-            g_Original_vkGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(realProc);
-        }
-        return reinterpret_cast<void*>(&Hooked_vkGetDeviceProcAddr);
-    }
     return realProc;
 }
 
@@ -5458,6 +7560,14 @@ bool HookManager::InstallVulkanHooks() {
                       reinterpret_cast<void**>(&g_Original_vkGetInstanceProcAddr),
                       true);
 
+    installExportHook("vkGetDeviceProcAddr",
+                      reinterpret_cast<void*>(&Hooked_vkGetDeviceProcAddr),
+                      reinterpret_cast<void**>(&g_Original_vkGetDeviceProcAddr),
+                      true);
+
+    RenderTargetManager::Get().SetRawVulkanDeviceProcResolver(&ResolveRawVkDeviceProc);
+    ReconstructionPass::Get().SetRawVulkanDeviceProcResolver(&ResolveRawVkDeviceProc);
+
     size_t instCount = 0;
     const VkHookEntry* instEntries = GetInstanceVkHooks(instCount);
     for (size_t i = 0; i < instCount; ++i) {
@@ -5493,6 +7603,8 @@ bool HookManager::InstallVulkanHooks() {
 void HookManager::UninstallVulkanHooks() {
     if (m_vulkanHooked.load()) {
         CBR_LOG_INFO("Restoring original Vulkan function dispatch table (scoped M-04 teardown).");
+        RenderTargetManager::Get().SetRawVulkanDeviceProcResolver(nullptr);
+        ReconstructionPass::Get().SetRawVulkanDeviceProcResolver(nullptr);
         std::lock_guard<std::mutex> lock(g_vkHookMutex);
         for (void* target : g_HookedVulkanTargets) {
             if (target) {
@@ -5508,15 +7620,34 @@ void HookManager::UninstallVulkanHooks() {
         g_Original_vkCreateSwapchainKHR = nullptr;
         g_Original_vkDestroySwapchainKHR = nullptr;
         g_Original_vkCreateDevice = nullptr;
+        g_Original_vkDestroyDevice = nullptr;
         g_Original_vkGetSwapchainImagesKHR = nullptr;
         g_Original_vkAcquireNextImageKHR = nullptr;
         g_Original_vkAcquireNextImage2KHR = nullptr;
         g_Original_vkCmdSetViewport = nullptr;
         g_Original_vkCmdSetScissor = nullptr;
+        g_Original_vkCmdSetViewportWithCount = nullptr;
+        g_Original_vkCmdSetViewportWithCountEXT = nullptr;
+        g_Original_vkCmdSetScissorWithCount = nullptr;
+        g_Original_vkCmdSetScissorWithCountEXT = nullptr;
         g_Original_vkCmdBeginRenderPass = nullptr;
         g_Original_vkCmdEndRenderPass = nullptr;
+        g_Original_vkCmdBeginRenderPass2 = nullptr;
+        g_Original_vkCmdEndRenderPass2 = nullptr;
+        g_Original_vkCmdBeginRenderPass2KHR = nullptr;
+        g_Original_vkCmdEndRenderPass2KHR = nullptr;
+        g_Original_vkCmdBeginRendering = nullptr;
+        g_Original_vkCmdEndRendering = nullptr;
+        g_Original_vkCmdBeginRenderingKHR = nullptr;
+        g_Original_vkCmdEndRenderingKHR = nullptr;
         g_Original_vkCmdDraw = nullptr;
         g_Original_vkCmdDrawIndexed = nullptr;
+        g_Original_vkCmdDrawIndirect = nullptr;
+        g_Original_vkCmdDrawIndexedIndirect = nullptr;
+        g_Original_vkCmdDrawIndirectCount = nullptr;
+        g_Original_vkCmdDrawIndexedIndirectCount = nullptr;
+        g_Original_vkCmdDrawIndirectCountKHR = nullptr;
+        g_Original_vkCmdDrawIndexedIndirectCountKHR = nullptr;
         g_Original_vkCmdSetSampleLocationsEXT = nullptr;
         g_Original_vkCreateSampler = nullptr;
         g_Original_vkCreateImage = nullptr;
@@ -5533,6 +7664,9 @@ void HookManager::UninstallVulkanHooks() {
         g_Original_vkGetPhysicalDeviceProperties = nullptr;
         g_Original_vkGetPhysicalDeviceMemoryProperties = nullptr;
         g_Original_vkCmdResolveImage = nullptr;
+        g_Original_vkCmdDispatch = nullptr;
+        g_Original_vkCmdBlitImage = nullptr;
+        g_activeDevice.store(nullptr, std::memory_order_release);
         g_pendingResolveColorImage.store(nullptr, std::memory_order_release);
         {
             std::lock_guard<std::mutex> attLock(g_attachmentMutex);
@@ -5541,16 +7675,10 @@ void HookManager::UninstallVulkanHooks() {
             g_framebuffers.clear();
             g_renderPasses.clear();
         }
-        for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
-            g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
-            g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
-            g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
-            g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
-            g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
-            g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
-            g_passSlots[i].hasSavedScissor.store(false, std::memory_order_relaxed);
-        }
+        ResetAllPassSlots();
+        ResetDiagnosticsTrackers();
         g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
+        g_loggedFirstScenePassSuccess.store(false, std::memory_order_relaxed);
     }
 }
 
@@ -7516,6 +9644,7 @@ constexpr uint32_t kVkFilterLinear = 1;
 constexpr uint32_t kVkImageAspectColorBit = 0x00000001;
 
 constexpr uint32_t kVkPipelineStageTopOfPipeBit = 0x00000001;
+constexpr uint32_t kVkPipelineStageFragmentShaderBit = 0x00000080;
 constexpr uint32_t kVkPipelineStageDepthStencilTestsBits = 0x00000300; // EARLY | LATE_FRAGMENT_TESTS
 constexpr uint32_t kVkPipelineStageComputeShaderBit = 0x00000800;
 constexpr uint32_t kVkPipelineStageTransferBit = 0x00001000;
@@ -7535,7 +9664,7 @@ void StageAccessForLayout(uint32_t layout, uint32_t aspectMask, uint32_t& outSta
             outAccess = kVkAccessShaderWriteBit | kVkAccessShaderReadBit;
             break;
         case kVkImageLayoutShaderReadOnlyOptimal:
-            outStage = kVkPipelineStageComputeShaderBit;
+            outStage = kVkPipelineStageFragmentShaderBit | kVkPipelineStageComputeShaderBit;
             outAccess = kVkAccessShaderReadBit;
             break;
         case kVkImageLayoutTransferSrcOptimal:
@@ -7684,6 +9813,24 @@ struct MinimalVkPipelineLayoutCreateInfo {
     const MinimalVkPushConstantRange* pPushConstantRanges;
 };
 
+struct MinimalVkSpecializationMapEntry {
+    uint32_t constantID;
+    uint32_t offset;
+    size_t   size;
+};
+
+struct MinimalVkSpecializationInfo {
+    uint32_t                              mapEntryCount;
+    const MinimalVkSpecializationMapEntry* pMapEntries;
+    size_t                                dataSize;
+    const void*                           pData;
+};
+
+#if defined(_WIN64) || defined(__x86_64__) || defined(_M_X64)
+static_assert(sizeof(MinimalVkSpecializationMapEntry) == 16, "VkSpecializationMapEntry ABI size mismatch");
+static_assert(sizeof(MinimalVkSpecializationInfo) == 32, "VkSpecializationInfo ABI size mismatch");
+#endif
+
 struct MinimalVkPipelineShaderStageCreateInfo {
     uint32_t    sType;
     const void* pNext;
@@ -7767,6 +9914,14 @@ typedef void (*PFN_vkCmdCopyImage)(void* commandBuffer,
                                    void* srcImage, uint32_t srcImageLayout,
                                    void* dstImage, uint32_t dstImageLayout,
                                    uint32_t regionCount, const MinimalVkImageCopy* pRegions);
+
+struct MinimalVkImageResolve {
+    MinimalVkImageSubresourceLayers srcSubresource;
+    MinimalVkOffset3D               srcOffset;
+    MinimalVkImageSubresourceLayers dstSubresource;
+    MinimalVkOffset3D               dstOffset;
+    MinimalVkExtent3D               extent;
+};
 
 union MinimalVkClearColorValue {
     float    float32[4];
@@ -8146,8 +10301,13 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         return false;
     }
 
+    auto rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
     auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));
     auto resolveDeviceFunc = [&](const char* name) -> void* {
+        if (rawResolver && m_device) {
+            void* p = rawResolver(m_device, name);
+            if (p) return p;
+        }
         if (pfnGetDeviceProcAddr && m_device) {
             void* p = pfnGetDeviceProcAddr(m_device, name);
             if (p) return p;
@@ -8295,12 +10455,19 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         return false;
     }
 
+    // Pass kEnableICtCp specialization constant (id=0) so heavy pow(0.25) ICtCp transforms are dead-stripped
+    // by the driver SPIR-V compiler whenever YCoCg or RGB clamping is configured.
+    const uint32_t enableICtCp = (ConfigManager::Get().GetConfig().colorSpace == ColorSpace::ICtCp) ? 1u : 0u;
+    const MinimalVkSpecializationMapEntry specEntry{ 0u, 0u, sizeof(uint32_t) };
+    const MinimalVkSpecializationInfo specInfo{ 1u, &specEntry, sizeof(enableICtCp), &enableICtCp };
+
     MinimalVkComputePipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType = kVkStructureTypeComputePipelineCreateInfo;
     pipelineInfo.stage.sType = kVkStructureTypePipelineShaderStageCreateInfo;
     pipelineInfo.stage.stage = kVkShaderStageComputeBit;
     pipelineInfo.stage.module = shaderModule;
     pipelineInfo.stage.pName = "main";
+    pipelineInfo.stage.pSpecializationInfo = &specInfo;
     pipelineInfo.layout = pipelineLayout;
     pipelineInfo.basePipelineIndex = -1;
 
@@ -8322,34 +10489,78 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     m_pipelineLayout = pipelineLayout;
     m_descriptorSetLayout = descriptorSetLayout;
 
-    // Create descriptor pool and allocate descriptor set for bindings 0..6
+    CBR_LOG_INFO("Loaded Stage-1 Reconstruction SPIR-V shader (kEnableICtCp=%u, MsaaSamples=%u).",
+                 enableICtCp, RenderTargetManager::Get().GetDimensions().msaaSamples);
+
+    // Stage-2 Guided Present Composite pipeline (standalone cbr_guided_present.spv for both 1x and 2x modes)
+    {
+        std::vector<std::filesystem::path> presentPaths;
+        if (!m_shaderDir.empty()) presentPaths.push_back(m_shaderDir / "cbr_guided_present.spv");
+        if (!modDir.empty()) {
+            presentPaths.push_back(modDir / "shaders" / "cbr_guided_present.spv");
+            presentPaths.push_back(modDir / "cbr_guided_present.spv");
+        }
+        presentPaths.push_back("shaders/cbr_guided_present.spv");
+        presentPaths.push_back("shaders/spv/cbr_guided_present.spv");
+        presentPaths.push_back("package/rdr2-cbr/shaders/cbr_guided_present.spv");
+
+        for (const auto& pPath : presentPaths) {
+            std::error_code ec;
+            if (!std::filesystem::exists(pPath, ec)) continue;
+            const std::vector<uint32_t> pSpv = LoadSpvFile(pPath);
+            if (pSpv.empty()) continue;
+
+            MinimalVkShaderModuleCreateInfo pSmInfo{};
+            pSmInfo.sType = kVkStructureTypeShaderModuleCreateInfo;
+            pSmInfo.codeSize = pSpv.size() * sizeof(uint32_t);
+            pSmInfo.pCode = pSpv.data();
+            void* pSm = nullptr;
+            if (pfnCreateShaderModule(m_device, &pSmInfo, nullptr, &pSm) == 0 && pSm) {
+                MinimalVkComputePipelineCreateInfo pPipeInfo = pipelineInfo;
+                pPipeInfo.stage.module = pSm;
+                pPipeInfo.stage.pSpecializationInfo = nullptr;
+                void* pPipe = nullptr;
+                if (pfnCreateComputePipelines(m_device, nullptr, 1, &pPipeInfo, nullptr, &pPipe) == 0 && pPipe) {
+                    m_presentPipeline = pPipe;
+                    m_ownsPresentPipeline = true;
+                    CBR_LOG_INFO("Loaded Stage-2 Guided Present SPIR-V shader: %s (%zu bytes)",
+                                 pPath.string().c_str(), pSpv.size() * sizeof(uint32_t));
+                }
+                pfnDestroyShaderModule(m_device, pSm, nullptr);
+            }
+            if (m_presentPipeline) break;
+        }
+        if (!m_presentPipeline) {
+            CBR_LOG_WARN("Stage-2 shader 'cbr_guided_present.spv' not found; guided present composite unavailable.");
+        }
+    }
     auto pfnCreateDescriptorPool = reinterpret_cast<PFN_vkCreateDescriptorPool>(resolveDeviceFunc("vkCreateDescriptorPool"));
     auto pfnAllocateDescriptorSets = reinterpret_cast<PFN_vkAllocateDescriptorSets>(resolveDeviceFunc("vkAllocateDescriptorSets"));
     void* descriptorPool = nullptr;
-    void* descriptorSets[2] = { nullptr, nullptr };
+    void* descriptorSets[4] = { nullptr, nullptr, nullptr, nullptr };
 
     if (descriptorSetLayout && pfnCreateDescriptorPool && pfnAllocateDescriptorSets) {
         MinimalVkDescriptorPoolSize poolSizes[3]{};
         poolSizes[0].type = kVkDescriptorTypeCombinedImageSampler;
-        poolSizes[0].descriptorCount = 10; // 5 samplers * 2 sets
+        poolSizes[0].descriptorCount = 20; // 5 samplers * 4 sets
         poolSizes[1].type = kVkDescriptorTypeStorageImage;
-        poolSizes[1].descriptorCount = 4;  // 2 storage images * 2 sets
+        poolSizes[1].descriptorCount = 8;  // 2 storage images * 4 sets
         poolSizes[2].type = kVkDescriptorTypeUniformBuffer;
-        poolSizes[2].descriptorCount = 2;  // 1 camera UBO * 2 sets
+        poolSizes[2].descriptorCount = 4;  // 1 camera UBO * 4 sets
 
         MinimalVkDescriptorPoolCreateInfo poolInfo{};
         poolInfo.sType = kVkStructureTypeDescriptorPoolCreateInfo;
-        poolInfo.maxSets = 2; // Separate descriptor sets for ping-pong history buffers
+        poolInfo.maxSets = 4; // Separate ping-pong Pass-1 sets + Pass-2 composite sets
         poolInfo.poolSizeCount = 3;
         poolInfo.pPoolSizes = poolSizes;
 
         res = pfnCreateDescriptorPool(m_device, &poolInfo, nullptr, &descriptorPool);
         if (res == 0 && descriptorPool) {
-            void* layouts[2] = { descriptorSetLayout, descriptorSetLayout };
+            void* layouts[4] = { descriptorSetLayout, descriptorSetLayout, descriptorSetLayout, descriptorSetLayout };
             MinimalVkDescriptorSetAllocateInfo allocInfo{};
             allocInfo.sType = kVkStructureTypeDescriptorSetAllocateInfo;
             allocInfo.descriptorPool = descriptorPool;
-            allocInfo.descriptorSetCount = 2;
+            allocInfo.descriptorSetCount = 4;
             allocInfo.pSetLayouts = layouts;
 
             res = pfnAllocateDescriptorSets(m_device, &allocInfo, descriptorSets);
@@ -8362,18 +10573,24 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     m_descriptorPool = descriptorPool;
     m_descriptorSets[0] = descriptorSets[0];
     m_descriptorSets[1] = descriptorSets[1];
+    m_presentDescriptorSets[0] = descriptorSets[2];
+    m_presentDescriptorSets[1] = descriptorSets[3];
 
     // Cache Vulkan device function pointers to avoid GetProcAddress overhead in render hot loop
     m_pfnCmdPipelineBarrier = reinterpret_cast<PFN_CmdPipelineBarrier>(resolveDeviceFunc("vkCmdPipelineBarrier"));
     m_pfnCmdBlitImage = reinterpret_cast<PFN_CmdBlitImage>(resolveDeviceFunc("vkCmdBlitImage"));
     m_pfnCmdCopyImage = reinterpret_cast<PFN_CmdCopyImage>(resolveDeviceFunc("vkCmdCopyImage"));
+    m_pfnCmdResolveImage = reinterpret_cast<PFN_CmdResolveImage>(resolveDeviceFunc("vkCmdResolveImage"));
     m_pfnCmdClearColorImage = reinterpret_cast<PFN_CmdClearColorImage>(resolveDeviceFunc("vkCmdClearColorImage"));
     m_pfnCmdBindPipeline = reinterpret_cast<PFN_CmdBindPipeline>(resolveDeviceFunc("vkCmdBindPipeline"));
     m_pfnCmdBindDescriptorSets = reinterpret_cast<PFN_CmdBindDescriptorSets>(resolveDeviceFunc("vkCmdBindDescriptorSets"));
     m_pfnCmdPushConstants = reinterpret_cast<PFN_CmdPushConstants>(resolveDeviceFunc("vkCmdPushConstants"));
     m_pfnCmdDispatch = reinterpret_cast<PFN_CmdDispatch>(resolveDeviceFunc("vkCmdDispatch"));
+    m_pfnCmdResetQueryPool = reinterpret_cast<PFN_CmdResetQueryPool>(resolveDeviceFunc("vkCmdResetQueryPool"));
+    m_pfnCmdWriteTimestamp = reinterpret_cast<PFN_CmdWriteTimestamp>(resolveDeviceFunc("vkCmdWriteTimestamp"));
+    m_pfnGetQueryPoolResults = reinterpret_cast<PFN_GetQueryPoolResults>(resolveDeviceFunc("vkGetQueryPoolResults"));
 
-    // Create host-visible coherent camera UBO (binding = 7)
+    // Create host-visible coherent camera UBOs (Pass 1 + Pass 2, binding = 7)
     {
         auto pfnCreateBuffer = reinterpret_cast<PFN_vkCreateBuffer>(resolveDeviceFunc("vkCreateBuffer"));
         auto pfnDestroyBuffer = reinterpret_cast<PFN_vkDestroyBuffer>(resolveDeviceFunc("vkDestroyBuffer"));
@@ -8385,7 +10602,10 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         auto pfnGetPhysMemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
             GetVulkanLoaderSymbol(vulkanModule, "vkGetPhysicalDeviceMemoryProperties"));
 
-        if (pfnCreateBuffer && pfnGetBufMemReqs && pfnAllocMem && pfnBindBufMem && pfnMapMem) {
+        auto createHostVisibleUbo = [&](void*& outBuf, void*& outMem, void*& outMapped) {
+            if (!pfnCreateBuffer || !pfnGetBufMemReqs || !pfnAllocMem || !pfnBindBufMem || !pfnMapMem) {
+                return;
+            }
             MinimalVkBufferCreateInfo bufInfo{};
             bufInfo.sType = kVkStructureTypeBufferCreateInfo;
             bufInfo.size = 256;
@@ -8393,56 +10613,55 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             bufInfo.sharingMode = 0;
 
             void* uboBuf = nullptr;
-            if (pfnCreateBuffer(m_device, &bufInfo, nullptr, &uboBuf) == 0 && uboBuf) {
-                MinimalVkMemoryRequirements reqs{};
-                pfnGetBufMemReqs(m_device, uboBuf, &reqs);
+            if (pfnCreateBuffer(m_device, &bufInfo, nullptr, &uboBuf) != 0 || !uboBuf) {
+                return;
+            }
+            MinimalVkMemoryRequirements reqs{};
+            pfnGetBufMemReqs(m_device, uboBuf, &reqs);
 
-                uint32_t memTypeIdx = 0;
-                MinimalVkPhysMemoryProps memProps{};
-                if (m_vkPhysicalDevice && pfnGetPhysMemProps) {
-                    pfnGetPhysMemProps(m_vkPhysicalDevice, &memProps);
-                    for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
-                        if ((reqs.memoryTypeBits & (1u << i)) &&
-                            (memProps.memoryTypes[i].propertyFlags & kVkMemoryPropertyHostVisibleCoherentBits) ==
-                                kVkMemoryPropertyHostVisibleCoherentBits) {
-                            memTypeIdx = i;
-                            break;
-                        }
-                    }
-                } else {
-                    for (uint32_t i = 0; i < 32; ++i) {
-                        if (reqs.memoryTypeBits & (1u << i)) { memTypeIdx = i; break; }
+            uint32_t memTypeIdx = 0;
+            MinimalVkPhysMemoryProps memProps{};
+            if (m_vkPhysicalDevice && pfnGetPhysMemProps) {
+                pfnGetPhysMemProps(m_vkPhysicalDevice, &memProps);
+                for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+                    if ((reqs.memoryTypeBits & (1u << i)) &&
+                        (memProps.memoryTypes[i].propertyFlags & kVkMemoryPropertyHostVisibleCoherentBits) ==
+                            kVkMemoryPropertyHostVisibleCoherentBits) {
+                        memTypeIdx = i;
+                        break;
                     }
                 }
-
-                MinimalVkMemoryAllocateInfo allocInfo{};
-                allocInfo.sType = kVkStructureTypeMemoryAllocateInfo;
-                allocInfo.allocationSize = reqs.size;
-                allocInfo.memoryTypeIndex = memTypeIdx;
-
-                void* uboMem = nullptr;
-                if (pfnAllocMem(m_device, &allocInfo, nullptr, &uboMem) == 0 && uboMem) {
-                    if (pfnBindBufMem(m_device, uboBuf, uboMem, 0) == 0) {
-                        void* mapped = nullptr;
-                        if (pfnMapMem(m_device, uboMem, 0, sizeof(CBRCameraUniforms), 0, &mapped) == 0 && mapped) {
-                            const CBRCameraUniforms initial = BuildCameraUniforms();
-                            std::memcpy(mapped, &initial, sizeof(initial));
-                            m_cameraUboBuffer = uboBuf;
-                            m_cameraUboMemory = uboMem;
-                            m_cameraUboMapped = mapped;
-                        } else {
-                            if (pfnFreeMem) pfnFreeMem(m_device, uboMem, nullptr);
-                            if (pfnDestroyBuffer) pfnDestroyBuffer(m_device, uboBuf, nullptr);
-                        }
-                    } else {
-                        if (pfnFreeMem) pfnFreeMem(m_device, uboMem, nullptr);
-                        if (pfnDestroyBuffer) pfnDestroyBuffer(m_device, uboBuf, nullptr);
-                    }
-                } else if (pfnDestroyBuffer) {
-                    pfnDestroyBuffer(m_device, uboBuf, nullptr);
+            } else {
+                for (uint32_t i = 0; i < 32; ++i) {
+                    if (reqs.memoryTypeBits & (1u << i)) { memTypeIdx = i; break; }
                 }
             }
-        }
+
+            MinimalVkMemoryAllocateInfo allocInfo{};
+            allocInfo.sType = kVkStructureTypeMemoryAllocateInfo;
+            allocInfo.allocationSize = reqs.size;
+            allocInfo.memoryTypeIndex = memTypeIdx;
+
+            void* uboMem = nullptr;
+            if (pfnAllocMem(m_device, &allocInfo, nullptr, &uboMem) == 0 && uboMem) {
+                if (pfnBindBufMem(m_device, uboBuf, uboMem, 0) == 0) {
+                    void* mapped = nullptr;
+                    if (pfnMapMem(m_device, uboMem, 0, sizeof(CBRCameraUniforms), 0, &mapped) == 0 && mapped) {
+                        const CBRCameraUniforms initial = BuildCameraUniforms();
+                        std::memcpy(mapped, &initial, sizeof(initial));
+                        outBuf = uboBuf;
+                        outMem = uboMem;
+                        outMapped = mapped;
+                        return;
+                    }
+                }
+                if (pfnFreeMem) pfnFreeMem(m_device, uboMem, nullptr);
+            }
+            if (pfnDestroyBuffer) pfnDestroyBuffer(m_device, uboBuf, nullptr);
+        };
+
+        createHostVisibleUbo(m_cameraUboBuffer, m_cameraUboMemory, m_cameraUboMapped);
+        createHostVisibleUbo(m_presentCameraUboBuffer, m_presentCameraUboMemory, m_presentCameraUboMapped);
     }
 
     // Create double-buffered 2-timestamp VkQueryPool instances for GPU dispatch duration telemetry (Item M-05)
@@ -8491,9 +10710,10 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         MinimalVkQueryPoolCreateInfo qpInfo{};
         qpInfo.sType = kVkStructureTypeQueryPoolCreateInfo;
         qpInfo.queryType = kVkQueryTypeTimestamp;
-        qpInfo.queryCount = 2;
+        qpInfo.queryCount = 4; // 0..1 = Stage 1 reconstruction, 2..3 = Stage 2 guided present
         for (int q = 0; q < 2; ++q) {
-            m_vkQueryRecorded[q] = false;
+            m_vkQueryRecorded[0][q] = false;
+            m_vkQueryRecorded[1][q] = false;
             void* qp = nullptr;
             if (pfnCreateQueryPool(m_device, &qpInfo, nullptr, &qp) == 0 && qp) {
                 m_vkQueryPools[q] = qp;
@@ -8511,8 +10731,13 @@ void ReconstructionPass::DestroyVulkanPipeline() {
     void* vulkanModule = GetVulkanLoaderModule();
     if (!vulkanModule) return;
 
+    auto rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
     auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));
     auto resolveDeviceFunc = [&](const char* name) -> void* {
+        if (rawResolver && m_device) {
+            void* p = rawResolver(m_device, name);
+            if (p) return p;
+        }
         if (pfnGetDeviceProcAddr && m_device) {
             void* p = pfnGetDeviceProcAddr(m_device, name);
             if (p) return p;
@@ -8534,25 +10759,30 @@ void ReconstructionPass::DestroyVulkanPipeline() {
     auto pfnDestroyBuffer = reinterpret_cast<PFN_vkDestroyBuffer>(resolveDeviceFunc("vkDestroyBuffer"));
     auto pfnFreeMemory = reinterpret_cast<PFN_vkFreeMemory>(resolveDeviceFunc("vkFreeMemory"));
 
-    if (m_cameraUboMapped && m_cameraUboMemory && pfnUnmapMemory) {
-        pfnUnmapMemory(m_device, m_cameraUboMemory);
-    }
-    m_cameraUboMapped = nullptr;
-    if (m_cameraUboBuffer && pfnDestroyBuffer) {
-        pfnDestroyBuffer(m_device, m_cameraUboBuffer, nullptr);
-    }
-    m_cameraUboBuffer = nullptr;
-    if (m_cameraUboMemory && pfnFreeMemory) {
-        pfnFreeMemory(m_device, m_cameraUboMemory, nullptr);
-    }
-    m_cameraUboMemory = nullptr;
+    auto destroyHostVisibleUbo = [&](void*& uboBuf, void*& uboMem, void*& uboMapped) {
+        if (uboMapped && uboMem && pfnUnmapMemory) {
+            pfnUnmapMemory(m_device, uboMem);
+        }
+        uboMapped = nullptr;
+        if (uboBuf && pfnDestroyBuffer) {
+            pfnDestroyBuffer(m_device, uboBuf, nullptr);
+        }
+        uboBuf = nullptr;
+        if (uboMem && pfnFreeMemory) {
+            pfnFreeMemory(m_device, uboMem, nullptr);
+        }
+        uboMem = nullptr;
+    };
+    destroyHostVisibleUbo(m_cameraUboBuffer, m_cameraUboMemory, m_cameraUboMapped);
+    destroyHostVisibleUbo(m_presentCameraUboBuffer, m_presentCameraUboMemory, m_presentCameraUboMapped);
 
     for (int q = 0; q < 2; ++q) {
         if (m_vkQueryPools[q] && pfnDestroyQueryPool) {
             pfnDestroyQueryPool(m_device, m_vkQueryPools[q], nullptr);
         }
         m_vkQueryPools[q] = nullptr;
-        m_vkQueryRecorded[q] = false;
+        m_vkQueryRecorded[0][q] = false;
+        m_vkQueryRecorded[1][q] = false;
     }
     m_vkTimestampPeriodNs = 0.0f;
 
@@ -8561,7 +10791,14 @@ void ReconstructionPass::DestroyVulkanPipeline() {
         m_descriptorPool = nullptr;
         m_descriptorSets[0] = nullptr;
         m_descriptorSets[1] = nullptr;
+        m_presentDescriptorSets[0] = nullptr;
+        m_presentDescriptorSets[1] = nullptr;
     }
+    if (m_ownsPresentPipeline && m_presentPipeline && pfnDestroyPipeline) {
+        pfnDestroyPipeline(m_device, m_presentPipeline, nullptr);
+    }
+    m_presentPipeline = nullptr;
+    m_ownsPresentPipeline = false;
     if (m_pipeline && pfnDestroyPipeline) {
         pfnDestroyPipeline(m_device, m_pipeline, nullptr);
         m_pipeline = nullptr;
@@ -8577,12 +10814,17 @@ void ReconstructionPass::DestroyVulkanPipeline() {
     m_pfnCmdPipelineBarrier = nullptr;
     m_pfnCmdBlitImage = nullptr;
     m_pfnCmdCopyImage = nullptr;
+    m_pfnCmdResolveImage = nullptr;
     m_pfnCmdClearColorImage = nullptr;
     m_pfnCmdBindPipeline = nullptr;
     m_pfnCmdBindDescriptorSets = nullptr;
     m_pfnCmdPushConstants = nullptr;
     m_pfnCmdDispatch = nullptr;
+    m_pfnCmdResetQueryPool = nullptr;
+    m_pfnCmdWriteTimestamp = nullptr;
+    m_pfnGetQueryPoolResults = nullptr;
     m_descriptorsBound.store(false);
+    m_presentDescriptorsBound.store(false);
     m_initialLayoutsTransitioned.store(false, std::memory_order_release);
 }
 
@@ -8932,6 +11174,8 @@ void ReconstructionPass::Shutdown() {
     m_device = nullptr;
     m_vkPhysicalDevice = nullptr;
     m_pipeline = nullptr;
+    m_presentPipeline = nullptr;
+    m_ownsPresentPipeline = false;
     m_pipelineLayout = nullptr;
     m_descriptorSetLayout = nullptr;
     m_descriptorPool = nullptr;
@@ -8947,10 +11191,22 @@ void ReconstructionPass::Shutdown() {
     m_d3d12CameraCbvMapped = nullptr;
     m_d3d12CameraCbvGpuVa = 0;
     ClearCameraMatrices();
+    m_pfnCmdPipelineBarrier = nullptr;
+    m_pfnCmdBlitImage = nullptr;
     m_pfnCmdCopyImage = nullptr;
+    m_pfnCmdResolveImage = nullptr;
     m_pfnCmdClearColorImage = nullptr;
+    m_pfnCmdBindPipeline = nullptr;
+    m_pfnCmdBindDescriptorSets = nullptr;
+    m_pfnCmdPushConstants = nullptr;
+    m_pfnCmdDispatch = nullptr;
+    m_pfnCmdResetQueryPool = nullptr;
+    m_pfnCmdWriteTimestamp = nullptr;
+    m_pfnGetQueryPoolResults = nullptr;
     m_lastDispatchDurationMs.store(0.0f, std::memory_order_release);
+    m_lastPresentDurationMs.store(0.0f, std::memory_order_release);
     m_descriptorsBound.store(false);
+    m_presentDescriptorsBound.store(false);
     m_initialLayoutsTransitioned.store(false, std::memory_order_release);
     m_initialized.store(false);
     CBR_LOG_INFO("ReconstructionPass shut down cleanly.");
@@ -8967,8 +11223,13 @@ bool ReconstructionPass::UpdateVulkanDescriptors(void* quarterColorView, void* q
     void* vulkanModule = GetVulkanLoaderModule();
     if (!vulkanModule) return false;
 
+    auto rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
     auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));
     auto resolveDeviceFunc = [&](const char* name) -> void* {
+        if (rawResolver && m_device) {
+            void* p = rawResolver(m_device, name);
+            if (p) return p;
+        }
         if (pfnGetDeviceProcAddr && m_device) {
             void* p = pfnGetDeviceProcAddr(m_device, name);
             if (p) return p;
@@ -9060,8 +11321,13 @@ bool ReconstructionPass::UpdateVulkanPingPongDescriptors(void* quarterColorView,
     void* vulkanModule = GetVulkanLoaderModule();
     if (!vulkanModule) return false;
 
+    auto rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
     auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));
     auto resolveDeviceFunc = [&](const char* name) -> void* {
+        if (rawResolver && m_device) {
+            void* p = rawResolver(m_device, name);
+            if (p) return p;
+        }
         if (pfnGetDeviceProcAddr && m_device) {
             void* p = pfnGetDeviceProcAddr(m_device, name);
             if (p) return p;
@@ -9137,8 +11403,126 @@ bool ReconstructionPass::UpdateVulkanPingPongDescriptors(void* quarterColorView,
 
     pfnUpdateDescriptorSets(m_device, writeCount, writes, 0, nullptr);
     m_descriptorsBound.store(true);
-    CBR_LOG_INFO("ReconstructionPass: Dual ping-pong Vulkan descriptor sets (Set 0 & 1) updated.");
+
+    // Update dedicated Pass-2 Guided Tonemap Present descriptor sets (Set 0 writes History A, Set 1 writes History B)
+    bool presentBound = false;
+    if (m_presentDescriptorSets[0] && m_presentDescriptorSets[1] &&
+        RenderTargetManager::Get().AreVulkanResourcesCreated()) {
+        const auto& rtmRes = RenderTargetManager::Get().GetVulkanResources();
+        if (rtmRes.swapchainGuide.view && rtmRes.presentOut.view) {
+            void* colorSampler = linearSampler ? linearSampler : pointSampler;
+            MinimalVkDescriptorImageInfo pInfos0[7]{
+                { colorSampler, quarterColorView, kVkImageLayoutShaderReadOnlyOptimal },
+                { pointSampler, quarterDepthView, kVkImageLayoutShaderReadOnlyOptimal },
+                { colorSampler, historyColorViewA, kVkImageLayoutShaderReadOnlyOptimal },
+                { pointSampler, historyDepthViewA, kVkImageLayoutShaderReadOnlyOptimal },
+                { colorSampler, rtmRes.swapchainGuide.view, kVkImageLayoutShaderReadOnlyOptimal },
+                { nullptr,      rtmRes.presentOut.view, kVkImageLayoutGeneral },
+                { nullptr,      historyDepthViewB, kVkImageLayoutGeneral }
+            };
+            MinimalVkDescriptorImageInfo pInfos1[7]{
+                { colorSampler, quarterColorView, kVkImageLayoutShaderReadOnlyOptimal },
+                { pointSampler, quarterDepthView, kVkImageLayoutShaderReadOnlyOptimal },
+                { colorSampler, historyColorViewB, kVkImageLayoutShaderReadOnlyOptimal },
+                { pointSampler, historyDepthViewB, kVkImageLayoutShaderReadOnlyOptimal },
+                { colorSampler, rtmRes.swapchainGuide.view, kVkImageLayoutShaderReadOnlyOptimal },
+                { nullptr,      rtmRes.presentOut.view, kVkImageLayoutGeneral },
+                { nullptr,      historyDepthViewA, kVkImageLayoutGeneral }
+            };
+            MinimalVkDescriptorBufferInfo presentUboInfo{};
+            presentUboInfo.buffer = m_presentCameraUboBuffer ? m_presentCameraUboBuffer : m_cameraUboBuffer;
+            presentUboInfo.offset = 0;
+            presentUboInfo.range = sizeof(CBRCameraUniforms);
+
+            MinimalVkWriteDescriptorSet pWrites[16]{};
+            for (uint32_t i = 0; i < 7; ++i) {
+                pWrites[i].sType = kVkStructureTypeWriteDescriptorSet;
+                pWrites[i].dstSet = m_presentDescriptorSets[0];
+                pWrites[i].dstBinding = i;
+                pWrites[i].descriptorCount = 1;
+                pWrites[i].descriptorType = (i < 5) ? kVkDescriptorTypeCombinedImageSampler : kVkDescriptorTypeStorageImage;
+                pWrites[i].pImageInfo = &pInfos0[i];
+
+                pWrites[i + 7].sType = kVkStructureTypeWriteDescriptorSet;
+                pWrites[i + 7].dstSet = m_presentDescriptorSets[1];
+                pWrites[i + 7].dstBinding = i;
+                pWrites[i + 7].descriptorCount = 1;
+                pWrites[i + 7].descriptorType = (i < 5) ? kVkDescriptorTypeCombinedImageSampler : kVkDescriptorTypeStorageImage;
+                pWrites[i + 7].pImageInfo = &pInfos1[i];
+            }
+            uint32_t pWriteCount = 14;
+            if (presentUboInfo.buffer) {
+                pWrites[14].sType = kVkStructureTypeWriteDescriptorSet;
+                pWrites[14].dstSet = m_presentDescriptorSets[0];
+                pWrites[14].dstBinding = 7;
+                pWrites[14].descriptorCount = 1;
+                pWrites[14].descriptorType = kVkDescriptorTypeUniformBuffer;
+                pWrites[14].pBufferInfo = &presentUboInfo;
+
+                pWrites[15].sType = kVkStructureTypeWriteDescriptorSet;
+                pWrites[15].dstSet = m_presentDescriptorSets[1];
+                pWrites[15].dstBinding = 7;
+                pWrites[15].descriptorCount = 1;
+                pWrites[15].descriptorType = kVkDescriptorTypeUniformBuffer;
+                pWrites[15].pBufferInfo = &presentUboInfo;
+                pWriteCount = 16;
+            }
+            pfnUpdateDescriptorSets(m_device, pWriteCount, pWrites, 0, nullptr);
+            presentBound = true;
+        }
+    }
+    m_presentDescriptorsBound.store(presentBound, std::memory_order_release);
+
+    CBR_LOG_INFO("ReconstructionPass: Dual ping-pong Vulkan descriptor sets (Set 0 & 1) updated (presentComposite=%d).",
+                 presentBound ? 1 : 0);
     return true;
+}
+
+void ReconstructionPass::TransitionImageBarriers(void* vkCommandBuffer,
+                                                   uint32_t srcStage, uint32_t dstStage,
+                                                   const VulkanImageTransition* transitions, size_t count) {
+    if (!vkCommandBuffer || !transitions || count == 0u) return;
+
+    auto pfnCmdPipelineBarrier = ReconstructionPass::Get().m_pfnCmdPipelineBarrier;
+    if (!pfnCmdPipelineBarrier) {
+        void* vulkanModule = GetVulkanLoaderModule();
+        if (vulkanModule) {
+            pfnCmdPipelineBarrier = reinterpret_cast<PFN_CmdPipelineBarrier>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdPipelineBarrier"));
+            ReconstructionPass::Get().m_pfnCmdPipelineBarrier = pfnCmdPipelineBarrier;
+        }
+    }
+    if (!pfnCmdPipelineBarrier) return;
+
+    constexpr size_t kMaxBatch = 16u;
+    MinimalVkImageMemoryBarrier barriers[kMaxBatch]{};
+    size_t validCount = 0u;
+    for (size_t i = 0u; i < count && validCount < kMaxBatch; ++i) {
+        if (!transitions[i].image) continue;
+        MinimalVkImageMemoryBarrier& b = barriers[validCount++];
+        b.sType = kVkStructureTypeImageMemoryBarrier;
+        b.pNext = nullptr;
+        b.srcAccessMask = transitions[i].srcAccess;
+        b.dstAccessMask = transitions[i].dstAccess;
+        b.oldLayout = transitions[i].oldLayout;
+        b.newLayout = transitions[i].newLayout;
+        b.srcQueueFamilyIndex = ~0u;
+        b.dstQueueFamilyIndex = ~0u;
+        b.image = transitions[i].image;
+        b.subresourceRange.aspectMask = transitions[i].aspectMask;
+        b.subresourceRange.baseMipLevel = 0;
+        b.subresourceRange.levelCount = 1;
+        b.subresourceRange.baseArrayLayer = 0;
+        b.subresourceRange.layerCount = 1;
+    }
+    if (validCount == 0u) return;
+
+    pfnCmdPipelineBarrier(vkCommandBuffer, srcStage, dstStage, 0, 0, nullptr, 0, nullptr,
+                          static_cast<uint32_t>(validCount), barriers);
+    for (size_t i = 0u; i < count; ++i) {
+        if (transitions[i].image) {
+            RenderTargetManager::Get().SetVulkanImageLayout(transitions[i].image, transitions[i].newLayout);
+        }
+    }
 }
 
 void ReconstructionPass::TransitionImageLayout(void* vkCommandBuffer, void* vkImage,
@@ -9147,34 +11531,8 @@ void ReconstructionPass::TransitionImageLayout(void* vkCommandBuffer, void* vkIm
                                               uint32_t srcAccess, uint32_t dstAccess,
                                               uint32_t aspectMask) {
     if (!vkCommandBuffer || !vkImage) return;
-
-    auto pfnCmdPipelineBarrier = ReconstructionPass::Get().m_pfnCmdPipelineBarrier;
-    if (!pfnCmdPipelineBarrier) {
-        void* vulkanModule = GetVulkanLoaderModule();
-        if (vulkanModule) {
-            pfnCmdPipelineBarrier = reinterpret_cast<PFN_CmdPipelineBarrier>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdPipelineBarrier"));
-        }
-    }
-    if (!pfnCmdPipelineBarrier) return;
-
-    MinimalVkImageMemoryBarrier barrier{};
-    barrier.sType = kVkStructureTypeImageMemoryBarrier;
-    barrier.pNext = nullptr;
-    barrier.srcAccessMask = srcAccess;
-    barrier.dstAccessMask = dstAccess;
-    barrier.oldLayout = oldLayout;
-    barrier.newLayout = newLayout;
-    barrier.srcQueueFamilyIndex = ~0u; // VK_QUEUE_FAMILY_IGNORED
-    barrier.dstQueueFamilyIndex = ~0u;
-    barrier.image = vkImage;
-    barrier.subresourceRange.aspectMask = aspectMask;
-    barrier.subresourceRange.baseMipLevel = 0;
-    barrier.subresourceRange.levelCount = 1;
-    barrier.subresourceRange.baseArrayLayer = 0;
-    barrier.subresourceRange.layerCount = 1;
-
-    pfnCmdPipelineBarrier(vkCommandBuffer, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-    RenderTargetManager::Get().SetVulkanImageLayout(vkImage, newLayout);
+    const VulkanImageTransition t{ vkImage, oldLayout, newLayout, srcAccess, dstAccess, aspectMask };
+    TransitionImageBarriers(vkCommandBuffer, srcStage, dstStage, &t, 1u);
 }
 
 void ReconstructionPass::BlitToImage(void* vkCommandBuffer, void* srcImage, void* dstImage,
@@ -9240,6 +11598,9 @@ void ReconstructionPass::BlitToImage(void* vkCommandBuffer, void* srcImage, void
     uint32_t restoreDstStage = kVkPipelineStageBottomOfPipeBit;
     uint32_t restoreDstAccess = 0;
     StageAccessForLayout(targetDstLayout, kVkImageAspectColorBit, restoreDstStage, restoreDstAccess);
+    if (targetDstLayout == kVkImageLayoutShaderReadOnlyOptimal || targetDstLayout == kVkImageLayoutGeneral) {
+        restoreDstStage |= kVkPipelineStageFragmentShaderBit;
+    }
     TransitionImageLayout(vkCommandBuffer, dstImage,
                           kVkImageLayoutTransferDstOptimal, targetDstLayout,
                           kVkPipelineStageTransferBit, restoreDstStage,
@@ -9256,6 +11617,95 @@ void ReconstructionPass::BlitToImage(void* vkCommandBuffer, void* srcImage, void
                           kVkPipelineStageTransferBit, restoreSrcStage,
                           kVkAccessTransferReadBit, restoreSrcAccess,
                           kVkImageAspectColorBit);
+}
+
+static void CopyOrResolveRegionCommon(void* vkCommandBuffer, void* srcImage, void* dstImage,
+                                      uint32_t srcX, uint32_t srcY,
+                                      uint32_t dstX, uint32_t dstY,
+                                      uint32_t width, uint32_t height,
+                                      uint32_t aspectMask,
+                                      uint32_t srcOldLayout,
+                                      uint32_t dstOldLayout,
+                                      uint32_t srcFinalLayout,
+                                      uint32_t dstFinalLayout,
+                                      uint32_t dstAspectMask,
+                                      bool useResolve,
+                                      void (*pfnCmd)(void*, void*, uint32_t, void*, uint32_t, uint32_t, const void*)) {
+    if (!vkCommandBuffer || !srcImage || !dstImage || width == 0 || height == 0 || !pfnCmd) return;
+
+    const uint32_t effectiveDstAspect = (dstAspectMask != 0u) ? dstAspectMask : aspectMask;
+
+    uint32_t srcStage = kVkPipelineStageAllCommandsBit;
+    uint32_t srcAccess = 0;
+    StageAccessForLayout(srcOldLayout, aspectMask, srcStage, srcAccess);
+
+    uint32_t dstStage = kVkPipelineStageAllCommandsBit;
+    uint32_t dstAccess = 0;
+    StageAccessForLayout(dstOldLayout, effectiveDstAspect, dstStage, dstAccess);
+
+    // Transition srcImage from tracked layout to TRANSFER_SRC_OPTIMAL without discarding pixels
+    ReconstructionPass::TransitionImageLayout(vkCommandBuffer, srcImage,
+                                              srcOldLayout, kVkImageLayoutTransferSrcOptimal,
+                                              srcStage, kVkPipelineStageTransferBit,
+                                              srcAccess, kVkAccessTransferReadBit,
+                                              aspectMask);
+
+    // Transition dstImage to TRANSFER_DST_OPTIMAL (entire destination is overwritten or preserved cleanly)
+    ReconstructionPass::TransitionImageLayout(vkCommandBuffer, dstImage,
+                                              dstOldLayout, kVkImageLayoutTransferDstOptimal,
+                                              dstStage, kVkPipelineStageTransferBit,
+                                              dstAccess, kVkAccessTransferWriteBit,
+                                              effectiveDstAspect);
+
+    auto populateRegion = [&](auto& region) {
+        region.srcSubresource.aspectMask = aspectMask;
+        region.srcSubresource.mipLevel = 0;
+        region.srcSubresource.baseArrayLayer = 0;
+        region.srcSubresource.layerCount = 1;
+        region.srcOffset = { static_cast<int32_t>(srcX), static_cast<int32_t>(srcY), 0 };
+
+        region.dstSubresource.aspectMask = effectiveDstAspect;
+        region.dstSubresource.mipLevel = 0;
+        region.dstSubresource.baseArrayLayer = 0;
+        region.dstSubresource.layerCount = 1;
+        region.dstOffset = { static_cast<int32_t>(dstX), static_cast<int32_t>(dstY), 0 };
+
+        region.extent = { width, height, 1 };
+    };
+
+    if (useResolve) {
+        MinimalVkImageResolve resolveRegion{};
+        populateRegion(resolveRegion);
+        pfnCmd(vkCommandBuffer,
+               srcImage, kVkImageLayoutTransferSrcOptimal,
+               dstImage, kVkImageLayoutTransferDstOptimal,
+               1, &resolveRegion);
+    } else {
+        MinimalVkImageCopy copyRegion{};
+        populateRegion(copyRegion);
+        pfnCmd(vkCommandBuffer,
+               srcImage, kVkImageLayoutTransferSrcOptimal,
+               dstImage, kVkImageLayoutTransferDstOptimal,
+               1, &copyRegion);
+    }
+
+    uint32_t dstFinalStage = kVkPipelineStageComputeShaderBit;
+    uint32_t dstFinalAccess = kVkAccessShaderReadBit;
+    StageAccessForLayout(dstFinalLayout, effectiveDstAspect, dstFinalStage, dstFinalAccess);
+    ReconstructionPass::TransitionImageLayout(vkCommandBuffer, dstImage,
+                                              kVkImageLayoutTransferDstOptimal, dstFinalLayout,
+                                              kVkPipelineStageTransferBit, dstFinalStage,
+                                              kVkAccessTransferWriteBit, dstFinalAccess,
+                                              effectiveDstAspect);
+
+    uint32_t srcFinalStage = kVkPipelineStageColorAttachmentOutputBit;
+    uint32_t srcFinalAccess = kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit;
+    StageAccessForLayout(srcFinalLayout, aspectMask, srcFinalStage, srcFinalAccess);
+    ReconstructionPass::TransitionImageLayout(vkCommandBuffer, srcImage,
+                                              kVkImageLayoutTransferSrcOptimal, srcFinalLayout,
+                                              kVkPipelineStageTransferBit, srcFinalStage,
+                                              kVkAccessTransferReadBit, srcFinalAccess,
+                                              aspectMask);
 }
 
 void ReconstructionPass::CopyImageRegion(void* vkCommandBuffer, void* srcImage, void* dstImage,
@@ -9278,69 +11728,38 @@ void ReconstructionPass::CopyImageRegion(void* vkCommandBuffer, void* srcImage, 
             ReconstructionPass::Get().m_pfnCmdCopyImage = pfnCmdCopyImage;
         }
     }
-    if (!pfnCmdCopyImage) return;
+    CopyOrResolveRegionCommon(vkCommandBuffer, srcImage, dstImage,
+                              srcX, srcY, dstX, dstY, width, height,
+                              aspectMask, srcOldLayout, dstOldLayout,
+                              srcFinalLayout, dstFinalLayout, dstAspectMask,
+                              false, pfnCmdCopyImage);
+}
 
-    const uint32_t effectiveDstAspect = (dstAspectMask != 0u) ? dstAspectMask : aspectMask;
+void ReconstructionPass::ResolveImageRegion(void* vkCommandBuffer, void* srcImage, void* dstImage,
+                                            uint32_t srcX, uint32_t srcY,
+                                            uint32_t dstX, uint32_t dstY,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t aspectMask,
+                                            uint32_t srcOldLayout,
+                                            uint32_t dstOldLayout,
+                                            uint32_t srcFinalLayout,
+                                            uint32_t dstFinalLayout,
+                                            uint32_t dstAspectMask) {
+    if (!vkCommandBuffer || !srcImage || !dstImage || width == 0 || height == 0) return;
 
-    uint32_t srcStage = kVkPipelineStageAllCommandsBit;
-    uint32_t srcAccess = 0;
-    StageAccessForLayout(srcOldLayout, aspectMask, srcStage, srcAccess);
-
-    uint32_t dstStage = kVkPipelineStageAllCommandsBit;
-    uint32_t dstAccess = 0;
-    StageAccessForLayout(dstOldLayout, effectiveDstAspect, dstStage, dstAccess);
-
-    // Transition srcImage from tracked layout to TRANSFER_SRC_OPTIMAL without discarding pixels
-    TransitionImageLayout(vkCommandBuffer, srcImage,
-                          srcOldLayout, kVkImageLayoutTransferSrcOptimal,
-                          srcStage, kVkPipelineStageTransferBit,
-                          srcAccess, kVkAccessTransferReadBit,
-                          aspectMask);
-
-    // Transition dstImage to TRANSFER_DST_OPTIMAL (entire destination is overwritten or preserved cleanly)
-    TransitionImageLayout(vkCommandBuffer, dstImage,
-                          dstOldLayout, kVkImageLayoutTransferDstOptimal,
-                          dstStage, kVkPipelineStageTransferBit,
-                          dstAccess, kVkAccessTransferWriteBit,
-                          effectiveDstAspect);
-
-    MinimalVkImageCopy region{};
-    region.srcSubresource.aspectMask = aspectMask;
-    region.srcSubresource.mipLevel = 0;
-    region.srcSubresource.baseArrayLayer = 0;
-    region.srcSubresource.layerCount = 1;
-    region.srcOffset = { static_cast<int32_t>(srcX), static_cast<int32_t>(srcY), 0 };
-
-    region.dstSubresource.aspectMask = effectiveDstAspect;
-    region.dstSubresource.mipLevel = 0;
-    region.dstSubresource.baseArrayLayer = 0;
-    region.dstSubresource.layerCount = 1;
-    region.dstOffset = { static_cast<int32_t>(dstX), static_cast<int32_t>(dstY), 0 };
-
-    region.extent = { width, height, 1 };
-
-    pfnCmdCopyImage(vkCommandBuffer,
-                    srcImage, kVkImageLayoutTransferSrcOptimal,
-                    dstImage, kVkImageLayoutTransferDstOptimal,
-                    1, &region);
-
-    uint32_t dstFinalStage = kVkPipelineStageComputeShaderBit;
-    uint32_t dstFinalAccess = kVkAccessShaderReadBit;
-    StageAccessForLayout(dstFinalLayout, effectiveDstAspect, dstFinalStage, dstFinalAccess);
-    TransitionImageLayout(vkCommandBuffer, dstImage,
-                          kVkImageLayoutTransferDstOptimal, dstFinalLayout,
-                          kVkPipelineStageTransferBit, dstFinalStage,
-                          kVkAccessTransferWriteBit, dstFinalAccess,
-                          effectiveDstAspect);
-
-    uint32_t srcFinalStage = kVkPipelineStageColorAttachmentOutputBit;
-    uint32_t srcFinalAccess = kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit;
-    StageAccessForLayout(srcFinalLayout, aspectMask, srcFinalStage, srcFinalAccess);
-    TransitionImageLayout(vkCommandBuffer, srcImage,
-                          kVkImageLayoutTransferSrcOptimal, srcFinalLayout,
-                          kVkPipelineStageTransferBit, srcFinalStage,
-                          kVkAccessTransferReadBit, srcFinalAccess,
-                          aspectMask);
+    auto pfnCmdResolveImage = ReconstructionPass::Get().m_pfnCmdResolveImage;
+    if (!pfnCmdResolveImage) {
+        void* vulkanModule = GetVulkanLoaderModule();
+        if (vulkanModule) {
+            pfnCmdResolveImage = reinterpret_cast<PFN_CmdResolveImage>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdResolveImage"));
+            ReconstructionPass::Get().m_pfnCmdResolveImage = pfnCmdResolveImage;
+        }
+    }
+    CopyOrResolveRegionCommon(vkCommandBuffer, srcImage, dstImage,
+                              srcX, srcY, dstX, dstY, width, height,
+                              aspectMask, srcOldLayout, dstOldLayout,
+                              srcFinalLayout, dstFinalLayout, dstAspectMask,
+                              true, pfnCmdResolveImage);
 }
 
 void ReconstructionPass::EnsureInitialLayoutsTransitioned(void* vkCommandBuffer) {
@@ -9366,7 +11785,7 @@ void ReconstructionPass::EnsureInitialLayoutsTransitioned(void* vkCommandBuffer)
     }
 
     // 1. Transition input targets out of VK_IMAGE_LAYOUT_UNDEFINED -> SHADER_READ_ONLY_OPTIMAL if not already copied (Item C-03)
-    const VulkanTextureResource* inputTargets[] = { &res.quarterColor, &res.quarterDepth, &res.velocity };
+    const VulkanTextureResource* inputTargets[] = { &res.quarterColor, &res.quarterDepth, &res.velocity, &res.swapchainGuide };
     for (const VulkanTextureResource* tex : inputTargets) {
         if (!tex->image) continue;
         const uint32_t currentLayout = RenderTargetManager::Get().GetVulkanImageLayout(tex->image);
@@ -9413,7 +11832,7 @@ void ReconstructionPass::EnsureInitialLayoutsTransitioned(void* vkCommandBuffer)
     }
 
     // 3. Transition auxiliary output staging buffers out of UNDEFINED -> GENERAL
-    const VulkanTextureResource* outputTargets[] = { &res.outputColor, &res.outputDepth };
+    const VulkanTextureResource* outputTargets[] = { &res.outputColor, &res.outputDepth, &res.presentOut };
     for (const VulkanTextureResource* tex : outputTargets) {
         if (!tex->image) continue;
         TransitionImageLayout(vkCommandBuffer, tex->image,
@@ -9455,7 +11874,9 @@ ReconstructionPushConstants BuildReconstructionPushConstants(uint32_t frameIndex
     pc.jitterDelta[1] = jitterDelta.y;
     pc.enableMotionDilation = config.enableMotionDilation ? 1u : 0u;
     pc.jitterCompensation = config.jitterCompensation;
-    pc.shiftDirection = (config.samplingStrategy == SamplingStrategy::StrategyB)
+    const bool useStrategyB = (config.samplingStrategy == SamplingStrategy::StrategyB) &&
+                              !ReconstructionPass::Get().IsForcingStrategyA();
+    pc.shiftDirection = useStrategyB
         ? 0
         : ((config.jitterDirection < 0) ? -1 : 1);
     const DepthRange range = SanitizeDepthRange(config.depthConvention, config.depthNear, config.depthFar);
@@ -9465,9 +11886,35 @@ ReconstructionPushConstants BuildReconstructionPushConstants(uint32_t frameIndex
     return pc;
 }
 
-void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex) {
+static void TransitionTextureForCompute(void* vkCommandBuffer,
+                                        const cbr::VulkanTextureResource& tex,
+                                        uint32_t newLayout,
+                                        uint32_t dstAccess) {
+    if (!tex.image) return;
+    const uint32_t oldLayout = cbr::RenderTargetManager::Get().GetVulkanImageLayout(tex.image);
+    if (oldLayout == newLayout && oldLayout == kVkImageLayoutShaderReadOnlyOptimal) {
+        return; // Already in SHADER_READ_ONLY_OPTIMAL with compute read visibility from CopyImageRegion / previous pass
+    }
+    uint32_t srcStage = kVkPipelineStageTopOfPipeBit;
+    uint32_t srcAccess = 0;
+    StageAccessForLayout(oldLayout, tex.aspectMask, srcStage, srcAccess);
+    if (oldLayout == kVkImageLayoutShaderReadOnlyOptimal) {
+        srcAccess = 0;
+    } else if (oldLayout == kVkImageLayoutGeneral) {
+        srcAccess = kVkAccessShaderWriteBit;
+    }
+    cbr::ReconstructionPass::TransitionImageLayout(
+        vkCommandBuffer, tex.image,
+        oldLayout, newLayout,
+        srcStage ? srcStage : kVkPipelineStageTopOfPipeBit,
+        kVkPipelineStageComputeShaderBit,
+        srcAccess, dstAccess,
+        tex.aspectMask);
+}
+
+bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex, bool suppressRcas) {
     if (!m_initialized.load() || !vkCommandBuffer) {
-        return;
+        return false;
     }
 
     if (!m_pipeline || !m_pipelineLayout) {
@@ -9475,7 +11922,7 @@ void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
         if (!s_warned.exchange(true)) {
             CBR_LOG_WARN("DispatchVulkan: compute pipeline not loaded; skipping dispatch.");
         }
-        return;
+        return false;
     }
 
     if (!m_descriptorsBound.load()) {
@@ -9483,7 +11930,7 @@ void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
         if (!s_warnedDescriptors.exchange(true)) {
             CBR_LOG_WARN("DispatchVulkan deferred: descriptor set not yet bound with active image views.");
         }
-        return;
+        return false;
     }
 
     // Item C-03: Transition all 7 CBR images out of VK_IMAGE_LAYOUT_UNDEFINED before first dispatch
@@ -9507,11 +11954,14 @@ void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
     }
 
     if (!pfnCmdBindPipeline || !pfnCmdPushConstants || !pfnCmdDispatch) {
-        return;
+        return false;
     }
 
     if (m_cameraUboMapped) {
-        const CBRCameraUniforms camUniforms = BuildCameraUniforms();
+        CBRCameraUniforms camUniforms = BuildCameraUniforms();
+        if (suppressRcas) {
+            camUniforms.sharpeningStrength = 0.0f;
+        }
         std::memcpy(m_cameraUboMapped, &camUniforms, sizeof(camUniforms));
     }
 
@@ -9529,36 +11979,45 @@ void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
 
     if (RenderTargetManager::Get().AreVulkanResourcesCreated()) {
         const auto& res = RenderTargetManager::Get().GetVulkanResources();
-        auto transitionPreDispatch = [&](const VulkanTextureResource& tex, uint32_t newLayout, uint32_t dstAccess) {
-            if (!tex.image) return;
-            // Use tracked layout rather than hardcoded UNDEFINED (0) so Step-1 copied inputs and initial history aren't discarded (Item C-03).
-            const uint32_t oldLayout = RenderTargetManager::Get().GetVulkanImageLayout(tex.image);
-            if (oldLayout == newLayout && oldLayout == kVkImageLayoutShaderReadOnlyOptimal) {
-                return; // Already in SHADER_READ_ONLY_OPTIMAL with compute read visibility from CopyImageRegion / previous pass
-            }
-            uint32_t srcStage = kVkPipelineStageTopOfPipeBit;
-            uint32_t srcAccess = 0;
-            StageAccessForLayout(oldLayout, tex.aspectMask, srcStage, srcAccess);
-            if (oldLayout == kVkImageLayoutShaderReadOnlyOptimal) {
-                srcAccess = 0; // Read-only source requires no write cache flush
-            } else if (oldLayout == kVkImageLayoutGeneral) {
-                srcAccess = kVkAccessShaderWriteBit;
-            }
-            TransitionImageLayout(vkCommandBuffer, tex.image,
-                                  oldLayout, newLayout,
-                                  srcStage ? srcStage : kVkPipelineStageTopOfPipeBit,
-                                  kVkPipelineStageComputeShaderBit,
-                                  srcAccess, dstAccess,
-                                  tex.aspectMask);
+        const VulkanTextureResource* list[] = {
+            &res.quarterColor, &res.quarterDepth, &res.velocity,
+            &res.historyColor[readIdx], &res.historyDepth[readIdx],
+            &res.historyColor[writeIdx], &res.historyDepth[writeIdx]
         };
-
-        transitionPreDispatch(res.quarterColor,           kVkImageLayoutShaderReadOnlyOptimal, kVkAccessShaderReadBit);
-        transitionPreDispatch(res.quarterDepth,           kVkImageLayoutShaderReadOnlyOptimal, kVkAccessShaderReadBit);
-        transitionPreDispatch(res.velocity,               kVkImageLayoutShaderReadOnlyOptimal, kVkAccessShaderReadBit);
-        transitionPreDispatch(res.historyColor[readIdx],  kVkImageLayoutShaderReadOnlyOptimal, kVkAccessShaderReadBit);
-        transitionPreDispatch(res.historyDepth[readIdx],  kVkImageLayoutShaderReadOnlyOptimal, kVkAccessShaderReadBit);
-        transitionPreDispatch(res.historyColor[writeIdx], kVkImageLayoutGeneral,              kVkAccessShaderWriteBit);
-        transitionPreDispatch(res.historyDepth[writeIdx], kVkImageLayoutGeneral,              kVkAccessShaderWriteBit);
+        const uint32_t targetLayouts[] = {
+            kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+            kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+            kVkImageLayoutGeneral, kVkImageLayoutGeneral
+        };
+        const uint32_t dstAccesses[] = {
+            kVkAccessShaderReadBit, kVkAccessShaderReadBit, kVkAccessShaderReadBit,
+            kVkAccessShaderReadBit, kVkAccessShaderReadBit,
+            kVkAccessShaderWriteBit, kVkAccessShaderWriteBit
+        };
+        VulkanImageTransition batch[7]{};
+        size_t batchCount = 0u;
+        uint32_t combinedSrcStage = 0u;
+        for (size_t i = 0u; i < 7u; ++i) {
+            const VulkanTextureResource* tex = list[i];
+            if (!tex->image) continue;
+            const uint32_t oldLayout = RenderTargetManager::Get().GetVulkanImageLayout(tex->image);
+            if (oldLayout == targetLayouts[i] && oldLayout == kVkImageLayoutShaderReadOnlyOptimal) {
+                continue;
+            }
+            uint32_t sStage = kVkPipelineStageTopOfPipeBit;
+            uint32_t sAccess = 0u;
+            StageAccessForLayout(oldLayout, tex->aspectMask, sStage, sAccess);
+            if (oldLayout == kVkImageLayoutShaderReadOnlyOptimal) sAccess = 0u;
+            else if (oldLayout == kVkImageLayoutGeneral) sAccess = kVkAccessShaderWriteBit;
+            combinedSrcStage |= (sStage ? sStage : kVkPipelineStageTopOfPipeBit);
+            batch[batchCount++] = { tex->image, oldLayout, targetLayouts[i], sAccess, dstAccesses[i], tex->aspectMask };
+        }
+        if (batchCount > 0u) {
+            TransitionImageBarriers(vkCommandBuffer,
+                                    combinedSrcStage ? combinedSrcStage : kVkPipelineStageTopOfPipeBit,
+                                    kVkPipelineStageComputeShaderBit,
+                                    batch, batchCount);
+        }
     }
 
     pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipeline);
@@ -9571,87 +12030,25 @@ void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
     }
 
     pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
-
-    // 2-Timestamp VkQueryPool profiling around vkCmdDispatch + high-res CPU fallback (Item M-05)
-    void* vulkanTimerMod = GetVulkanLoaderModule();
-    auto resolveTimerFunc = [&](const char* name) -> void* {
-        if (!vulkanTimerMod) return nullptr;
-        auto pfnGetDev = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanTimerMod, "vkGetDeviceProcAddr"));
-        if (pfnGetDev && m_device) {
-            void* p = pfnGetDev(m_device, name);
-            if (p) return p;
-        }
-        return GetVulkanLoaderSymbol(vulkanTimerMod, name);
-    };
-    auto pfnCmdResetQueryPool = reinterpret_cast<PFN_vkCmdResetQueryPool>(resolveTimerFunc("vkCmdResetQueryPool"));
-    auto pfnCmdWriteTimestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(resolveTimerFunc("vkCmdWriteTimestamp"));
-    auto pfnGetQueryPoolResults = reinterpret_cast<PFN_vkGetQueryPoolResults>(resolveTimerFunc("vkGetQueryPoolResults"));
-
-    const uint32_t qpIdx = frameIndex & 1u;
-    void* activeQueryPool = m_vkQueryPools[qpIdx];
-    bool gpuTimestampReady = false;
-    if (activeQueryPool && m_vkQueryRecorded[qpIdx] && pfnGetQueryPoolResults && m_vkTimestampPeriodNs > 0.0f) {
-        uint64_t timestamps[2]{ 0, 0 };
-        const int qRes = pfnGetQueryPoolResults(m_device, activeQueryPool, 0, 2,
-                                                sizeof(timestamps), timestamps, sizeof(uint64_t),
-                                                kVkQueryResult64Bit);
-        if (qRes == 0 && timestamps[1] > timestamps[0]) {
-            const double gpuNs = static_cast<double>(timestamps[1] - timestamps[0]) * static_cast<double>(m_vkTimestampPeriodNs);
-            m_lastDispatchDurationMs.store(static_cast<float>(gpuNs * 1e-6), std::memory_order_release);
-            gpuTimestampReady = true;
-        }
-    }
-
-    const bool canRecordGpuTs = activeQueryPool && pfnCmdResetQueryPool && pfnCmdWriteTimestamp;
-    if (canRecordGpuTs) {
-        pfnCmdResetQueryPool(vkCommandBuffer, activeQueryPool, 0, 2);
-        pfnCmdWriteTimestamp(vkCommandBuffer, kVkPipelineStageComputeShaderBit, activeQueryPool, 0);
-    }
-
-    const auto cpuStart = std::chrono::steady_clock::now();
-    pfnCmdDispatch(vkCommandBuffer, groupCountX, groupCountY, 1);
-    const auto cpuEnd = std::chrono::steady_clock::now();
-
-    if (canRecordGpuTs) {
-        pfnCmdWriteTimestamp(vkCommandBuffer, kVkPipelineStageComputeShaderBit, activeQueryPool, 1);
-        m_vkQueryRecorded[qpIdx] = true;
-    }
-
-    if (!gpuTimestampReady) {
-        if (m_lastDispatchDurationMs.load(std::memory_order_relaxed) <= 0.0f) {
-            const float cpuMs = std::chrono::duration<float, std::milli>(cpuEnd - cpuStart).count();
-            m_lastDispatchDurationMs.store(cpuMs > 0.001f ? cpuMs : 0.001f, std::memory_order_release);
-        }
-    }
+    RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY, 0u);
 
     if (pfnCmdPipelineBarrier) {
         if (RenderTargetManager::Get().AreVulkanResourcesCreated()) {
             const auto& res = RenderTargetManager::Get().GetVulkanResources();
-
-            // Transition written history targets from GENERAL -> SHADER_READ_ONLY_OPTIMAL so Step 3 blit and next frame's temporal read consume them zero-copy (Item C-02/C-03).
-            TransitionImageLayout(vkCommandBuffer, res.historyColor[writeIdx].image,
-                                  kVkImageLayoutGeneral, kVkImageLayoutShaderReadOnlyOptimal,
-                                  kVkPipelineStageComputeShaderBit, kVkPipelineStageComputeShaderBit | kVkPipelineStageTransferBit,
-                                  kVkAccessShaderWriteBit, kVkAccessShaderReadBit | kVkAccessTransferReadBit,
-                                  res.historyColor[writeIdx].aspectMask);
-            TransitionImageLayout(vkCommandBuffer, res.historyDepth[writeIdx].image,
-                                  kVkImageLayoutGeneral, kVkImageLayoutShaderReadOnlyOptimal,
-                                  kVkPipelineStageComputeShaderBit, kVkPipelineStageComputeShaderBit,
-                                  kVkAccessShaderWriteBit, kVkAccessShaderReadBit,
-                                  res.historyDepth[writeIdx].aspectMask);
-
-            // Transition previous frame's read history targets (both color AND depth) back to GENERAL for next frame's write (Item C-02/C-03).
-            // Write-After-Read needs an execution dependency (srcAccessMask = 0) before the next frame's shader writes.
-            TransitionImageLayout(vkCommandBuffer, res.historyColor[readIdx].image,
-                                  kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutGeneral,
-                                  kVkPipelineStageComputeShaderBit, kVkPipelineStageComputeShaderBit,
-                                  0, kVkAccessShaderWriteBit,
-                                  res.historyColor[readIdx].aspectMask);
-            TransitionImageLayout(vkCommandBuffer, res.historyDepth[readIdx].image,
-                                  kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutGeneral,
-                                  kVkPipelineStageComputeShaderBit, kVkPipelineStageComputeShaderBit,
-                                  0, kVkAccessShaderWriteBit,
-                                  res.historyDepth[readIdx].aspectMask);
+            const VulkanImageTransition postBatch[4] = {
+                { res.historyColor[writeIdx].image, kVkImageLayoutGeneral, kVkImageLayoutShaderReadOnlyOptimal,
+                  kVkAccessShaderWriteBit, kVkAccessShaderReadBit | kVkAccessTransferReadBit, res.historyColor[writeIdx].aspectMask },
+                { res.historyDepth[writeIdx].image, kVkImageLayoutGeneral, kVkImageLayoutShaderReadOnlyOptimal,
+                  kVkAccessShaderWriteBit, kVkAccessShaderReadBit, res.historyDepth[writeIdx].aspectMask },
+                { res.historyColor[readIdx].image, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutGeneral,
+                  0u, kVkAccessShaderWriteBit, res.historyColor[readIdx].aspectMask },
+                { res.historyDepth[readIdx].image, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutGeneral,
+                  0u, kVkAccessShaderWriteBit, res.historyDepth[readIdx].aspectMask }
+            };
+            TransitionImageBarriers(vkCommandBuffer,
+                                    kVkPipelineStageComputeShaderBit,
+                                    kVkPipelineStageComputeShaderBit | kVkPipelineStageTransferBit,
+                                    postBatch, 4u);
         } else {
             MinimalVkMemoryBarrier barrier{};
             barrier.sType = kVkStructureTypeMemoryBarrier;
@@ -9663,13 +12060,716 @@ void ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
                                   0, 1, &barrier, 0, nullptr, 0, nullptr);
         }
     }
+    return true;
 }
 
-void ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex) {
+void ReconstructionPass::RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint32_t frameIndex,
+                                                      uint32_t groupCountX, uint32_t groupCountY,
+                                                      uint32_t stageIndex) {
+    PFN_CmdDispatch pfnCmdDispatch = m_pfnCmdDispatch;
+    if (!pfnCmdDispatch) return;
+
+    PFN_vkCmdResetQueryPool pfnCmdResetQueryPool = reinterpret_cast<PFN_vkCmdResetQueryPool>(m_pfnCmdResetQueryPool);
+    PFN_vkCmdWriteTimestamp pfnCmdWriteTimestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(m_pfnCmdWriteTimestamp);
+    PFN_vkGetQueryPoolResults pfnGetQueryPoolResults = reinterpret_cast<PFN_vkGetQueryPoolResults>(m_pfnGetQueryPoolResults);
+    if (!pfnCmdResetQueryPool || !pfnCmdWriteTimestamp || !pfnGetQueryPoolResults) {
+        void* vulkanTimerMod = GetVulkanLoaderModule();
+        if (vulkanTimerMod) {
+            auto rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
+            auto pfnGetDev = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanTimerMod, "vkGetDeviceProcAddr"));
+            auto resolveTimerFunc = [&](const char* name) -> void* {
+                if (rawResolver && m_device) {
+                    void* p = rawResolver(m_device, name);
+                    if (p) return p;
+                }
+                if (pfnGetDev && m_device) {
+                    void* p = pfnGetDev(m_device, name);
+                    if (p) return p;
+                }
+                return GetVulkanLoaderSymbol(vulkanTimerMod, name);
+            };
+            if (!pfnCmdResetQueryPool) pfnCmdResetQueryPool = reinterpret_cast<PFN_vkCmdResetQueryPool>(resolveTimerFunc("vkCmdResetQueryPool"));
+            if (!pfnCmdWriteTimestamp) pfnCmdWriteTimestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(resolveTimerFunc("vkCmdWriteTimestamp"));
+            if (!pfnGetQueryPoolResults) pfnGetQueryPoolResults = reinterpret_cast<PFN_vkGetQueryPoolResults>(resolveTimerFunc("vkGetQueryPoolResults"));
+            m_pfnCmdResetQueryPool = reinterpret_cast<PFN_CmdResetQueryPool>(pfnCmdResetQueryPool);
+            m_pfnCmdWriteTimestamp = reinterpret_cast<PFN_CmdWriteTimestamp>(pfnCmdWriteTimestamp);
+            m_pfnGetQueryPoolResults = reinterpret_cast<PFN_GetQueryPoolResults>(pfnGetQueryPoolResults);
+        }
+    }
+
+    const uint32_t sIdx = (stageIndex != 0u) ? 1u : 0u;
+    const uint32_t firstQuery = sIdx * 2u;
+    std::atomic<float>& targetDurationMs = (sIdx == 0u) ? m_lastDispatchDurationMs : m_lastPresentDurationMs;
+
+    const uint32_t qpIdx = frameIndex & 1u;
+    void* activeQueryPool = m_vkQueryPools[qpIdx];
+    bool gpuTimestampReady = false;
+    if (activeQueryPool && m_vkQueryRecorded[sIdx][qpIdx] && pfnGetQueryPoolResults && m_vkTimestampPeriodNs > 0.0f) {
+        uint64_t timestamps[2]{ 0, 0 };
+        const int qRes = pfnGetQueryPoolResults(m_device, activeQueryPool, firstQuery, 2,
+                                                sizeof(timestamps), timestamps, sizeof(uint64_t),
+                                                kVkQueryResult64Bit);
+        if (qRes == 0 && timestamps[1] > timestamps[0]) {
+            const double gpuNs = static_cast<double>(timestamps[1] - timestamps[0]) * static_cast<double>(m_vkTimestampPeriodNs);
+            targetDurationMs.store(static_cast<float>(gpuNs * 1e-6), std::memory_order_release);
+            gpuTimestampReady = true;
+        }
+    }
+
+    const bool canRecordGpuTs = activeQueryPool && pfnCmdResetQueryPool && pfnCmdWriteTimestamp;
+    if (canRecordGpuTs) {
+        pfnCmdResetQueryPool(vkCommandBuffer, activeQueryPool, firstQuery, 2);
+        pfnCmdWriteTimestamp(vkCommandBuffer, kVkPipelineStageComputeShaderBit, activeQueryPool, firstQuery);
+    }
+
+    const auto cpuStart = std::chrono::steady_clock::now();
+    pfnCmdDispatch(vkCommandBuffer, groupCountX, groupCountY, 1);
+    const auto cpuEnd = std::chrono::steady_clock::now();
+
+    if (canRecordGpuTs) {
+        pfnCmdWriteTimestamp(vkCommandBuffer, kVkPipelineStageComputeShaderBit, activeQueryPool, firstQuery + 1u);
+        m_vkQueryRecorded[sIdx][qpIdx] = true;
+    }
+
+    if (!gpuTimestampReady) {
+        if (targetDurationMs.load(std::memory_order_relaxed) <= 0.0f) {
+            const float cpuMs = std::chrono::duration<float, std::milli>(cpuEnd - cpuStart).count();
+            targetDurationMs.store(cpuMs > 0.001f ? cpuMs : 0.001f, std::memory_order_release);
+        }
+    }
+}
+
+bool ReconstructionPass::ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer, uint32_t frameIndex,
+                                                               void* gameColorImage, uint32_t colorAspect,
+                                                               uint32_t colorLayout, bool colorNeedsFormatBlit,
+                                                               void* swapchainImage, uint32_t swapchainInitialLayout,
+                                                               bool hasGuide, bool encodeSrgb) {
+    if (!m_initialized.load() || !vkCommandBuffer || !m_presentPipeline || !m_pipelineLayout ||
+        !m_presentDescriptorsBound.load(std::memory_order_acquire) ||
+        !RenderTargetManager::Get().AreVulkanResourcesCreated() ||
+        !gameColorImage || !swapchainImage) {
+        return false;
+    }
+
+    EnsureInitialLayoutsTransitioned(vkCommandBuffer);
+
+    const auto& res = RenderTargetManager::Get().GetVulkanResources();
+    const auto dims = RenderTargetManager::Get().GetDimensions();
+    if (!res.quarterColor.image || !res.presentOut.image || !m_presentDescriptorSets[0] ||
+        dims.quarterWidth == 0u || dims.quarterHeight == 0u || dims.fullWidth == 0u || dims.fullHeight == 0u) {
+        return false;
+    }
+    if (hasGuide && !res.swapchainGuide.image) {
+        hasGuide = false;
+    }
+
+    auto pfnCmdCopyImage = m_pfnCmdCopyImage;
+    auto pfnCmdBlitImage = m_pfnCmdBlitImage;
+    auto pfnCmdBindPipeline = m_pfnCmdBindPipeline;
+    auto pfnCmdBindDescriptorSets = m_pfnCmdBindDescriptorSets;
+    auto pfnCmdPushConstants = m_pfnCmdPushConstants;
+    auto pfnCmdDispatch = m_pfnCmdDispatch;
+    if (!pfnCmdCopyImage || !pfnCmdBlitImage || !pfnCmdBindPipeline ||
+        !pfnCmdBindDescriptorSets || !pfnCmdPushConstants || !pfnCmdDispatch) {
+        void* vulkanModule = GetVulkanLoaderModule();
+        if (vulkanModule) {
+            if (!pfnCmdCopyImage) pfnCmdCopyImage = reinterpret_cast<PFN_CmdCopyImage>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdCopyImage"));
+            if (!pfnCmdBlitImage) pfnCmdBlitImage = reinterpret_cast<PFN_CmdBlitImage>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdBlitImage"));
+            if (!pfnCmdBindPipeline) pfnCmdBindPipeline = reinterpret_cast<PFN_CmdBindPipeline>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdBindPipeline"));
+            if (!pfnCmdBindDescriptorSets) pfnCmdBindDescriptorSets = reinterpret_cast<PFN_CmdBindDescriptorSets>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdBindDescriptorSets"));
+            if (!pfnCmdPushConstants) pfnCmdPushConstants = reinterpret_cast<PFN_CmdPushConstants>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdPushConstants"));
+            if (!pfnCmdDispatch) pfnCmdDispatch = reinterpret_cast<PFN_CmdDispatch>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdDispatch"));
+            m_pfnCmdCopyImage = pfnCmdCopyImage;
+            m_pfnCmdBlitImage = pfnCmdBlitImage;
+            m_pfnCmdBindPipeline = pfnCmdBindPipeline;
+            m_pfnCmdBindDescriptorSets = pfnCmdBindDescriptorSets;
+            m_pfnCmdPushConstants = pfnCmdPushConstants;
+            m_pfnCmdDispatch = pfnCmdDispatch;
+        }
+    }
+    if (!m_presentPipeline || !pfnCmdCopyImage || !pfnCmdBlitImage || !pfnCmdBindPipeline ||
+        !pfnCmdBindDescriptorSets || !pfnCmdPushConstants || !pfnCmdDispatch) {
+        return false;
+    }
+
+    // Batched Barrier #1: Pre-transfer (gameColor -> TRANSFER_SRC, quarterColor -> TRANSFER_DST, optional swapchain/guide)
+    const uint32_t qColorOld = RenderTargetManager::Get().GetVulkanImageLayout(res.quarterColor.image);
+    const uint32_t guideOld  = hasGuide ? RenderTargetManager::Get().GetVulkanImageLayout(res.swapchainGuide.image) : 0u;
+    VulkanImageTransition preXfer[4]{};
+    size_t preXferCount = 0u;
+    preXfer[preXferCount++] = {
+        gameColorImage, colorLayout, kVkImageLayoutTransferSrcOptimal,
+        kVkAccessColorAttachmentWriteBit | kVkAccessShaderReadBit, kVkAccessTransferReadBit, colorAspect
+    };
+    preXfer[preXferCount++] = {
+        res.quarterColor.image, qColorOld, kVkImageLayoutTransferDstOptimal,
+        (qColorOld == kVkImageLayoutGeneral) ? kVkAccessShaderWriteBit : 0u, kVkAccessTransferWriteBit, res.quarterColor.aspectMask
+    };
+    if (hasGuide) {
+        preXfer[preXferCount++] = {
+            swapchainImage, swapchainInitialLayout, kVkImageLayoutTransferSrcOptimal,
+            kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit, kVkAccessTransferReadBit, kVkImageAspectColorBit
+        };
+        preXfer[preXferCount++] = {
+            res.swapchainGuide.image, guideOld, kVkImageLayoutTransferDstOptimal,
+            0u, kVkAccessTransferWriteBit, res.swapchainGuide.aspectMask
+        };
+    }
+    TransitionImageBarriers(
+        vkCommandBuffer,
+        kVkPipelineStageColorAttachmentOutputBit | kVkPipelineStageFragmentShaderBit | kVkPipelineStageComputeShaderBit,
+        kVkPipelineStageTransferBit,
+        preXfer, preXferCount);
+
+    // Back-to-back quarter transfers
+    if (!colorNeedsFormatBlit) {
+        MinimalVkImageCopy region{};
+        region.srcSubresource = { colorAspect, 0u, 0u, 1u };
+        region.dstSubresource = { res.quarterColor.aspectMask, 0u, 0u, 1u };
+        region.extent = { dims.quarterWidth, dims.quarterHeight, 1u };
+        pfnCmdCopyImage(vkCommandBuffer,
+                        gameColorImage, kVkImageLayoutTransferSrcOptimal,
+                        res.quarterColor.image, kVkImageLayoutTransferDstOptimal,
+                        1u, &region);
+    } else {
+        MinimalVkImageBlit qBlit{};
+        qBlit.srcSubresource = { colorAspect, 0u, 0u, 1u };
+        qBlit.srcOffsets[1] = { static_cast<int32_t>(dims.quarterWidth), static_cast<int32_t>(dims.quarterHeight), 1 };
+        qBlit.dstSubresource = { res.quarterColor.aspectMask, 0u, 0u, 1u };
+        qBlit.dstOffsets[1] = { static_cast<int32_t>(dims.quarterWidth), static_cast<int32_t>(dims.quarterHeight), 1 };
+        pfnCmdBlitImage(vkCommandBuffer,
+                        gameColorImage, kVkImageLayoutTransferSrcOptimal,
+                        res.quarterColor.image, kVkImageLayoutTransferDstOptimal,
+                        1u, &qBlit, 0u /* VK_FILTER_NEAREST */);
+    }
+
+    if (hasGuide) {
+        MinimalVkImageBlit gBlit{};
+        gBlit.srcSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+        gBlit.srcOffsets[1] = { static_cast<int32_t>(dims.fullWidth), static_cast<int32_t>(dims.fullHeight), 1 };
+        gBlit.dstSubresource = { res.swapchainGuide.aspectMask, 0u, 0u, 1u };
+        gBlit.dstOffsets[1] = { static_cast<int32_t>(dims.quarterWidth), static_cast<int32_t>(dims.quarterHeight), 1 };
+        pfnCmdBlitImage(vkCommandBuffer,
+                        swapchainImage, kVkImageLayoutTransferSrcOptimal,
+                        res.swapchainGuide.image, kVkImageLayoutTransferDstOptimal,
+                        1u, &gBlit, kVkFilterLinear);
+    }
+
+    // Batched Barrier #2: Post-transfer + pre-compute (quarterColor & guide -> SHADER_READ_ONLY, swapchain -> TRANSFER_DST, presentOut -> GENERAL)
+    uint32_t restoreGameStage = kVkPipelineStageColorAttachmentOutputBit;
+    uint32_t restoreGameAccess = kVkAccessColorAttachmentWriteBit;
+    StageAccessForLayout(colorLayout, colorAspect, restoreGameStage, restoreGameAccess);
+    const uint32_t presOutOld = RenderTargetManager::Get().GetVulkanImageLayout(res.presentOut.image);
+    VulkanImageTransition postXfer[5]{};
+    size_t postXferCount = 0u;
+    postXfer[postXferCount++] = {
+        gameColorImage, kVkImageLayoutTransferSrcOptimal, colorLayout,
+        kVkAccessTransferReadBit, restoreGameAccess, colorAspect
+    };
+    postXfer[postXferCount++] = {
+        res.quarterColor.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+        kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.quarterColor.aspectMask
+    };
+    if (hasGuide) {
+        postXfer[postXferCount++] = {
+            res.swapchainGuide.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+            kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.swapchainGuide.aspectMask
+        };
+        postXfer[postXferCount++] = {
+            swapchainImage, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutTransferDstOptimal,
+            kVkAccessTransferReadBit, kVkAccessTransferWriteBit, kVkImageAspectColorBit
+        };
+    } else {
+        postXfer[postXferCount++] = {
+            swapchainImage, swapchainInitialLayout, kVkImageLayoutTransferDstOptimal,
+            kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit, kVkAccessTransferWriteBit, kVkImageAspectColorBit
+        };
+    }
+    if (presOutOld != kVkImageLayoutGeneral) {
+        postXfer[postXferCount++] = {
+            res.presentOut.image, presOutOld, kVkImageLayoutGeneral,
+            0u, kVkAccessShaderWriteBit, res.presentOut.aspectMask
+        };
+    }
+    TransitionImageBarriers(
+        vkCommandBuffer,
+        kVkPipelineStageTransferBit | (hasGuide ? 0u : kVkPipelineStageColorAttachmentOutputBit),
+        kVkPipelineStageComputeShaderBit | kVkPipelineStageTransferBit | restoreGameStage,
+        postXfer, postXferCount);
+
+    // Standalone Compute Dispatch (cbr_guided_present.spv): 12-tap EASU in 12x12 LDS + Guided Tonemap + 18x18 LDS 5-tap RCAS
+    if (m_presentCameraUboMapped) {
+        CBRCameraUniforms camUniforms = BuildCameraUniforms();
+        camUniforms.reservedPad = 1u | (hasGuide ? 2u : 0u) | (encodeSrgb ? 4u : 0u);
+        std::memcpy(m_presentCameraUboMapped, &camUniforms, sizeof(camUniforms));
+    }
+
+    const ReconstructionPushConstants pushConstants = BuildReconstructionPushConstants(frameIndex);
+    const uint32_t groupCountX = (dims.fullWidth + kWorkgroupSizeX - 1u) / kWorkgroupSizeX;
+    const uint32_t groupCountY = (dims.fullHeight + kWorkgroupSizeY - 1u) / kWorkgroupSizeY;
+
+    pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_presentPipeline);
+    const void* const descriptorSets[] = { m_presentDescriptorSets[0] };
+    pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipelineLayout, 0, 1, descriptorSets, 0, nullptr);
+    pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
+    RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY, 1u);
+
+    // Barrier #3: presentOut GENERAL -> TRANSFER_SRC_OPTIMAL
+    const VulkanImageTransition preFinalBlit{
+        res.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutTransferSrcOptimal,
+        kVkAccessShaderWriteBit, kVkAccessTransferReadBit, res.presentOut.aspectMask
+    };
+    TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, &preFinalBlit, 1u);
+
+    // Final Blit: presentOut -> swapchainImage (exact 1080p, FILTER_NEAREST)
+    MinimalVkImageBlit finalBlit{};
+    finalBlit.srcSubresource = { res.presentOut.aspectMask, 0u, 0u, 1u };
+    finalBlit.srcOffsets[1] = { static_cast<int32_t>(dims.fullWidth), static_cast<int32_t>(dims.fullHeight), 1 };
+    finalBlit.dstSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+    finalBlit.dstOffsets[1] = { static_cast<int32_t>(dims.fullWidth), static_cast<int32_t>(dims.fullHeight), 1 };
+    pfnCmdBlitImage(vkCommandBuffer,
+                    res.presentOut.image, kVkImageLayoutTransferSrcOptimal,
+                    swapchainImage, kVkImageLayoutTransferDstOptimal,
+                    1u, &finalBlit, 0u /* VK_FILTER_NEAREST */);
+
+    // Batched Barrier #4: Restore swapchainImage -> initialLayout & presentOut -> GENERAL ready for next frame compute write
+    uint32_t restoreSwpStage = kVkPipelineStageColorAttachmentOutputBit;
+    uint32_t restoreSwpAccess = kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit;
+    StageAccessForLayout(swapchainInitialLayout, kVkImageAspectColorBit, restoreSwpStage, restoreSwpAccess);
+    const VulkanImageTransition postFinal[2] = {
+        { swapchainImage, kVkImageLayoutTransferDstOptimal, swapchainInitialLayout,
+          kVkAccessTransferWriteBit, restoreSwpAccess, kVkImageAspectColorBit },
+        { res.presentOut.image, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutGeneral,
+          kVkAccessTransferReadBit, kVkAccessShaderWriteBit, res.presentOut.aspectMask }
+    };
+    TransitionImageBarriers(vkCommandBuffer,
+                            kVkPipelineStageTransferBit,
+                            restoreSwpStage | kVkPipelineStageComputeShaderBit,
+                            postFinal, 2u);
+    return true;
+}
+
+bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffer, uint32_t frameIndex,
+                                                             void* gameColorImage, uint32_t colorAspect,
+                                                             uint32_t colorLayout,
+                                                             void* gameDepthImage, uint32_t depthAspect,
+                                                             uint32_t depthLayout,
+                                                             void* gameVelocityImage, uint32_t velocityAspect,
+                                                             uint32_t velocityLayout,
+                                                             void* swapchainImage, uint32_t swapchainInitialLayout,
+                                                             bool hasGuide, bool encodeSrgb,
+                                                             bool velocityNeedsResolve, bool velocityNeedsBlit) {
+    if (!m_initialized.load() || !vkCommandBuffer || !m_pipeline || !m_presentPipeline || !m_pipelineLayout ||
+        !m_descriptorsBound.load(std::memory_order_acquire) ||
+        !m_presentDescriptorsBound.load(std::memory_order_acquire) ||
+        !RenderTargetManager::Get().AreVulkanResourcesCreated() ||
+        !gameColorImage || !gameDepthImage || !swapchainImage) {
+        return false;
+    }
+
+    EnsureInitialLayoutsTransitioned(vkCommandBuffer);
+
+    const auto& res = RenderTargetManager::Get().GetVulkanResources();
+    const auto dims = RenderTargetManager::Get().GetDimensions();
+    if (!res.quarterColor.image || !res.quarterDepth.image || !res.velocity.image || !res.presentOut.image ||
+        !m_presentDescriptorSets[0] || dims.msaaSamples != 2u ||
+        dims.quarterWidth == 0u || dims.quarterHeight == 0u || dims.fullWidth == 0u || dims.fullHeight == 0u) {
+        return false;
+    }
+    if (hasGuide && !res.swapchainGuide.image) {
+        hasGuide = false;
+    }
+
+    auto pfnCmdCopyImage = m_pfnCmdCopyImage;
+    auto pfnCmdResolveImage = m_pfnCmdResolveImage;
+    auto pfnCmdBlitImage = m_pfnCmdBlitImage;
+    auto pfnCmdClearColorImage = m_pfnCmdClearColorImage;
+    auto pfnCmdBindPipeline = m_pfnCmdBindPipeline;
+    auto pfnCmdBindDescriptorSets = m_pfnCmdBindDescriptorSets;
+    auto pfnCmdPushConstants = m_pfnCmdPushConstants;
+    auto pfnCmdDispatch = m_pfnCmdDispatch;
+    if (!pfnCmdCopyImage || !pfnCmdBlitImage ||
+        (gameVelocityImage && velocityNeedsResolve && !pfnCmdResolveImage) ||
+        !pfnCmdBindPipeline ||
+        !pfnCmdBindDescriptorSets || !pfnCmdPushConstants || !pfnCmdDispatch) {
+        void* vulkanModule = GetVulkanLoaderModule();
+        if (vulkanModule) {
+            if (!pfnCmdCopyImage) pfnCmdCopyImage = reinterpret_cast<PFN_CmdCopyImage>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdCopyImage"));
+            if (!pfnCmdResolveImage) pfnCmdResolveImage = reinterpret_cast<PFN_CmdResolveImage>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdResolveImage"));
+            if (!pfnCmdBlitImage) pfnCmdBlitImage = reinterpret_cast<PFN_CmdBlitImage>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdBlitImage"));
+            if (!pfnCmdClearColorImage) pfnCmdClearColorImage = reinterpret_cast<PFN_CmdClearColorImage>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdClearColorImage"));
+            if (!pfnCmdBindPipeline) pfnCmdBindPipeline = reinterpret_cast<PFN_CmdBindPipeline>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdBindPipeline"));
+            if (!pfnCmdBindDescriptorSets) pfnCmdBindDescriptorSets = reinterpret_cast<PFN_CmdBindDescriptorSets>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdBindDescriptorSets"));
+            if (!pfnCmdPushConstants) pfnCmdPushConstants = reinterpret_cast<PFN_CmdPushConstants>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdPushConstants"));
+            if (!pfnCmdDispatch) pfnCmdDispatch = reinterpret_cast<PFN_CmdDispatch>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdDispatch"));
+            m_pfnCmdCopyImage = pfnCmdCopyImage;
+            m_pfnCmdResolveImage = pfnCmdResolveImage;
+            m_pfnCmdBlitImage = pfnCmdBlitImage;
+            m_pfnCmdClearColorImage = pfnCmdClearColorImage;
+            m_pfnCmdBindPipeline = pfnCmdBindPipeline;
+            m_pfnCmdBindDescriptorSets = pfnCmdBindDescriptorSets;
+            m_pfnCmdPushConstants = pfnCmdPushConstants;
+            m_pfnCmdDispatch = pfnCmdDispatch;
+        }
+    }
+    if (!m_presentPipeline || !pfnCmdCopyImage || !pfnCmdBlitImage || !pfnCmdBindPipeline ||
+        !pfnCmdBindDescriptorSets || !pfnCmdPushConstants || !pfnCmdDispatch) {
+        return false;
+    }
+    if (gameVelocityImage && velocityNeedsResolve && !pfnCmdResolveImage) {
+        gameVelocityImage = nullptr;
+    }
+
+    // Batched Barrier #1: Capture 960x540 2x MSAA color + depth + velocity + optional swapchainGuide
+    const uint32_t qColorOld = RenderTargetManager::Get().GetVulkanImageLayout(res.quarterColor.image);
+    const uint32_t qDepthOld = RenderTargetManager::Get().GetVulkanImageLayout(res.quarterDepth.image);
+    const uint32_t velOld    = RenderTargetManager::Get().GetVulkanImageLayout(res.velocity.image);
+    const uint32_t guideOld  = hasGuide ? RenderTargetManager::Get().GetVulkanImageLayout(res.swapchainGuide.image) : 0u;
+    VulkanImageTransition preXfer[8]{};
+    size_t preXferCount = 0u;
+    preXfer[preXferCount++] = {
+        gameColorImage, colorLayout, kVkImageLayoutTransferSrcOptimal,
+        kVkAccessColorAttachmentWriteBit | kVkAccessShaderReadBit, kVkAccessTransferReadBit, colorAspect
+    };
+    preXfer[preXferCount++] = {
+        res.quarterColor.image, qColorOld, kVkImageLayoutTransferDstOptimal,
+        0u, kVkAccessTransferWriteBit, res.quarterColor.aspectMask
+    };
+    preXfer[preXferCount++] = {
+        gameDepthImage, depthLayout, kVkImageLayoutTransferSrcOptimal,
+        kVkAccessDepthStencilReadWriteBits | kVkAccessShaderReadBit, kVkAccessTransferReadBit, depthAspect
+    };
+    preXfer[preXferCount++] = {
+        res.quarterDepth.image, qDepthOld, kVkImageLayoutTransferDstOptimal,
+        0u, kVkAccessTransferWriteBit, res.quarterDepth.aspectMask
+    };
+    if (gameVelocityImage) {
+        preXfer[preXferCount++] = {
+            gameVelocityImage, velocityLayout, kVkImageLayoutTransferSrcOptimal,
+            kVkAccessColorAttachmentWriteBit | kVkAccessShaderReadBit, kVkAccessTransferReadBit, velocityAspect
+        };
+    }
+    if (gameVelocityImage || pfnCmdClearColorImage) {
+        preXfer[preXferCount++] = {
+            res.velocity.image, velOld, kVkImageLayoutTransferDstOptimal,
+            0u, kVkAccessTransferWriteBit, res.velocity.aspectMask
+        };
+    }
+    if (hasGuide) {
+        preXfer[preXferCount++] = {
+            swapchainImage, swapchainInitialLayout, kVkImageLayoutTransferSrcOptimal,
+            kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit, kVkAccessTransferReadBit, kVkImageAspectColorBit
+        };
+        preXfer[preXferCount++] = {
+            res.swapchainGuide.image, guideOld, kVkImageLayoutTransferDstOptimal,
+            0u, kVkAccessTransferWriteBit, res.swapchainGuide.aspectMask
+        };
+    }
+    TransitionImageBarriers(
+        vkCommandBuffer,
+        kVkPipelineStageColorAttachmentOutputBit | kVkPipelineStageDepthStencilTestsBits |
+        kVkPipelineStageFragmentShaderBit | kVkPipelineStageComputeShaderBit,
+        kVkPipelineStageTransferBit,
+        preXfer, preXferCount);
+
+    // 1. Copy 2x MSAA quarter color
+    MinimalVkImageCopy cRegion{};
+    cRegion.srcSubresource = { colorAspect, 0u, 0u, 1u };
+    cRegion.dstSubresource = { res.quarterColor.aspectMask, 0u, 0u, 1u };
+    cRegion.extent = { dims.quarterWidth, dims.quarterHeight, 1u };
+    pfnCmdCopyImage(vkCommandBuffer,
+                    gameColorImage, kVkImageLayoutTransferSrcOptimal,
+                    res.quarterColor.image, kVkImageLayoutTransferDstOptimal,
+                    1u, &cRegion);
+
+    // 2. Copy 2x MSAA quarter depth
+    const uint32_t srcDepthCopyAspect = (depthAspect & 2u) ? 2u : depthAspect;
+    const uint32_t dstDepthCopyAspect = (res.quarterDepth.aspectMask & 2u) ? 2u : res.quarterDepth.aspectMask;
+    MinimalVkImageCopy dRegion{};
+    dRegion.srcSubresource = { srcDepthCopyAspect, 0u, 0u, 1u };
+    dRegion.dstSubresource = { dstDepthCopyAspect, 0u, 0u, 1u };
+    dRegion.extent = { dims.quarterWidth, dims.quarterHeight, 1u };
+    pfnCmdCopyImage(vkCommandBuffer,
+                    gameDepthImage, kVkImageLayoutTransferSrcOptimal,
+                    res.quarterDepth.image, kVkImageLayoutTransferDstOptimal,
+                    1u, &dRegion);
+
+    // 3. Copy, blit, or MSAA-resolve RDR2 velocity buffer (or zero clear so camera fallback runs cleanly)
+    if (gameVelocityImage) {
+        if (velocityNeedsResolve && pfnCmdResolveImage) {
+            MinimalVkImageResolve vResolve{};
+            vResolve.srcSubresource = { velocityAspect, 0u, 0u, 1u };
+            vResolve.dstSubresource = { res.velocity.aspectMask, 0u, 0u, 1u };
+            vResolve.extent = { dims.quarterWidth, dims.quarterHeight, 1u };
+            pfnCmdResolveImage(vkCommandBuffer,
+                               gameVelocityImage, kVkImageLayoutTransferSrcOptimal,
+                               res.velocity.image, kVkImageLayoutTransferDstOptimal,
+                               1u, &vResolve);
+        } else if (velocityNeedsBlit) {
+            MinimalVkImageBlit vBlit{};
+            vBlit.srcSubresource = { velocityAspect, 0u, 0u, 1u };
+            vBlit.srcOffsets[1] = { static_cast<int32_t>(dims.quarterWidth), static_cast<int32_t>(dims.quarterHeight), 1 };
+            vBlit.dstSubresource = { res.velocity.aspectMask, 0u, 0u, 1u };
+            vBlit.dstOffsets[1] = { static_cast<int32_t>(dims.quarterWidth), static_cast<int32_t>(dims.quarterHeight), 1 };
+            pfnCmdBlitImage(vkCommandBuffer,
+                            gameVelocityImage, kVkImageLayoutTransferSrcOptimal,
+                            res.velocity.image, kVkImageLayoutTransferDstOptimal,
+                            1u, &vBlit, 0u /* VK_FILTER_NEAREST */);
+        } else {
+            MinimalVkImageCopy vRegion{};
+            vRegion.srcSubresource = { velocityAspect, 0u, 0u, 1u };
+            vRegion.dstSubresource = { res.velocity.aspectMask, 0u, 0u, 1u };
+            vRegion.extent = { dims.quarterWidth, dims.quarterHeight, 1u };
+            pfnCmdCopyImage(vkCommandBuffer,
+                            gameVelocityImage, kVkImageLayoutTransferSrcOptimal,
+                            res.velocity.image, kVkImageLayoutTransferDstOptimal,
+                            1u, &vRegion);
+        }
+    } else if (pfnCmdClearColorImage) {
+        const float zeroVel[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+        MinimalVkImageSubresourceRange vRange{ res.velocity.aspectMask, 0u, 1u, 0u, 1u };
+        pfnCmdClearColorImage(vkCommandBuffer, res.velocity.image, kVkImageLayoutTransferDstOptimal,
+                              zeroVel, 1u, &vRange);
+    }
+
+    // 4. Downsample swapchain SDR color guide (if readable)
+    if (hasGuide) {
+        MinimalVkImageBlit gBlit{};
+        gBlit.srcSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+        gBlit.srcOffsets[1] = { static_cast<int32_t>(dims.fullWidth), static_cast<int32_t>(dims.fullHeight), 1 };
+        gBlit.dstSubresource = { res.swapchainGuide.aspectMask, 0u, 0u, 1u };
+        gBlit.dstOffsets[1] = { static_cast<int32_t>(dims.quarterWidth), static_cast<int32_t>(dims.quarterHeight), 1 };
+        pfnCmdBlitImage(vkCommandBuffer,
+                        swapchainImage, kVkImageLayoutTransferSrcOptimal,
+                        res.swapchainGuide.image, kVkImageLayoutTransferDstOptimal,
+                        1u, &gBlit, kVkFilterLinear);
+    }
+
+    // Batched Barrier #2: Post-transfer -> compute read + restore game resources + swapchain -> TRANSFER_DST
+    uint32_t restoreColorStage = kVkPipelineStageColorAttachmentOutputBit;
+    uint32_t restoreColorAccess = kVkAccessColorAttachmentWriteBit;
+    StageAccessForLayout(colorLayout, colorAspect, restoreColorStage, restoreColorAccess);
+    uint32_t restoreDepthStage = kVkPipelineStageDepthStencilTestsBits;
+    uint32_t restoreDepthAccess = kVkAccessDepthStencilReadWriteBits;
+    StageAccessForLayout(depthLayout, depthAspect, restoreDepthStage, restoreDepthAccess);
+    const uint32_t presOutOld = RenderTargetManager::Get().GetVulkanImageLayout(res.presentOut.image);
+
+    VulkanImageTransition postXfer[8]{};
+    size_t postXferCount = 0u;
+    postXfer[postXferCount++] = {
+        gameColorImage, kVkImageLayoutTransferSrcOptimal, colorLayout,
+        kVkAccessTransferReadBit, restoreColorAccess, colorAspect
+    };
+    postXfer[postXferCount++] = {
+        res.quarterColor.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+        kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.quarterColor.aspectMask
+    };
+    postXfer[postXferCount++] = {
+        gameDepthImage, kVkImageLayoutTransferSrcOptimal, depthLayout,
+        kVkAccessTransferReadBit, restoreDepthAccess, depthAspect
+    };
+    postXfer[postXferCount++] = {
+        res.quarterDepth.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+        kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.quarterDepth.aspectMask
+    };
+    if (gameVelocityImage) {
+        uint32_t restoreVelStage = kVkPipelineStageColorAttachmentOutputBit;
+        uint32_t restoreVelAccess = kVkAccessColorAttachmentWriteBit;
+        StageAccessForLayout(velocityLayout, velocityAspect, restoreVelStage, restoreVelAccess);
+        postXfer[postXferCount++] = {
+            gameVelocityImage, kVkImageLayoutTransferSrcOptimal, velocityLayout,
+            kVkAccessTransferReadBit, restoreVelAccess, velocityAspect
+        };
+    }
+    if (gameVelocityImage || pfnCmdClearColorImage) {
+        postXfer[postXferCount++] = {
+            res.velocity.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+            kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.velocity.aspectMask
+        };
+    }
+    if (hasGuide) {
+        postXfer[postXferCount++] = {
+            swapchainImage, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutTransferDstOptimal,
+            kVkAccessTransferReadBit, kVkAccessTransferWriteBit, kVkImageAspectColorBit
+        };
+        postXfer[postXferCount++] = {
+            res.swapchainGuide.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+            kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.swapchainGuide.aspectMask
+        };
+    } else {
+        postXfer[postXferCount++] = {
+            swapchainImage, swapchainInitialLayout, kVkImageLayoutTransferDstOptimal,
+            kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit, kVkAccessTransferWriteBit, kVkImageAspectColorBit
+        };
+    }
+    TransitionImageBarriers(
+        vkCommandBuffer,
+        kVkPipelineStageTransferBit,
+        kVkPipelineStageComputeShaderBit | kVkPipelineStageTransferBit | restoreColorStage | restoreDepthStage,
+        postXfer, postXferCount);
+
+    if (presOutOld != kVkImageLayoutGeneral) {
+        const VulkanImageTransition presPre{
+            res.presentOut.image, presOutOld, kVkImageLayoutGeneral,
+            0u, kVkAccessShaderWriteBit, res.presentOut.aspectMask
+        };
+        TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageTopOfPipeBit, kVkPipelineStageComputeShaderBit, &presPre, 1u);
+    }
+
+    // Stage 1: True 2-frame Sony Checkerboard Temporal Resolve (960x540 2x MSAA -> 1920x1080 historyColor[writeIdx])
+    // Suppress Stage-1 RCAS so u_HistoryColor preserves raw reconstructed HDR for temporal feedback and Stage 2.
+    if (!DispatchVulkan(vkCommandBuffer, frameIndex, true /* suppressRcas */)) {
+        return false;
+    }
+    RenderTargetManager::Get().SwapHistoryBuffers();
+    const uint32_t justWrittenIdx = RenderTargetManager::Get().GetCurrentHistoryIndex() & 1u;
+    const uint32_t otherIdx = 1u - justWrittenIdx;
+
+    // Stage 1 -> Stage 2 barrier: flush Stage 1 storage writes to sampled read + ensure unused historyDepth slot is GENERAL
+    const uint32_t hColOld = RenderTargetManager::Get().GetVulkanImageLayout(res.historyColor[justWrittenIdx].image);
+    const uint32_t hDepOld = RenderTargetManager::Get().GetVulkanImageLayout(res.historyDepth[justWrittenIdx].image);
+    const uint32_t oDepOld = RenderTargetManager::Get().GetVulkanImageLayout(res.historyDepth[otherIdx].image);
+    const VulkanImageTransition midStage[3] = {
+        { res.historyColor[justWrittenIdx].image, hColOld, kVkImageLayoutShaderReadOnlyOptimal,
+          kVkAccessShaderWriteBit, kVkAccessShaderReadBit, res.historyColor[justWrittenIdx].aspectMask },
+        { res.historyDepth[justWrittenIdx].image, hDepOld, kVkImageLayoutShaderReadOnlyOptimal,
+          kVkAccessShaderWriteBit, kVkAccessShaderReadBit, res.historyDepth[justWrittenIdx].aspectMask },
+        { res.historyDepth[otherIdx].image, oDepOld, kVkImageLayoutGeneral,
+          0u, kVkAccessShaderWriteBit, res.historyDepth[otherIdx].aspectMask }
+    };
+    TransitionImageBarriers(vkCommandBuffer,
+                            kVkPipelineStageComputeShaderBit,
+                            kVkPipelineStageComputeShaderBit,
+                            midStage, 3u);
+
+    // Stage 2: Guided Present Composite (bind 1920x1080 Sony CBR history + graded guide -> presentOut)
+    if (m_presentCameraUboMapped) {
+        CBRCameraUniforms camUniforms = BuildCameraUniforms();
+        camUniforms.reservedPad = 1u | (hasGuide ? 2u : 0u) | (encodeSrgb ? 4u : 0u) | 8u /* hasCbrHistory */;
+        std::memcpy(m_presentCameraUboMapped, &camUniforms, sizeof(camUniforms));
+    }
+
+    const ReconstructionPushConstants pushConstants = BuildReconstructionPushConstants(frameIndex);
+    const uint32_t groupCountX = (dims.fullWidth + kWorkgroupSizeX - 1u) / kWorkgroupSizeX;
+    const uint32_t groupCountY = (dims.fullHeight + kWorkgroupSizeY - 1u) / kWorkgroupSizeY;
+
+    pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_presentPipeline);
+    void* activePresentSet = m_presentDescriptorSets[justWrittenIdx] ? m_presentDescriptorSets[justWrittenIdx] : m_presentDescriptorSets[0];
+    const void* const descriptorSets[] = { activePresentSet };
+    pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipelineLayout, 0, 1, descriptorSets, 0, nullptr);
+    pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
+    RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY, 1u);
+
+    // Barrier #3: presentOut GENERAL -> TRANSFER_SRC_OPTIMAL
+    const VulkanImageTransition preFinalBlit{
+        res.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutTransferSrcOptimal,
+        kVkAccessShaderWriteBit, kVkAccessTransferReadBit, res.presentOut.aspectMask
+    };
+    TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, &preFinalBlit, 1u);
+
+    // Final Blit: presentOut -> swapchainImage (exact 1080p, FILTER_NEAREST)
+    MinimalVkImageBlit finalBlit{};
+    finalBlit.srcSubresource = { res.presentOut.aspectMask, 0u, 0u, 1u };
+    finalBlit.srcOffsets[1] = { static_cast<int32_t>(dims.fullWidth), static_cast<int32_t>(dims.fullHeight), 1 };
+    finalBlit.dstSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+    finalBlit.dstOffsets[1] = { static_cast<int32_t>(dims.fullWidth), static_cast<int32_t>(dims.fullHeight), 1 };
+    pfnCmdBlitImage(vkCommandBuffer,
+                    res.presentOut.image, kVkImageLayoutTransferSrcOptimal,
+                    swapchainImage, kVkImageLayoutTransferDstOptimal,
+                    1u, &finalBlit, 0u /* VK_FILTER_NEAREST */);
+
+    // Batched Barrier #4: Restore swapchainImage -> initialLayout & presentOut -> GENERAL
+    uint32_t restoreSwpStage = kVkPipelineStageColorAttachmentOutputBit;
+    uint32_t restoreSwpAccess = kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit;
+    StageAccessForLayout(swapchainInitialLayout, kVkImageAspectColorBit, restoreSwpStage, restoreSwpAccess);
+    const VulkanImageTransition postFinal[2] = {
+        { swapchainImage, kVkImageLayoutTransferDstOptimal, swapchainInitialLayout,
+          kVkAccessTransferWriteBit, restoreSwpAccess, kVkImageAspectColorBit },
+        { res.presentOut.image, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutGeneral,
+          kVkAccessTransferReadBit, kVkAccessShaderWriteBit, res.presentOut.aspectMask }
+    };
+    TransitionImageBarriers(vkCommandBuffer,
+                            kVkPipelineStageTransferBit,
+                            restoreSwpStage | kVkPipelineStageComputeShaderBit,
+                            postFinal, 2u);
+    return true;
+}
+
+void ReconstructionPass::DispatchVulkanTonemapPresent(void* vkCommandBuffer, uint32_t frameIndex,
+                                                      uint32_t justWrittenHistoryIdx,
+                                                      bool hasGuide, bool encodeSrgb) {
+    if (!m_initialized.load() || !vkCommandBuffer || !m_presentPipeline || !m_pipelineLayout) {
+        return;
+    }
+    if (!m_presentDescriptorsBound.load(std::memory_order_acquire) ||
+        !RenderTargetManager::Get().AreVulkanResourcesCreated()) {
+        return;
+    }
+
+    EnsureInitialLayoutsTransitioned(vkCommandBuffer);
+
+    const auto& res = RenderTargetManager::Get().GetVulkanResources();
+    if (!res.presentOut.image || !res.swapchainGuide.image) {
+        return;
+    }
+
+    auto pfnCmdBindPipeline = m_pfnCmdBindPipeline;
+    auto pfnCmdBindDescriptorSets = m_pfnCmdBindDescriptorSets;
+    auto pfnCmdPushConstants = m_pfnCmdPushConstants;
+    auto pfnCmdDispatch = m_pfnCmdDispatch;
+    if (!pfnCmdBindPipeline || !pfnCmdBindDescriptorSets || !pfnCmdPushConstants || !pfnCmdDispatch) {
+        void* vulkanModule = GetVulkanLoaderModule();
+        if (vulkanModule) {
+            if (!pfnCmdBindPipeline) pfnCmdBindPipeline = reinterpret_cast<PFN_CmdBindPipeline>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdBindPipeline"));
+            if (!pfnCmdBindDescriptorSets) pfnCmdBindDescriptorSets = reinterpret_cast<PFN_CmdBindDescriptorSets>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdBindDescriptorSets"));
+            if (!pfnCmdPushConstants) pfnCmdPushConstants = reinterpret_cast<PFN_CmdPushConstants>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdPushConstants"));
+            if (!pfnCmdDispatch) pfnCmdDispatch = reinterpret_cast<PFN_CmdDispatch>(GetVulkanLoaderSymbol(vulkanModule, "vkCmdDispatch"));
+        }
+    }
+    if (!pfnCmdBindPipeline || !pfnCmdBindDescriptorSets || !pfnCmdPushConstants || !pfnCmdDispatch) {
+        return;
+    }
+
+    if (m_presentCameraUboMapped) {
+        CBRCameraUniforms camUniforms = BuildCameraUniforms();
+        camUniforms.reservedPad = 1u | (hasGuide ? 2u : 0u) | (encodeSrgb ? 4u : 0u);
+        std::memcpy(m_presentCameraUboMapped, &camUniforms, sizeof(camUniforms));
+    }
+
+    const uint32_t writtenIdx = justWrittenHistoryIdx & 1u;
+    const uint32_t otherIdx = 1u - writtenIdx;
+    void* activeSet = m_presentDescriptorSets[writtenIdx];
+    if (!activeSet) {
+        return;
+    }
+
+    TransitionTextureForCompute(vkCommandBuffer, res.quarterColor,             kVkImageLayoutShaderReadOnlyOptimal, kVkAccessShaderReadBit);
+    TransitionTextureForCompute(vkCommandBuffer, res.quarterDepth,             kVkImageLayoutShaderReadOnlyOptimal, kVkAccessShaderReadBit);
+    TransitionTextureForCompute(vkCommandBuffer, res.historyColor[writtenIdx], kVkImageLayoutShaderReadOnlyOptimal, kVkAccessShaderReadBit);
+    TransitionTextureForCompute(vkCommandBuffer, res.historyDepth[writtenIdx], kVkImageLayoutShaderReadOnlyOptimal, kVkAccessShaderReadBit);
+    TransitionTextureForCompute(vkCommandBuffer, res.swapchainGuide,           kVkImageLayoutShaderReadOnlyOptimal, kVkAccessShaderReadBit);
+    TransitionTextureForCompute(vkCommandBuffer, res.presentOut,               kVkImageLayoutGeneral,              kVkAccessShaderWriteBit);
+    TransitionTextureForCompute(vkCommandBuffer, res.historyDepth[otherIdx],   kVkImageLayoutGeneral,              kVkAccessShaderWriteBit);
+
+    const ReconstructionPushConstants pushConstants = BuildReconstructionPushConstants(frameIndex);
+    const auto dims = RenderTargetManager::Get().GetDimensions();
+    const uint32_t targetW = dims.fullWidth > 0 ? dims.fullWidth : 3840u;
+    const uint32_t targetH = dims.fullHeight > 0 ? dims.fullHeight : 2160u;
+    const uint32_t groupCountX = (targetW + kWorkgroupSizeX - 1u) / kWorkgroupSizeX;
+    const uint32_t groupCountY = (targetH + kWorkgroupSizeY - 1u) / kWorkgroupSizeY;
+
+    pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_presentPipeline);
+    const void* const descriptorSets[] = { activeSet };
+    pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipelineLayout, 0, 1, descriptorSets, 0, nullptr);
+    pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
+    RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY, 1u);
+}
+
+bool ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex) {
     if (!m_initialized.load() || !d3d12GraphicsCommandList) {
         static std::atomic<bool> s_warned{ false };
         if (!s_warned.exchange(true)) CBR_LOG_WARN("DispatchDX12 dropped: ReconstructionPass not initialized or null command list.");
-        return;
+        return false;
     }
 
     const ReconstructionPushConstants pushConstants = BuildReconstructionPushConstants(frameIndex);
@@ -9770,6 +12870,7 @@ void ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t f
             if (postCount > 0) {
                 pfnBarrier(d3d12GraphicsCommandList, postCount, postBarriers);
             }
+            return true;
         }
     }
 #else
@@ -9777,6 +12878,7 @@ void ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t f
     (void)groupCountX;
     (void)groupCountY;
 #endif
+    return false;
 }
 
 } // namespace cbr
@@ -11001,15 +14103,22 @@ void DefaultTelemetryHudCallback(const OverlayMetrics& metrics) {
         const double fps = (frameMs > 0.01) ? (1000.0 / frameMs) : 0.0;
         const std::string text = UIOverlay::Get().GetFormattedTelemetry();
 #if defined(_WIN32)
-        char perfLine[160];
+        char perfLine[192];
         std::snprintf(perfLine, sizeof(perfLine),
-                      "FrameTime: %.2f ms (%.1f FPS) | Recon: %.3f ms | JitterPhase: %u\n",
-                      frameMs, fps, static_cast<double>(metrics.lastReconDurationMs), metrics.jitterPhase);
+                      "FrameTime: %.2f ms (%.1f FPS) | Recon: %.3f ms (S1: %.3f + S2: %.3f) | JitterPhase: %u\n",
+                      frameMs, fps,
+                      static_cast<double>(metrics.lastReconDurationMs),
+                      static_cast<double>(metrics.lastStage1DurationMs),
+                      static_cast<double>(metrics.lastStage2DurationMs),
+                      metrics.jitterPhase);
         OutputDebugStringA(perfLine);
         OutputDebugStringA(text.c_str());
 #endif
-        CBR_LOG_INFO("HUD OSD (%.1f FPS / %.2f ms, Recon %.3f ms, Phase %u):\n%s",
-                     fps, frameMs, static_cast<double>(metrics.lastReconDurationMs),
+        CBR_LOG_INFO("HUD OSD (%.1f FPS / %.2f ms, Recon %.3f ms [S1=%.3f S2=%.3f], Phase %u):\n%s",
+                     fps, frameMs,
+                     static_cast<double>(metrics.lastReconDurationMs),
+                     static_cast<double>(metrics.lastStage1DurationMs),
+                     static_cast<double>(metrics.lastStage2DurationMs),
                      metrics.jitterPhase, text.c_str());
     }
 }
@@ -11072,6 +14181,20 @@ void UIOverlay::CheckHotkeys() {
         CBR_LOG_INFO("UIOverlay hotkey pressed. Visibility is now %s", IsVisible() ? "ON" : "OFF");
     }
     m_lastHotkeyDown.store(isDown, std::memory_order_relaxed);
+
+    // Cycle DebugView (0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 0) on F9 keypress
+    const bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+    const bool wasF9Down = m_lastDebugHotkeyDown.load(std::memory_order_relaxed);
+    if (f9Down && !wasF9Down) {
+        const uint32_t nextMode = (ConfigManager::Get().GetConfig().debugView + 1u) % 7u;
+        SetDebugView(static_cast<DebugViewMode>(nextMode));
+        static constexpr const char* kModeNames[7] = {
+            "Normal", "CheckerboardMask", "DisocclusionHeatmap",
+            "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr"
+        };
+        CBR_LOG_INFO("DebugView hotkey (F9) pressed -> %u (%s)", nextMode, kModeNames[nextMode]);
+    }
+    m_lastDebugHotkeyDown.store(f9Down, std::memory_order_relaxed);
 #endif
 }
 
@@ -11097,6 +14220,8 @@ OverlayMetrics UIOverlay::GetCurrentMetrics() const {
         ? HookManager::Get().IsVulkanHooked()
         : HookManager::Get().IsDX12Hooked();
     metrics.lastReconDurationMs = CBREngine::Get().GetLastReconstructionDurationMs();
+    metrics.lastStage1DurationMs = CBREngine::Get().GetLastStage1DurationMs();
+    metrics.lastStage2DurationMs = CBREngine::Get().GetLastStage2DurationMs();
     metrics.jitterPhase = metrics.currentFrame & 1u;
 
     return metrics;
@@ -11165,17 +14290,22 @@ std::string UIOverlay::GetFormattedTelemetry() const {
     const auto m = GetCurrentMetrics();
     const auto& config = ConfigManager::Get().GetConfig();
     const uint32_t msaa = RenderTargetManager::Get().GetDimensions().msaaSamples;
-    const char* activeLabel = (msaa == 1u) ? "ACTIVE (Checkerboard 1x ASO)" : "ACTIVE (Checkerboard 2x MSAA)";
-    char buf[576];
+    const char* activeLabel = (msaa == 1u) ? "ACTIVE (1x Spatial EASU+RCAS; No CBR)" : "ACTIVE (Checkerboard 2x MSAA)";
+    static constexpr const char* kModeNames[7] = {
+        "Normal", "CheckerboardMask", "DisocclusionHeatmap",
+        "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr"
+    };
+    const char* modeName = (m.debugView < 7u) ? kModeNames[m.debugView] : "Unknown";
+    char buf[640];
     std::snprintf(buf, sizeof(buf),
                   "=== RDR2 CBR Telemetry Overlay ===\n"
                   "Status:          %s\n"
                   "Frame:           %u (Jitter Phase: %u)\n"
-                  "Recon Duration:  %.3f ms\n"
+                  "Recon Duration:  %.3f ms (Stage1: %.3f ms, Stage2: %.3f ms)\n"
                   "Resolution:      %ux%u (Quarter: %ux%u)\n"
                   "VRAM Allocated:  %.2f MiB\n"
                   "API Hooked:      %s\n"
-                  "Debug View:      %u\n"
+                  "Debug View:      %u (%s)\n"
                   "History Weight:  %.2f\n"
                   "Depth Tolerance: %.4f\n"
                   "Mip LOD Bias:    %.2f\n"
@@ -11183,10 +14313,12 @@ std::string UIOverlay::GetFormattedTelemetry() const {
                   m.cbrEnabled ? activeLabel : "BYPASS",
                   m.currentFrame, m.jitterPhase,
                   static_cast<double>(m.lastReconDurationMs),
+                  static_cast<double>(m.lastStage1DurationMs),
+                  static_cast<double>(m.lastStage2DurationMs),
                   m.targetWidth, m.targetHeight, m.quarterWidth, m.quarterHeight,
                   m.vramFootprintMiB,
                   m.isHooked ? "YES" : "NO",
-                  m.debugView,
+                  m.debugView, modeName,
                   config.historyWeight,
                   config.depthTolerance,
                   config.mipLodBias,
@@ -11313,20 +14445,25 @@ layout(push_constant) uniform CBRConstants {
 // =============================================================================
 
 vec3 RGBtoYCoCg(vec3 rgb) {
-    float Y  = dot(rgb, vec3(0.25, 0.50, 0.25));
-    float Co = dot(rgb, vec3(0.50, 0.00, -0.50));
-    float Cg = dot(rgb, vec3(-0.25, 0.50, -0.25));
+    mediump vec3 c  = rgb;
+    mediump vec3 kY = vec3(0.25, 0.50, 0.25);
+    mediump vec3 kCo = vec3(0.50, 0.00, -0.50);
+    mediump vec3 kCg = vec3(-0.25, 0.50, -0.25);
+    mediump float Y  = dot(c, kY);
+    mediump float Co = dot(c, kCo);
+    mediump float Cg = dot(c, kCg);
     return vec3(Y, Co, Cg);
 }
 
 vec3 YCoCgtoRGB(vec3 ycocg) {
-    float Y  = ycocg.x;
-    float Co = ycocg.y;
-    float Cg = ycocg.z;
-    float R  = Y + Co - Cg;
-    float G  = Y + Cg;
-    float B  = Y - Co - Cg;
-    return max(vec3(0.0), vec3(R, G, B));
+    mediump float Y  = ycocg.x;
+    mediump float Co = ycocg.y;
+    mediump float Cg = ycocg.z;
+    mediump float R  = Y + Co - Cg;
+    mediump float G  = Y + Cg;
+    mediump float B  = Y - Co - Cg;
+    mediump vec3 res = max(vec3(0.0), vec3(R, G, B));
+    return vec3(res);
 }
 
 // ITU-R BT.2100 ICtCp color space transform for HDR10 and Wide Color Gamut (Rec.2020)
@@ -11360,14 +14497,16 @@ vec3 ICtCptoRGB(vec3 ictcp) {
     return max(vec3(0.0), rgb);
 }
 
+layout(constant_id = 0) const uint kEnableICtCp = 0u;
+
 vec3 ToClampSpace(vec3 rgb)  {
     if (pc.u_ColorSpace == 0u) return RGBtoYCoCg(rgb);
-    if (pc.u_ColorSpace == 2u) return RGBtoICtCp(rgb);
+    if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return RGBtoICtCp(rgb);
     return rgb;
 }
 vec3 FromClampSpace(vec3 c)  {
     if (pc.u_ColorSpace == 0u) return YCoCgtoRGB(c);
-    if (pc.u_ColorSpace == 2u) return ICtCptoRGB(c);
+    if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return ICtCptoRGB(c);
     return c;
 }
 
@@ -11379,6 +14518,13 @@ vec3 FromClampSpace(vec3 c)  {
 // sample 1 = (0.25, 0.25) top-left. Even frames shade pixels with (x&1)==(y&1); odd frames (grid shifted
 // by one full-resolution pixel in x) shade pixels with (x&1)!=(y&1).
 // =============================================================================
+// 10x10 quarter-resolution LDS tile cache covering one 16x16 full-res workgroup plus 1-texel apron.
+shared vec4 s_qColorDepth0[100];
+shared vec2 s_qVel[100];
+#ifndef CBR_SINGLE_SAMPLE
+shared vec4 s_qColorDepth1[100];
+#endif
+
 struct CbrSample {
     bool  isActive;  // a native sample exists for this pixel this frame
     ivec2 quarter;   // quarter-resolution texel (already clamped to the render target)
@@ -11412,6 +14558,16 @@ CbrSample MapPixelToSample(ivec2 p, uint frameParity) {
 }
 
 vec3 FetchColor(CbrSample s) {
+    ivec2 qOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    ivec2 qOff = s.quarter - qOrigin;
+    if (qOff.x >= 0 && qOff.x < 10 && qOff.y >= 0 && qOff.y < 10) {
+        uint idx = uint(qOff.y * 10 + qOff.x);
+#ifdef CBR_SINGLE_SAMPLE
+        return s_qColorDepth0[idx].rgb;
+#else
+        return (s.sampleIdx == 0) ? s_qColorDepth0[idx].rgb : s_qColorDepth1[idx].rgb;
+#endif
+    }
 #ifdef CBR_SINGLE_SAMPLE
     return texelFetch(u_QuarterColorMSAA, s.quarter, 0).rgb;
 #else
@@ -11420,6 +14576,16 @@ vec3 FetchColor(CbrSample s) {
 }
 
 float FetchDepth(CbrSample s) {
+    ivec2 qOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    ivec2 qOff = s.quarter - qOrigin;
+    if (qOff.x >= 0 && qOff.x < 10 && qOff.y >= 0 && qOff.y < 10) {
+        uint idx = uint(qOff.y * 10 + qOff.x);
+#ifdef CBR_SINGLE_SAMPLE
+        return s_qColorDepth0[idx].a;
+#else
+        return (s.sampleIdx == 0) ? s_qColorDepth0[idx].a : s_qColorDepth1[idx].a;
+#endif
+    }
 #ifdef CBR_SINGLE_SAMPLE
     return texelFetch(u_QuarterDepthMSAA, s.quarter, 0).r;
 #else
@@ -11434,9 +14600,10 @@ float LinearizeDepth(float d) {
     float n = pc.u_DepthNear;
     float f = pc.u_DepthFar;
     if (pc.u_DepthMode == 1u) {
+        if (f <= 0.0) return n / max(d, 1e-7);
         float denom = (n + d * (f - n));
         if (abs(denom) < 1e-7 || isnan(denom) || isinf(denom)) return uintBitsToFloat(0x7fc00000u);
-        return (f > 0.0) ? (n * f) / denom : n / max(d, 1e-7);
+        return (n * f) / denom;
     }
     float denom = (f - d * (f - n));
     if (abs(denom) < 1e-7 || isinf(denom) || isnan(denom)) return uintBitsToFloat(0x7fc00000u);
@@ -11455,8 +14622,30 @@ bool InBounds(ivec2 p, ivec2 size) {
 // Main Shader Execution
 // =============================================================================
 void main() {
+
     ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
     ivec2 targetSize = ivec2(pc.u_TargetResolution);
+
+    // Cooperative 10x10 quarter-res LDS preload must run BEFORE bounds-check return so partial edge
+    // workgroups (e.g. 1920x1080 bottom row) never diverge around barrier().
+    ivec2 qMax = max((targetSize >> 1) - ivec2(1), ivec2(0));
+    ivec2 qOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    uint tid = gl_LocalInvocationIndex;
+    if (tid < 100u) {
+        ivec2 qCoord = clamp(qOrigin + ivec2(int(tid % 10u), int(tid / 10u)), ivec2(0), qMax);
+#ifdef CBR_SINGLE_SAMPLE
+        s_qColorDepth0[tid] = vec4(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb,
+                                   texelFetch(u_QuarterDepthMSAA, qCoord, 0).r);
+#else
+        s_qColorDepth0[tid] = vec4(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb,
+                                   texelFetch(u_QuarterDepthMSAA, qCoord, 0).r);
+        s_qColorDepth1[tid] = vec4(texelFetch(u_QuarterColorMSAA, qCoord, 1).rgb,
+                                   texelFetch(u_QuarterDepthMSAA, qCoord, 1).r);
+#endif
+        s_qVel[tid] = texelFetch(u_Velocity, qCoord, 0).xy;
+    }
+    memoryBarrierShared();
+    barrier();
 
     // Bounds check
     if (pixelCoord.x >= targetSize.x || pixelCoord.y >= targetSize.y) {
@@ -11478,9 +14667,10 @@ void main() {
     float closestCardinalLin = 1e9;      // closest foreground depth (preserves alpha-to-coverage hair/moss)
 
     // The 4 cardinal neighbours of a reconstructed pixel are always natively shaded (mirrored at borders).
-    ivec2 cardinalCoord[4] = ivec2[](ivec2(0), ivec2(0), ivec2(0), ivec2(0));
-    float cardinalDepth[4] = float[](0.0, 0.0, 0.0, 0.0);
-    vec3  cardinalColor[4] = vec3[](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+    ivec2 cardinalCoord[4]  = ivec2[](ivec2(0), ivec2(0), ivec2(0), ivec2(0));
+    float cardinalDepth[4]  = float[](0.0, 0.0, 0.0, 0.0);
+    float cardinalLinear[4] = float[](1000.0, 1000.0, 1000.0, 1000.0);
+    vec3  cardinalColor[4]  = vec3[](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
 
     if (isCurrentSampleActive) {
         currentColor = FetchColor(self);
@@ -11514,6 +14704,7 @@ void main() {
             float raw = cardinalDepth[i];
             float lin = LinearizeDepth(raw);
             if (!isnan(raw) && !isinf(raw) && !isnan(lin) && !isinf(lin)) {
+                cardinalLinear[i] = lin;
                 sumRaw += raw;
                 sumLin += lin;
                 validCount += 1.0;
@@ -11524,6 +14715,11 @@ void main() {
             currentDepth = sumRaw / validCount;
             currentLinear = sumLin / validCount;
             closestCardinalLin = minCardLin;
+            for (int i = 0; i < 4; ++i) {
+                if (cardinalLinear[i] >= 999.0) {
+                    cardinalLinear[i] = currentLinear;
+                }
+            }
         } else {
             currentDepth = (pc.u_DepthMode == 1u) ? 0.0 : 1.0;
             currentLinear = 1000.0;
@@ -11566,7 +14762,10 @@ void main() {
 
     // Point-sample quarter-resolution velocity buffer (targetSize >> 1) with clamped coordinates (Item C-05)
     ivec2 velCoord = clamp(motionCoord >> 1, ivec2(0), max((targetSize >> 1) - ivec2(1), ivec2(0)));
-    vec2 velocity = texelFetch(u_Velocity, velCoord, 0).xy;
+    ivec2 velOff = velCoord - qOrigin;
+    vec2 velocity = (velOff.x >= 0 && velOff.x < 10 && velOff.y >= 0 && velOff.y < 10)
+        ? s_qVel[uint(velOff.y * 10 + velOff.x)]
+        : texelFetch(u_Velocity, velCoord, 0).xy;
     velocity = clamp(velocity, vec2(-0.5), vec2(0.5));
     // NaN/Inf velocity or UV must disocclude: ivec2(NaN) is UB and NaN comparisons are false.
     bool velocityBad = isinf(velocity.x) || isnan(velocity.x) || isinf(velocity.y) || isnan(velocity.y)
@@ -11619,7 +14818,11 @@ void main() {
         bool depthBad = isinf(currentLinear) || isnan(currentLinear) || isinf(prevLin) || isnan(prevLin);
         float deltaAvg = depthBad ? 10.0 : abs(currentLinear - prevLin) / max(currentLinear, 1e-5);
         float deltaClosest = depthBad ? 10.0 : abs(closestCardinalLin - prevLin) / max(closestCardinalLin, 1e-5);
-        depthDelta = isCurrentSampleActive ? deltaAvg : min(deltaAvg, deltaClosest);
+        float coplanarLin = (abs(cardinalLinear[0] - cardinalLinear[1]) < abs(cardinalLinear[2] - cardinalLinear[3]))
+            ? (0.5 * (cardinalLinear[0] + cardinalLinear[1]))
+            : (0.5 * (cardinalLinear[2] + cardinalLinear[3]));
+        float deltaCoplanar = depthBad ? 10.0 : abs(coplanarLin - prevLin) / max(coplanarLin, 1e-5);
+        depthDelta = isCurrentSampleActive ? deltaAvg : min(min(deltaAvg, deltaClosest), deltaCoplanar);
         float dynamicTolerance = pc.u_DepthTolerance * max(1.0, 1.0 + 0.0005 * currentLinear);
         if (depthDelta > dynamicTolerance) {
             isDisoccluded = true;
@@ -11706,9 +14909,10 @@ void main() {
 
     if (isCurrentSampleActive) {
         if (!isDisoccluded && historyColor.a > 0.0) {
-            // Blend with history for temporal stability (damp static pause / weapon-wheel shimmer with higher weight, Gotcha 15)
-            float effectiveWeight = isStatic ? max(pc.u_HistoryWeight, 0.96) : pc.u_HistoryWeight;
-            finalColor = mix(currentColor, historyColor.rgb, effectiveWeight);
+            // Sony / Khronos CHECKERBOARD.md: pass real natively shaded samples cleanly to output;
+            // apply only subtle static temporal stabilization so real pixels stay crisp.
+            float activeHistoryWeight = isStatic ? min(pc.u_HistoryWeight * 0.15, 0.15) : 0.0;
+            finalColor = mix(currentColor, historyColor.rgb, activeHistoryWeight);
         } else {
             finalColor = currentColor;
         }
@@ -11722,17 +14926,23 @@ void main() {
                 finalColor = cardinalColor[0];
                 spatialDepth = cardinalDepth[0];
             } else {
-                // Directional gradient weights: prefer interpolating along edge contours (Decima tangent resolve)
-                vec3 horizDiff = abs(cardinalColor[0] - cardinalColor[1]);
-                vec3 vertDiff  = abs(cardinalColor[2] - cardinalColor[3]);
-                float horizGrad = dot(horizDiff, vec3(0.299, 0.587, 0.114));
-                float vertGrad  = dot(vertDiff,  vec3(0.299, 0.587, 0.114));
-                float dirBias[4] = float[](
-                    1.0 / (1.0 + horizGrad * 8.0), // Left
-                    1.0 / (1.0 + horizGrad * 8.0), // Right
-                    1.0 / (1.0 + vertGrad  * 8.0), // Up
-                    1.0 / (1.0 + vertGrad  * 8.0)  // Down
-                );
+                // Sony / Decima contour-directed edge resolve: combine luminance gradient and linear-depth boundary proxy
+                mediump vec3 c0m = cardinalColor[0];
+                mediump vec3 c1m = cardinalColor[1];
+                mediump vec3 c2m = cardinalColor[2];
+                mediump vec3 c3m = cardinalColor[3];
+                mediump vec3 horizDiff = abs(c0m - c1m);
+                mediump vec3 vertDiff  = abs(c2m - c3m);
+                mediump vec3 kDirLuma  = vec3(0.299, 0.587, 0.114);
+                mediump float horizGrad = dot(horizDiff, kDirLuma);
+                mediump float vertGrad  = dot(vertDiff,  kDirLuma);
+                mediump float depthGradH = abs(cardinalLinear[0] - cardinalLinear[1]) / max(min(cardinalLinear[0], cardinalLinear[1]), 1e-5);
+                mediump float depthGradV = abs(cardinalLinear[2] - cardinalLinear[3]) / max(min(cardinalLinear[2], cardinalLinear[3]), 1e-5);
+                mediump float horizEdge = horizGrad + clamp(depthGradH, 0.0, 2.0);
+                mediump float vertEdge  = vertGrad  + clamp(depthGradV, 0.0, 2.0);
+                mediump float wH = 1.0 / (1.0 + horizEdge * horizEdge * 64.0);
+                mediump float wV = 1.0 / (1.0 + vertEdge  * vertEdge  * 64.0);
+                mediump float dirBias[4] = float[](wH, wH, wV, wV);
 
                 vec3 accumColor = vec3(0.0);
                 float accumDepth = 0.0;
@@ -11740,12 +14950,12 @@ void main() {
 
                 for (int i = 0; i < 4; ++i) {
                     vec3 sCol = cardinalColor[i];
-                    float sLin = LinearizeDepth(cardinalDepth[i]);
+                    float sLin = cardinalLinear[i];
 
                     // Relative linear-depth weighting: scale-invariant, independent of the depth convention
                     // Fast base-2 exponentiation: exp(-x) == exp2(-x * log2(e))
                     float depthWeight = exp2((-abs(currentLinear - sLin) / (max(currentLinear, 1e-5) * max(pc.u_DepthTolerance, 1e-4))) * 1.4426950408889634);
-                    float totalWeight = depthWeight * dirBias[i];
+                    float totalWeight = depthWeight * float(dirBias[i]);
 
                     accumColor += sCol * totalWeight;
                     accumDepth += cardinalDepth[i] * totalWeight;
@@ -11805,15 +15015,22 @@ void main() {
                 else rc3 = sc;
             }
         }
-        vec3 mn4 = min(min(rc0, rc1), min(rc2, rc3));
-        vec3 mx4 = max(max(rc0, rc1), max(rc2, rc3));
-        vec3 mn5 = min(mn4, finalColor);
-        vec3 mx5 = max(mx4, finalColor);
-        vec3 amp = sqrt(clamp(min(max(mn5, vec3(0.0)), max(mx5 - mn5, vec3(0.0))) / max(mx5, vec3(1e-5)), vec3(0.0), vec3(1.0)));
-        float w = max(-0.1875 * clamp(cam.u_SharpeningStrength, 0.0, 1.0) * min(amp.r, min(amp.g, amp.b)), -0.1875);
-        vec3 sharpened = max((finalColor + w * (rc0 + rc1 + rc2 + rc3)) / max(1.0 + 4.0 * w, 1e-4), vec3(0.0));
-        if (!any(isnan(sharpened)) && !any(isinf(sharpened))) {
-            finalColor = sharpened;
+        mediump vec3 r0 = rc0;
+        mediump vec3 r1 = rc1;
+        mediump vec3 r2 = rc2;
+        mediump vec3 r3 = rc3;
+        mediump vec3 fc = finalColor;
+        mediump vec3 mn4 = min(min(r0, r1), min(r2, r3));
+        mediump vec3 mx4 = max(max(r0, r1), max(r2, r3));
+        mediump vec3 mn5 = min(mn4, fc);
+        mediump vec3 mx5 = max(mx4, fc);
+        mediump vec3 amp = sqrt(clamp(min(max(mn5, vec3(0.0)), max(mx5 - mn5, vec3(0.0))) / max(mx5, vec3(1e-5)),
+                                      vec3(0.0), vec3(1.0)));
+        mediump float w = max(-0.1875 * clamp(cam.u_SharpeningStrength, 0.0, 1.0) * min(amp.r, min(amp.g, amp.b)), -0.1875);
+        mediump vec3 sharpened = max((fc + w * (r0 + r1 + r2 + r3)) / max(1.0 + 4.0 * w, 1e-4),
+                                     vec3(0.0));
+        if (!any(isnan(vec3(sharpened))) && !any(isinf(vec3(sharpened)))) {
+            finalColor = vec3(sharpened);
         }
     }
 
@@ -11836,7 +15053,11 @@ void main() {
         // Mode 4: Quarter-resolution raw color nearest-upsampled (Item M-03)
         // Shows the raw quarter-resolution texel without cardinal averaging
         ivec2 qCoord = clamp(pixelCoord >> 1, ivec2(0), max(ivec2(pc.u_TargetResolution * 0.5) - ivec2(1), ivec2(0)));
-        finalColor = texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb;
+        CbrSample dbg;
+        dbg.isActive = true;
+        dbg.quarter = qCoord;
+        dbg.sampleIdx = 0;
+        finalColor = FetchColor(dbg);
     } else if (pc.u_DebugView == 5u) {
         // Spatial baseline resolve: average of 4 cardinal samples for reconstructed pixels
         // (direct visual A/B baseline comparison against temporal CBR, matching reference Space toggle)
@@ -11847,8 +15068,18 @@ void main() {
 
     // Final defensive NaN/Inf sanitization before imageStore
     if (any(isnan(finalColor)) || any(isinf(finalColor))) {
-        vec3 fallback = isCurrentSampleActive ? currentColor : cardinalColor[0];
-        finalColor = any(isnan(fallback)) || any(isinf(fallback)) ? vec3(0.0) : fallback;
+        vec3 sanitized = vec3(0.0);
+        if (isCurrentSampleActive && !any(isnan(currentColor)) && !any(isinf(currentColor))) {
+            sanitized = currentColor;
+        } else {
+            for (int cIdx = 0; cIdx < 4; ++cIdx) {
+                if (!any(isnan(cardinalColor[cIdx])) && !any(isinf(cardinalColor[cIdx]))) {
+                    sanitized = cardinalColor[cIdx];
+                    break;
+                }
+            }
+        }
+        finalColor = sanitized;
     }
 
     // Write final reconstructed pixel to output storage image (alpha = 1.0 for valid history)
@@ -11983,14 +15214,16 @@ vec3 ICtCptoRGB(vec3 ictcp) {
     return max(vec3(0.0), rgb);
 }
 
+layout(constant_id = 0) const uint kEnableICtCp = 0u;
+
 vec3 ToClampSpace(vec3 rgb)  {
     if (pc.u_ColorSpace == 0u) return RGBtoYCoCg(rgb);
-    if (pc.u_ColorSpace == 2u) return RGBtoICtCp(rgb);
+    if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return RGBtoICtCp(rgb);
     return rgb;
 }
 vec3 FromClampSpace(vec3 c)  {
     if (pc.u_ColorSpace == 0u) return YCoCgtoRGB(c);
-    if (pc.u_ColorSpace == 2u) return ICtCptoRGB(c);
+    if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return ICtCptoRGB(c);
     return c;
 }
 
@@ -12045,9 +15278,10 @@ float LinearizeDepth(float d) {
     float n = pc.u_DepthNear;
     float f = pc.u_DepthFar;
     if (pc.u_DepthMode == 1u) {
+        if (f <= 0.0) return n / max(d, 1e-7);
         float denom = (n + d * (f - n));
         if (abs(denom) < 1e-7 || isnan(denom) || isinf(denom)) return uintBitsToFloat(0x7fc00000u);
-        return (f > 0.0) ? (n * f) / denom : n / max(d, 1e-7);
+        return (n * f) / denom;
     }
     float denom = (f - d * (f - n));
     if (abs(denom) < 1e-7 || isinf(denom) || isnan(denom)) return uintBitsToFloat(0x7fc00000u);
@@ -12089,6 +15323,7 @@ void ResolvePixel(
 
     ivec2 cardinalCoord[4] = ivec2[](ivec2(0), ivec2(0), ivec2(0), ivec2(0));
     float cardinalDepth[4] = float[](0.0, 0.0, 0.0, 0.0);
+    float cardinalLinear[4] = float[](1000.0, 1000.0, 1000.0, 1000.0);
     vec3  cardinalColor[4] = vec3[](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
     float closestCardinalLin = isCurrentSampleActive ? currentLinear : 1e9;
 
@@ -12119,6 +15354,7 @@ void ResolvePixel(
             float raw = cardinalDepth[i];
             float lin = LinearizeDepth(raw);
             if (!isnan(raw) && !isinf(raw) && !isnan(lin) && !isinf(lin)) {
+                cardinalLinear[i] = lin;
                 sumRaw += raw;
                 sumLin += lin;
                 validCount += 1.0;
@@ -12129,6 +15365,9 @@ void ResolvePixel(
             currentDepth = sumRaw / validCount;
             currentLinear = sumLin / validCount;
             closestCardinalLin = minCardLin;
+            for (int i = 0; i < 4; ++i) {
+                if (cardinalLinear[i] >= 999.0) cardinalLinear[i] = currentLinear;
+            }
         } else {
             currentDepth = (pc.u_DepthMode == 1u) ? 0.0 : 1.0;
             currentLinear = 1000.0;
@@ -12206,7 +15445,11 @@ void ResolvePixel(
         bool depthBad = isinf(currentLinear) || isnan(currentLinear) || isinf(prevLin) || isnan(prevLin);
         float deltaAvg = depthBad ? 10.0 : abs(currentLinear - prevLin) / max(currentLinear, 1e-5);
         float deltaClosest = depthBad ? 10.0 : abs(closestCardinalLin - prevLin) / max(closestCardinalLin, 1e-5);
-        depthDelta = isCurrentSampleActive ? deltaAvg : min(deltaAvg, deltaClosest);
+        float coplanarLin = (abs(cardinalLinear[0] - cardinalLinear[1]) < abs(cardinalLinear[2] - cardinalLinear[3]))
+            ? (0.5 * (cardinalLinear[0] + cardinalLinear[1]))
+            : (0.5 * (cardinalLinear[2] + cardinalLinear[3]));
+        float deltaCoplanar = depthBad ? 10.0 : abs(coplanarLin - prevLin) / max(coplanarLin, 1e-5);
+        depthDelta = isCurrentSampleActive ? deltaAvg : min(min(deltaAvg, deltaClosest), deltaCoplanar);
         float dynamicTolerance = pc.u_DepthTolerance * max(1.0, 1.0 + 0.0005 * currentLinear);
         if (depthDelta > dynamicTolerance) {
             isDisoccluded = true;
@@ -12274,8 +15517,8 @@ void ResolvePixel(
 
     if (isCurrentSampleActive) {
         if (!isDisoccluded && historyColor.a > 0.0) {
-            float effectiveWeight = isStatic ? max(pc.u_HistoryWeight, 0.96) : pc.u_HistoryWeight;
-            finalColor = mix(currentColor, historyColor.rgb, effectiveWeight);
+            float activeHistoryWeight = isStatic ? min(pc.u_HistoryWeight * 0.15, 0.15) : 0.0;
+            finalColor = mix(currentColor, historyColor.rgb, activeHistoryWeight);
         } else {
             finalColor = currentColor;
         }
@@ -12289,17 +15532,18 @@ void ResolvePixel(
                 finalColor = cardinalColor[0];
                 spatialDepth = cardinalDepth[0];
             } else {
-                // Directional gradient weights: prefer interpolating along edge contours (Decima tangent resolve)
+                // Sony / Decima contour-directed edge resolve: combine luminance gradient and linear-depth boundary proxy
                 vec3 horizDiff = abs(cardinalColor[0] - cardinalColor[1]);
                 vec3 vertDiff  = abs(cardinalColor[2] - cardinalColor[3]);
                 float horizGrad = dot(horizDiff, vec3(0.299, 0.587, 0.114));
                 float vertGrad  = dot(vertDiff,  vec3(0.299, 0.587, 0.114));
-                float dirBias[4] = float[](
-                    1.0 / (1.0 + horizGrad * 8.0), // Left
-                    1.0 / (1.0 + horizGrad * 8.0), // Right
-                    1.0 / (1.0 + vertGrad  * 8.0), // Up
-                    1.0 / (1.0 + vertGrad  * 8.0)  // Down
-                );
+                float depthGradH = abs(cardinalLinear[0] - cardinalLinear[1]) / max(min(cardinalLinear[0], cardinalLinear[1]), 1e-5);
+                float depthGradV = abs(cardinalLinear[2] - cardinalLinear[3]) / max(min(cardinalLinear[2], cardinalLinear[3]), 1e-5);
+                float horizEdge = horizGrad + clamp(depthGradH, 0.0, 2.0);
+                float vertEdge  = vertGrad  + clamp(depthGradV, 0.0, 2.0);
+                float wH = 1.0 / (1.0 + horizEdge * horizEdge * 64.0);
+                float wV = 1.0 / (1.0 + vertEdge  * vertEdge  * 64.0);
+                float dirBias[4] = float[](wH, wH, wV, wV);
 
                 vec3 accumColor = vec3(0.0);
                 float accumDepth = 0.0;
@@ -12307,7 +15551,7 @@ void ResolvePixel(
 
                 for (int i = 0; i < 4; ++i) {
                     vec3 sCol = cardinalColor[i];
-                    float sLin = LinearizeDepth(cardinalDepth[i]);
+                    float sLin = cardinalLinear[i];
                     float depthWeight = exp2((-abs(currentLinear - sLin) / (max(currentLinear, 1e-5) * max(pc.u_DepthTolerance, 1e-4))) * 1.4426950408889634);
                     float totalWeight = depthWeight * dirBias[i];
                     accumColor += sCol * totalWeight;
@@ -12391,15 +15635,29 @@ void ResolvePixel(
     } else if (pc.u_DebugView == 4u) {
         // Mode 4: Quarter-resolution raw color nearest-upsampled (Item M-03)
         ivec2 qCoord = clamp(pixelCoord >> 1, ivec2(0), max(ivec2(pc.u_TargetResolution * 0.5) - ivec2(1), ivec2(0)));
-        finalColor = texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb;
+        CbrSample dbg;
+        dbg.isActive = true;
+        dbg.quarter = qCoord;
+        dbg.sampleIdx = 0;
+        finalColor = FetchColor(dbg);
     } else if (pc.u_DebugView == 5u) {
         finalColor = isCurrentSampleActive ? currentColor : (cardinalColor[0] + cardinalColor[1] + cardinalColor[2] + cardinalColor[3]) * 0.25;
     }
 
     // Final defensive NaN/Inf sanitization before imageStore
     if (any(isnan(finalColor)) || any(isinf(finalColor))) {
-        vec3 fallback = isCurrentSampleActive ? currentColor : cardinalColor[0];
-        finalColor = any(isnan(fallback)) || any(isinf(fallback)) ? vec3(0.0) : fallback;
+        vec3 sanitized = vec3(0.0);
+        if (isCurrentSampleActive && !any(isnan(currentColor)) && !any(isinf(currentColor))) {
+            sanitized = currentColor;
+        } else {
+            for (int cIdx = 0; cIdx < 4; ++cIdx) {
+                if (!any(isnan(cardinalColor[cIdx])) && !any(isinf(cardinalColor[cIdx]))) {
+                    sanitized = cardinalColor[cIdx];
+                    break;
+                }
+            }
+        }
+        finalColor = sanitized;
     }
 
     imageStore(u_OutputImage, pixelCoord, vec4(finalColor, 1.0));
@@ -12477,6 +15735,379 @@ void main() {
 }
 ```
 
+<a id="shaderscbrguidedpresentcomp"></a>
+### `shaders/cbr_guided_present.comp`
+```glsl
+#version 450 core
+
+/**
+ * RDR2 Checkerboard Rendering Mod (CBR) - Stage 2 Guided Present Composite
+ * Architecture: Optimized for NVIDIA Pascal (GP104 / Wave32) & AMD Radeon Vega (GCN 5.0 / Wave64)
+ * Target: Vulkan SPIR-V (shares pipeline layout & descriptor set 0 with cbr_reconstruct.comp)
+ * Author & Co-Owner: Shreyas Pawar
+ */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// =============================================================================
+// Resource Bindings (ABI-compatible with m_pipelineLayout / m_presentDescriptorSets)
+// =============================================================================
+layout(set = 0, binding = 0) uniform sampler2D u_QuarterColorMSAA;
+layout(set = 0, binding = 1) uniform sampler2D u_QuarterDepthMSAA;
+layout(set = 0, binding = 2) uniform sampler2D u_HistoryColor; // Stage 1 reconstructed 1080p/4K HDR
+layout(set = 0, binding = 3) uniform sampler2D u_HistoryDepth;
+layout(set = 0, binding = 4) uniform sampler2D u_Velocity;     // Quarter-res graded SDR swapchain guide
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D u_OutputImage;
+layout(set = 0, binding = 6, r32f)    writeonly uniform image2D u_OutputDepth;
+
+layout(std140, set = 0, binding = 7) uniform CBRCameraData {
+    mat4  u_CurrViewProjInv;
+    mat4  u_PrevViewProj;
+    float u_SharpeningStrength;
+    uint  u_EnableCameraFallback;
+    uint  u_HasCameraMatrices;
+    uint  u_CameraReserved; // bit 0: active, bit 1: hasGuide, bit 2: encodeSrgb, bit 3: hasCbrHistory
+} cam;
+
+layout(push_constant) uniform CBRConstants {
+    vec2  u_TargetResolution;
+    vec2  u_InvTargetResolution;
+    uint  u_FrameIndex;
+    float u_DepthTolerance;
+    float u_HistoryWeight;
+    uint  u_DebugView;
+    uint  u_EnableColorClamping;
+    float u_MipLodBias;
+    uint  u_ColorSpace;
+    uint  u_EnableSpatialFallback;
+    vec2  u_JitterDelta;
+    uint  u_EnableMotionDilation;
+    float u_JitterCompensation;
+    int   u_ShiftDirection;
+    uint  u_DepthMode;
+    float u_DepthNear;
+    float u_DepthFar;
+} pc;
+
+// 12x12 quarter-res apron covering the 18x18 full-res RCAS tile:
+//   .rgb = perceptual sRGB guide (or tonemapped quarter HDR when !hasGuide)
+//   .a   = perceptual 1x HDR luma (used when !hasCbrHistory)
+shared vec4 s_easuTile[144];
+// 18x18 full-res sRGB tile with 1-texel apron for seam-free 5-tap RCAS across 16x16 workgroups
+shared vec4 s_rcasTile[324];
+
+vec3 SrgbFastToLinear(vec3 c) {
+    vec3 s = max(c, vec3(0.0));
+    vec3 lo = s / 12.92;
+    vec3 hi = s * (s * (s * 0.305306011 + 0.682171111) + 0.012522878);
+    return mix(lo, hi, greaterThan(s, vec3(0.04045)));
+}
+
+vec3 LinearToSrgbFast(vec3 c) {
+    vec3 s = clamp(c, vec3(0.0), vec3(1.0));
+    vec3 lo = s * 12.92;
+    vec3 s1 = sqrt(s);
+    vec3 s2 = sqrt(s1);
+    vec3 s3 = sqrt(s2);
+    vec3 hi = clamp(0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3, vec3(0.0), vec3(1.0));
+    return mix(lo, hi, greaterThan(s, vec3(0.0031308)));
+}
+
+vec3 FilmicLuminanceToneMap(vec3 hdr) {
+    const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
+    vec3 scaled = max(hdr, vec3(0.0));
+    float lum = max(dot(scaled, kLuma), 1e-5);
+    float mappedLum = clamp((lum * (2.51 * lum + 0.03)) / (lum * (2.43 * lum + 0.59) + 0.14), 0.0, 1.0);
+    vec3 mapped = scaled * (mappedLum / lum);
+    float peak = max(mapped.r, max(mapped.g, mapped.b));
+    if (peak > 1.0) {
+        mapped = mix(vec3(mappedLum), mapped / peak, 1.0 / peak);
+    }
+    return clamp(mapped, vec3(0.0), vec3(1.0));
+}
+
+float EasuLuma(vec3 c) {
+    return c.g * 0.5 + (c.r + c.b) * 0.25;
+}
+
+void EasuAccumSet(inout vec2 dir, inout float len, float w,
+                  float lC, float lL, float lR, float lT, float lB) {
+    float dX = lR - lL;
+    float dcX = max(abs(lR - lC), abs(lC - lL));
+    dir.x += dX * w;
+    float lenX = (dcX > 1e-5) ? clamp(abs(dX) / dcX, 0.0, 1.0) : 0.0;
+    lenX *= lenX;
+    len += lenX * lenX * w;
+
+    float dY = lB - lT;
+    float dcY = max(abs(lB - lC), abs(lC - lT));
+    dir.y += dY * w;
+    float lenY = (dcY > 1e-5) ? clamp(abs(dY) / dcY, 0.0, 1.0) : 0.0;
+    lenY *= lenY;
+    len += lenY * lenY * w;
+}
+
+void EasuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 scale, float lob, float clp, vec3 c) {
+    vec2 v = vec2(dot(off, dir), dot(off, vec2(-dir.y, dir.x))) * scale;
+    float d2 = min(dot(v, v), clp);
+    float wB = (2.0 / 5.0) * d2 - 1.0;
+    float wA = lob * d2 - 1.0;
+    float w = ((25.0 / 16.0) * wB * wB - (25.0 / 16.0 - 1.0)) * (wA * wA);
+    aC += c * w;
+    aW += w;
+}
+
+vec3 EasuFilter12(vec3 b, vec3 c, vec3 e, vec3 f, vec3 g, vec3 h,
+                  vec3 i, vec3 j, vec3 k, vec3 l, vec3 n, vec3 o, vec2 fxy) {
+    float lB = EasuLuma(b), lC = EasuLuma(c);
+    float lE = EasuLuma(e), lF = EasuLuma(f), lG = EasuLuma(g), lH = EasuLuma(h);
+    float lI = EasuLuma(i), lJ = EasuLuma(j), lK = EasuLuma(k), lL = EasuLuma(l);
+    float lN = EasuLuma(n), lO = EasuLuma(o);
+
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    EasuAccumSet(dir, len, (1.0 - fxy.x) * (1.0 - fxy.y), lF, lE, lG, lB, lJ);
+    EasuAccumSet(dir, len, fxy.x * (1.0 - fxy.y),         lG, lF, lH, lC, lK);
+    EasuAccumSet(dir, len, (1.0 - fxy.x) * fxy.y,         lJ, lI, lK, lF, lN);
+    EasuAccumSet(dir, len, fxy.x * fxy.y,                 lK, lJ, lL, lG, lO);
+
+    float dir2 = dot(dir, dir);
+    bool zro = dir2 < 1e-7;
+    dir = zro ? vec2(1.0, 0.0) : (dir * inversesqrt(dir2));
+    len = zro ? 0.0 : clamp(len * 0.5, 0.0, 1.0);
+    len *= len;
+    float stretch = 1.0 / max(abs(dir.x), abs(dir.y));
+    vec2 scale = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = mix(0.35, 0.50, len);
+    float clp = 1.0 / lob;
+
+    vec3 aC = vec3(0.0);
+    float aW = 0.0;
+    EasuTap(aC, aW, vec2( 0.0, -1.0) - fxy, dir, scale, lob, clp, b);
+    EasuTap(aC, aW, vec2( 1.0, -1.0) - fxy, dir, scale, lob, clp, c);
+    EasuTap(aC, aW, vec2(-1.0,  0.0) - fxy, dir, scale, lob, clp, e);
+    EasuTap(aC, aW, vec2( 0.0,  0.0) - fxy, dir, scale, lob, clp, f);
+    EasuTap(aC, aW, vec2( 1.0,  0.0) - fxy, dir, scale, lob, clp, g);
+    EasuTap(aC, aW, vec2( 2.0,  0.0) - fxy, dir, scale, lob, clp, h);
+    EasuTap(aC, aW, vec2(-1.0,  1.0) - fxy, dir, scale, lob, clp, i);
+    EasuTap(aC, aW, vec2( 0.0,  1.0) - fxy, dir, scale, lob, clp, j);
+    EasuTap(aC, aW, vec2( 1.0,  1.0) - fxy, dir, scale, lob, clp, k);
+    EasuTap(aC, aW, vec2( 2.0,  1.0) - fxy, dir, scale, lob, clp, l);
+    EasuTap(aC, aW, vec2( 0.0,  2.0) - fxy, dir, scale, lob, clp, n);
+    EasuTap(aC, aW, vec2( 1.0,  2.0) - fxy, dir, scale, lob, clp, o);
+
+    vec3 min4 = min(min(f, g), min(j, k));
+    vec3 max4 = max(max(f, g), max(j, k));
+    return clamp(aC / max(aW, 1e-4), min4, max4);
+}
+
+void main() {
+    ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 targetSize = ivec2(pc.u_TargetResolution);
+    bool oob = (pixelCoord.x >= targetSize.x || pixelCoord.y >= targetSize.y);
+
+    bool hasGuide      = (cam.u_CameraReserved & 2u) != 0u;
+    bool encodeSrgb    = (cam.u_CameraReserved & 4u) != 0u;
+    bool hasCbrHistory = (cam.u_CameraReserved & 8u) != 0u;
+
+    ivec2 qMax = max((targetSize >> 1) - ivec2(1), ivec2(0));
+
+    // DebugView passthrough (uniform across all threads — safe before barrier()):
+    //   1..5: Stage 1 debug views (mask, disocclusion, motion, quarter raw, spatial baseline)
+    //   6:    Raw Stage 1 full-res HDR via simple Filmic tonemap (no Stage 2 guide composite)
+    if (pc.u_DebugView != 0u && hasCbrHistory) {
+        if (!oob) {
+            vec3 dbg = max(texelFetch(u_HistoryColor, pixelCoord, 0).rgb, vec3(0.0));
+            if (any(isnan(dbg)) || any(isinf(dbg))) {
+                dbg = vec3(0.0);
+            }
+            vec3 dbgLdr = (pc.u_DebugView == 4u || pc.u_DebugView == 6u)
+                              ? FilmicLuminanceToneMap(dbg * 1.15)
+                              : clamp(dbg, vec3(0.0), vec3(1.0));
+            vec3 outDbg = encodeSrgb ? LinearToSrgbFast(dbgLdr) : dbgLdr;
+            imageStore(u_OutputImage, pixelCoord, vec4(outDbg, 1.0));
+        }
+        return;
+    }
+    if (pc.u_DebugView == 4u || pc.u_DebugView == 6u) {
+        if (!oob) {
+            ivec2 qCoord = clamp(pixelCoord >> 1, ivec2(0), qMax);
+            vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
+            if (any(isnan(hdr)) || any(isinf(hdr))) {
+                hdr = vec3(0.0);
+            }
+            vec3 mapped = FilmicLuminanceToneMap(hdr * 1.15);
+            vec3 outDbg = encodeSrgb ? LinearToSrgbFast(mapped) : mapped;
+            imageStore(u_OutputImage, pixelCoord, vec4(outDbg, 1.0));
+        }
+        return;
+    }
+
+    // 1. Cooperative 12x12 quarter-res tile preload covering the 18x18 full-res RCAS tile
+    ivec2 qEasuOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
+    uint tid = gl_LocalInvocationIndex;
+    if (tid < 144u) {
+        ivec2 qCoord = clamp(qEasuOrigin + ivec2(int(tid % 12u), int(tid / 12u)), ivec2(0), qMax);
+        if (hasGuide) {
+            vec3 gRaw = max(texelFetch(u_Velocity, qCoord, 0).rgb, vec3(0.0));
+            if (any(isnan(gRaw)) || any(isinf(gRaw))) gRaw = vec3(0.0);
+            gRaw = clamp(gRaw, vec3(0.0), vec3(1.0));
+            vec3 gSrgb = encodeSrgb ? gRaw : LinearToSrgbFast(gRaw);
+            float lumH = 0.0;
+            if (!hasCbrHistory) {
+                vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
+                if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
+                float yH = max(dot(hdr, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+                lumH = sqrt(clamp(yH / (1.0 + yH), 0.0, 1.0));
+            }
+            s_easuTile[tid] = vec4(gSrgb, lumH);
+        } else {
+            vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
+            if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
+            s_easuTile[tid] = vec4(LinearToSrgbFast(FilmicLuminanceToneMap(hdr * 1.15)), 0.0);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    // 2. Populate 18x18 RCAS tile (256 threads fill 324 slots: 256 + 68)
+    const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
+    ivec2 rcasOrigin = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(1);
+    ivec2 maxP = max(targetSize - ivec2(1), ivec2(0));
+    vec2 minUv = 0.5 * pc.u_InvTargetResolution;
+    vec2 maxUv = vec2(1.0) - minUv;
+    vec2 dUv = pc.u_InvTargetResolution * 0.65;
+
+    for (uint k = tid; k < 324u; k += 256u) {
+        ivec2 local = ivec2(int(k % 18u), int(k / 18u));
+        ivec2 p = clamp(rcasOrigin + local, ivec2(0), maxP);
+
+        vec2 pp = (vec2(p) + 0.5) * 0.5 - 0.5;
+        vec2 fpF = floor(pp);
+        vec2 fxy = pp - fpF;
+        ivec2 baseOff = ivec2(fpF) - qEasuOrigin;
+        int i0 = clamp(baseOff.y, 1, 9) * 12 + clamp(baseOff.x, 1, 9);
+
+        vec3 b = s_easuTile[uint(i0 - 12)].rgb;
+        vec3 c = s_easuTile[uint(i0 - 11)].rgb;
+        vec3 e = s_easuTile[uint(i0 -  1)].rgb;
+        vec3 f = s_easuTile[uint(i0     )].rgb;
+        vec3 g = s_easuTile[uint(i0 +  1)].rgb;
+        vec3 h = s_easuTile[uint(i0 +  2)].rgb;
+        vec3 i = s_easuTile[uint(i0 + 11)].rgb;
+        vec3 j = s_easuTile[uint(i0 + 12)].rgb;
+        vec3 k1 = s_easuTile[uint(i0 + 13)].rgb;
+        vec3 l = s_easuTile[uint(i0 + 14)].rgb;
+        vec3 n = s_easuTile[uint(i0 + 24)].rgb;
+        vec3 o = s_easuTile[uint(i0 + 25)].rgb;
+
+        vec3 easuSrgb = clamp(EasuFilter12(b, c, e, f, g, h, i, j, k1, l, n, o, fxy), vec3(0.0), vec3(1.0));
+        vec3 tileSrgb = easuSrgb;
+
+        if (hasGuide) {
+            if (hasCbrHistory) {
+                // Full-res Stage 1 HDR (1080p/4K) fused onto graded 540p guide via bandwidth-matched
+                // HDR-to-SDR luminance ratio + high-frequency chroma delta (eliminates 540p blur & Laplacian halos).
+                vec3 hC = max(texelFetch(u_HistoryColor, p, 0).rgb, vec3(0.0));
+                if (!any(isnan(hC)) && !any(isinf(hC))) {
+                    vec2 pUv = (vec2(p) + 0.5) * pc.u_InvTargetResolution;
+                    vec3 hLow = 0.25 * (
+                        max(textureLod(u_HistoryColor, clamp(pUv + vec2(-dUv.x, -dUv.y), minUv, maxUv), 0.0).rgb, vec3(0.0)) +
+                        max(textureLod(u_HistoryColor, clamp(pUv + vec2( dUv.x, -dUv.y), minUv, maxUv), 0.0).rgb, vec3(0.0)) +
+                        max(textureLod(u_HistoryColor, clamp(pUv + vec2(-dUv.x,  dUv.y), minUv, maxUv), 0.0).rgb, vec3(0.0)) +
+                        max(textureLod(u_HistoryColor, clamp(pUv + vec2( dUv.x,  dUv.y), minUv, maxUv), 0.0).rgb, vec3(0.0))
+                    );
+                    if (!any(isnan(hLow)) && !any(isinf(hLow))) {
+                        vec3 toneH = sqrt(clamp(hC   / (vec3(1.0) + hC),   vec3(0.0), vec3(1.0)));
+                        vec3 toneL = sqrt(clamp(hLow / (vec3(1.0) + hLow), vec3(0.0), vec3(1.0)));
+                        float lumH = dot(toneH, kLuma);
+                        float lumL = dot(toneL, kLuma);
+                        float curL = max(dot(easuSrgb, kLuma), 1e-4);
+
+                        float rawRatio = clamp(lumH / max(lumL, 0.015), 0.45, 2.25);
+                        float veilMismatch = max(curL - lumL, 0.0);
+                        float veilWeight = 1.0 - 0.55 * smoothstep(0.22, 0.58, veilMismatch);
+                        float highlightKnee = 1.0 - 0.45 * smoothstep(0.75, 0.98, curL);
+                        float ratio = 1.0 + (rawRatio - 1.0) * veilWeight * mix(0.65, 1.0, highlightKnee);
+
+                        float guidedL = clamp(curL * ratio, 0.0, 1.0);
+                        vec3 chromaDelta = (toneH - vec3(lumH)) - (toneL - vec3(lumL));
+                        float chromaFade = 0.55 * veilWeight * smoothstep(0.01, 0.08, curL);
+                        vec3 guidedSrgb = easuSrgb * (guidedL / curL) + chromaDelta * chromaFade;
+                        guidedSrgb = max(guidedSrgb, vec3(0.0));
+                        float adjL = max(dot(guidedSrgb, kLuma), 1e-4);
+                        guidedSrgb *= guidedL / adjL;
+                        tileSrgb = clamp(guidedSrgb, vec3(0.0), vec3(1.0));
+                    }
+                }
+            } else {
+                // 1x spatial mode without Stage 1 CBR history: quarter-res HDR Laplacian detail guidance
+                float hB = s_easuTile[uint(i0 - 12)].a;
+                float hC = s_easuTile[uint(i0 - 11)].a;
+                float hE = s_easuTile[uint(i0 -  1)].a;
+                float hF = s_easuTile[uint(i0     )].a;
+                float hG = s_easuTile[uint(i0 +  1)].a;
+                float hH = s_easuTile[uint(i0 +  2)].a;
+                float hI = s_easuTile[uint(i0 + 11)].a;
+                float hJ = s_easuTile[uint(i0 + 12)].a;
+                float hK = s_easuTile[uint(i0 + 13)].a;
+                float hL = s_easuTile[uint(i0 + 14)].a;
+                float hN = s_easuTile[uint(i0 + 24)].a;
+                float hO = s_easuTile[uint(i0 + 25)].a;
+                float lapF = hF - 0.25 * (hB + hE + hG + hJ);
+                float lapG = hG - 0.25 * (hC + hF + hH + hK);
+                float lapJ = hJ - 0.25 * (hF + hI + hK + hN);
+                float lapK = hK - 0.25 * (hG + hJ + hL + hO);
+                float gLumRange = dot(max(max(f, g), max(j, k1)) - min(min(f, g), min(j, k1)), kLuma);
+                float fogMismatch = max(dot(f, kLuma) - hF, 0.0);
+                float fogGate = (1.0 - smoothstep(0.18, 0.42, fogMismatch)) * smoothstep(0.004, 0.035, gLumRange + 0.012);
+                float detail = clamp(mix(mix(lapF, lapG, fxy.x), mix(lapJ, lapK, fxy.x), fxy.y) * 1.35 * fogGate, -0.15, 0.15);
+                float curL = max(dot(easuSrgb, kLuma), 1e-4);
+                float scaleL = clamp((curL + detail) / curL, 0.55, 1.75);
+                float shadowMix = 0.12 * (1.0 - smoothstep(0.02, 0.16, curL));
+                tileSrgb = clamp(mix(easuSrgb * scaleL, easuSrgb + vec3(detail), shadowMix), vec3(0.0), vec3(1.0));
+            }
+        }
+        s_rcasTile[k] = vec4(tileSrgb, 1.0);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (oob) {
+        return;
+    }
+
+    // 3. Seam-free 5-tap display-space RCAS using the 1-texel apron inside s_rcasTile[18x18]
+    int lx = int(gl_LocalInvocationID.x) + 1;
+    int ly = int(gl_LocalInvocationID.y) + 1;
+    mediump vec3 outSrgb = s_rcasTile[uint(ly * 18 + lx)].rgb;
+    if (cam.u_SharpeningStrength > 0.0 && pc.u_DebugView == 0u) {
+        mediump vec3 rn = s_rcasTile[uint((ly - 1) * 18 + lx)].rgb;
+        mediump vec3 rs = s_rcasTile[uint((ly + 1) * 18 + lx)].rgb;
+        mediump vec3 rw = s_rcasTile[uint(ly * 18 + (lx - 1))].rgb;
+        mediump vec3 re = s_rcasTile[uint(ly * 18 + (lx + 1))].rgb;
+        mediump vec3 mn4 = min(min(rn, rs), min(rw, re));
+        mediump vec3 mx4 = max(max(rn, rs), max(rw, re));
+        mediump vec3 mn5 = min(mn4, outSrgb);
+        mediump vec3 mx5 = max(mx4, outSrgb);
+        mediump vec3 headroom = min(max(mn5, vec3(0.0)), max(vec3(1.0) - mx5, vec3(0.0)));
+        mediump vec3 amp = sqrt(clamp(min(headroom, max(mx5 - mn5, vec3(0.0))) / max(mx5, vec3(1e-5)),
+                                      vec3(0.0), vec3(1.0)));
+        mediump float w = max(-0.1875 * clamp(cam.u_SharpeningStrength, 0.0, 1.0) * min(amp.r, min(amp.g, amp.b)), -0.1875);
+        mediump vec3 sharp = clamp((outSrgb + w * (rn + rs + rw + re)) / max(1.0 + 4.0 * w, 1e-4), vec3(0.0), vec3(1.0));
+        if (!any(isnan(vec3(sharp))) && !any(isinf(vec3(sharp)))) {
+            outSrgb = sharp;
+        }
+    }
+
+    vec3 outCol = encodeSrgb ? outSrgb : SrgbFastToLinear(outSrgb);
+    if (any(isnan(outCol)) || any(isinf(outCol))) {
+        outCol = vec3(0.0);
+    }
+    imageStore(u_OutputImage, pixelCoord, vec4(outCol, 1.0));
+}
+```
+
 <a id="shaderscbrreconstructhlsl"></a>
 ### `shaders/cbr_reconstruct.hlsl`
 ```hlsl
@@ -12532,8 +16163,8 @@ cbuffer CBRConstants : register(b0)
     uint   g_ColorSpace;             // 0 = YCoCg clamp, 1 = RGB clamp, 2 = ICtCp clamp (HDR10/BT.2100)
     uint   g_EnableSpatialFallback;  // 1 = cross-bilateral fallback, 0 = raw current sample
     float2 g_JitterDelta;            // subpixel projection jitter delta (jc - jp)
-        uint   g_EnableMotionDilation;  // 1 = closest-depth motion dilation over the active 3x3 neighbours
-    float  g_JitterCompensation;    // multiplier on g_JitterDelta (default 0: whole-pixel jitter is absorbed by the mapping)
+    uint   g_EnableMotionDilation;   // 1 = closest-depth motion dilation over the active 3x3 neighbours
+    float  g_JitterCompensation;     // multiplier on g_JitterDelta (default 0: whole-pixel jitter is absorbed by the mapping)
     int    g_ShiftDirection;        // odd-frame sampling-grid shift: +1 / -1 (include/cbr/checkerboard_mapping.h)
     uint   g_DepthMode;             // 0 = Standard (0 near .. 1 far), 1 = Reversed (1 near .. 0 far)
     float  g_DepthNear;             // camera near plane
@@ -12684,9 +16315,10 @@ float LinearizeDepth(float d) {
         float n = g_DepthNear;
         float f = g_DepthFar;
         if (g_DepthMode == 1u) {
+            if (f <= 0.0f) return n / max(d, 1e-7f);
             float denom = (n + d * (f - n));
             if (abs(denom) < 1e-7f || isnan(denom) || isinf(denom)) return asfloat(0x7fc00000u);
-            return (f > 0.0f) ? (n * f) / denom : n / max(d, 1e-7f);
+            return (n * f) / denom;
         }
         float denom = (f - d * (f - n));
         if (abs(denom) < 1e-7f || isinf(denom) || isnan(denom)) return asfloat(0x7fc00000u);
@@ -12733,6 +16365,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
     // The 4 cardinal neighbours of a reconstructed pixel are always natively shaded (mirrored at borders).
     int2 cardinalCoord[4] = { int2(0, 0), int2(0, 0), int2(0, 0), int2(0, 0) };
     float cardinalDepth[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float cardinalLinear[4] = { 1000.0f, 1000.0f, 1000.0f, 1000.0f };
     float3 cardinalColor[4] = { float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f) };
 
     if (isCurrentSampleActive) {
@@ -12767,6 +16400,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
             float raw = cardinalDepth[i];
             float lin = LinearizeDepth(raw);
             if (!isnan(raw) && !isinf(raw) && !isnan(lin) && !isinf(lin)) {
+                cardinalLinear[i] = lin;
                 sumRaw += raw;
                 sumLin += lin;
                 validCount += 1.0f;
@@ -12777,6 +16411,9 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
             currentDepth = sumRaw / validCount;
             currentLinear = sumLin / validCount;
             closestCardinalLin = minCardLin;
+            for (int i = 0; i < 4; ++i) {
+                if (cardinalLinear[i] >= 999.0f) cardinalLinear[i] = currentLinear;
+            }
         } else {
             currentDepth = (g_DepthMode == 1u) ? 0.0f : 1.0f;
             currentLinear = 1000.0f;
@@ -12870,7 +16507,11 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         bool depthBad = isinf(currentLinear) || isnan(currentLinear) || isinf(prevLin) || isnan(prevLin);
         float deltaAvg = depthBad ? 10.0f : abs(currentLinear - prevLin) / max(currentLinear, 1e-5f);
         float deltaClosest = depthBad ? 10.0f : abs(closestCardinalLin - prevLin) / max(closestCardinalLin, 1e-5f);
-        depthDelta = isCurrentSampleActive ? deltaAvg : min(deltaAvg, deltaClosest);
+        float coplanarLin = (abs(cardinalLinear[0] - cardinalLinear[1]) < abs(cardinalLinear[2] - cardinalLinear[3]))
+            ? (0.5f * (cardinalLinear[0] + cardinalLinear[1]))
+            : (0.5f * (cardinalLinear[2] + cardinalLinear[3]));
+        float deltaCoplanar = depthBad ? 10.0f : abs(coplanarLin - prevLin) / max(coplanarLin, 1e-5f);
+        depthDelta = isCurrentSampleActive ? deltaAvg : min(min(deltaAvg, deltaClosest), deltaCoplanar);
         float dynamicTolerance = g_DepthTolerance * max(1.0f, 1.0f + 0.0005f * currentLinear);
         if (depthDelta > dynamicTolerance) {
             isDisoccluded = true;
@@ -12957,9 +16598,10 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
 
     if (isCurrentSampleActive) {
         if (!isDisoccluded && historyColor.a > 0.0f) {
-            // Blend with history for temporal stability (damp static pause / weapon-wheel shimmer with higher weight, Gotcha 15)
-            float effectiveWeight = isStatic ? max(g_HistoryWeight, 0.96f) : g_HistoryWeight;
-            finalColor = lerp(currentColor, historyColor.rgb, effectiveWeight);
+            // Sony / Khronos CHECKERBOARD.md: pass real natively shaded samples cleanly to output;
+            // apply only subtle static temporal stabilization so real pixels stay crisp.
+            float activeHistoryWeight = isStatic ? min(g_HistoryWeight * 0.15f, 0.15f) : 0.0f;
+            finalColor = lerp(currentColor, historyColor.rgb, activeHistoryWeight);
         } else {
             finalColor = currentColor;
         }
@@ -12973,17 +16615,18 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
                 finalColor = cardinalColor[0];
                 spatialDepth = cardinalDepth[0];
             } else {
-                // Directional gradient weights: prefer interpolating along edge contours (Decima tangent resolve)
+                // Sony / Decima contour-directed edge resolve: combine luminance gradient and linear-depth boundary proxy
                 float3 horizDiff = abs(cardinalColor[0] - cardinalColor[1]);
                 float3 vertDiff  = abs(cardinalColor[2] - cardinalColor[3]);
                 float horizGrad = dot(horizDiff, float3(0.299f, 0.587f, 0.114f));
                 float vertGrad  = dot(vertDiff,  float3(0.299f, 0.587f, 0.114f));
-                float dirBias[4] = {
-                    1.0f / (1.0f + horizGrad * 8.0f), // Left
-                    1.0f / (1.0f + horizGrad * 8.0f), // Right
-                    1.0f / (1.0f + vertGrad  * 8.0f), // Up
-                    1.0f / (1.0f + vertGrad  * 8.0f)  // Down
-                };
+                float depthGradH = abs(cardinalLinear[0] - cardinalLinear[1]) / max(min(cardinalLinear[0], cardinalLinear[1]), 1e-5f);
+                float depthGradV = abs(cardinalLinear[2] - cardinalLinear[3]) / max(min(cardinalLinear[2], cardinalLinear[3]), 1e-5f);
+                float horizEdge = horizGrad + clamp(depthGradH, 0.0f, 2.0f);
+                float vertEdge  = vertGrad  + clamp(depthGradV, 0.0f, 2.0f);
+                float wH = 1.0f / (1.0f + horizEdge * horizEdge * 64.0f);
+                float wV = 1.0f / (1.0f + vertEdge  * vertEdge  * 64.0f);
+                float dirBias[4] = { wH, wH, wV, wV };
 
                 float3 accumColor = float3(0.0f, 0.0f, 0.0f);
                 float accumDepth = 0.0f;
@@ -12991,7 +16634,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
 
                 for (int i = 0; i < 4; ++i) {
                     float3 sCol = cardinalColor[i];
-                    float sLin = LinearizeDepth(cardinalDepth[i]);
+                    float sLin = cardinalLinear[i];
 
                     // Relative linear-depth weighting: scale-invariant, independent of the depth convention
                     // Fast base-2 exponentiation: exp(-x) == exp2(-x * log2(e))
@@ -13089,7 +16732,11 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         // Shows the raw quarter-resolution texel without cardinal averaging
         int2 qMax = max(int2(g_TargetResolution * 0.5f) - int2(1, 1), int2(0, 0));
         int2 qCoord = clamp(pixelCoord >> 1, int2(0, 0), qMax);
-        finalColor = g_QuarterColorMSAA.Load(qCoord, 0).rgb;
+        CbrSample dbg;
+        dbg.isActive = true;
+        dbg.quarter = qCoord;
+        dbg.sampleIdx = 0;
+        finalColor = FetchColor(dbg);
     } else if (g_DebugView == 5u) {
         // Spatial baseline resolve: average of 4 cardinal samples for reconstructed pixels
         // (direct visual A/B baseline comparison against temporal CBR, matching reference Space toggle)
@@ -13100,8 +16747,18 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
 
     // Final defensive NaN/Inf sanitization before UAV store
     if (any(isnan(finalColor)) || any(isinf(finalColor))) {
-        float3 fallback = isCurrentSampleActive ? currentColor : cardinalColor[0];
-        finalColor = any(isnan(fallback)) || any(isinf(fallback)) ? float3(0.0f, 0.0f, 0.0f) : fallback;
+        float3 sanitized = float3(0.0f, 0.0f, 0.0f);
+        if (isCurrentSampleActive && !any(isnan(currentColor)) && !any(isinf(currentColor))) {
+            sanitized = currentColor;
+        } else {
+            for (int cIdx = 0; cIdx < 4; ++cIdx) {
+                if (!any(isnan(cardinalColor[cIdx])) && !any(isinf(cardinalColor[cIdx]))) {
+                    sanitized = cardinalColor[cIdx];
+                    break;
+                }
+            }
+        }
+        finalColor = sanitized;
     }
 
     // Write final reconstructed pixel to output storage image (alpha = 1.0 for valid history)
@@ -13291,7 +16948,7 @@ static void TestConfigHardening(const fs::path& dir) {
     CHECK(c.depthTolerance == 1.0f);
     CHECK(c.mipLodBias == -1.0f);
     CHECK(c.jitterPattern == JitterPattern::Checkerboard);
-    CHECK(c.debugView == 5);
+    CHECK(c.debugView == 6);
     CHECK(!c.enableMotionDilation);
     CHECK(c.jitterCompensation == -1.0f);
     CHECK(c.jitterDirection == -1);
@@ -13344,6 +17001,28 @@ static void TestConfigHardening(const fs::path& dir) {
     });
 }
 
+static void TestConfigClampWarnings(const fs::path& dir) {
+    // Section 6 #6 / M-01: Numeric out-of-range clamping must emit explicit log warnings
+    const fs::path clampIni = dir / "clamp_warn.ini";
+    const fs::path clampLog = dir / "clamp_warn.log";
+    WriteFile(clampIni,
+        "[General]\nTargetWidth = 100\n"
+        "[Reconstruction]\nDepthTolerance = -5\nHistoryWeight = 999\n");
+    Logger::Get().SetMinLevel(LogLevel::Warning);
+    Logger::Get().Initialize(clampLog);
+    CHECK(ConfigManager::Get().Load(clampIni));
+    Logger::Get().Shutdown();
+    const auto& clamped = ConfigManager::Get().GetConfig();
+    CHECK(clamped.targetWidth == 720);
+    CHECK(std::fabs(clamped.depthTolerance - 0.0001f) < 1e-6f);
+    CHECK(clamped.historyWeight == 1.0f);
+    const std::string logText = ReadFile(clampLog);
+    CHECK(logText.find("Clamped TargetWidth") != std::string::npos);
+    CHECK(logText.find("Clamped DepthTolerance") != std::string::npos);
+    CHECK(logText.find("Clamped HistoryWeight") != std::string::npos);
+    ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
+}
+
 static void TestConfigMissingFileAndRoundTrip(const fs::path& dir) {
     CHECK(!ConfigManager::Get().Load(dir / "does_not_exist.ini"));
 
@@ -13367,6 +17046,19 @@ static void TestConfigMissingFileAndRoundTrip(const fs::path& dir) {
     CHECK(after.forcedSceneRenderPassHandle == before.forcedSceneRenderPassHandle);
     CHECK(after.cameraMatrixVerified == before.cameraMatrixVerified);
     CHECK(after.enableProjectionJitterWrite == before.enableProjectionJitterWrite);
+    CHECK(after.scopeSampleRateShading == before.scopeSampleRateShading);
+    CHECK(after.shiftOnlyGeometryPasses == before.shiftOnlyGeometryPasses);
+
+    // Verify new DebugView = 6 & Strategy A/MSAA pipeline scoping flags parse cleanly
+    const fs::path scopingIni = dir / "scoping.ini";
+    WriteFile(scopingIni,
+        "[Jitter]\nScopeSampleRateShading = false\nShiftOnlyGeometryPasses = false\n"
+        "[Debug]\nDebugView = 6\n");
+    CHECK(ConfigManager::Get().Load(scopingIni));
+    CHECK(!ConfigManager::Get().GetConfig().scopeSampleRateShading);
+    CHECK(!ConfigManager::Get().GetConfig().shiftOnlyGeometryPasses);
+    CHECK(ConfigManager::Get().GetConfig().debugView == 6);
+    ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
 
     // Verify thread-safe Modify callback executes and commits successfully
     ConfigManager::Get().Modify([](CBRConfig& cfg) {
@@ -13474,6 +17166,15 @@ static void TestJitter() {
     j.Update(2);
     j.ApplyJitterToProjection(persistent, true);
     CHECK(std::fabs(persistent[8] - orig[8]) < 1e-7f);
+
+    // M-NEW-08: JitterManager::GetQuarterViewportShiftX must match checkerboard_mapping.h::GetQuarterViewportShiftX
+    for (int dir : { 1, -1 }) {
+        ConfigManager::Get().Modify([dir](CBRConfig& c) { c.jitterDirection = dir; });
+        for (uint32_t frame : { 0u, 1u, 2u, 3u }) {
+            CHECK(std::fabs(j.GetQuarterViewportShiftX(frame) - cbr::GetQuarterViewportShiftX(frame, dir)) < 1e-6f);
+        }
+    }
+    ConfigManager::Get().Modify([](CBRConfig& c) { c.jitterDirection = 1; });
 }
 
 // Geometric simulation of 2x MSAA checkerboard coverage, driven by the REAL JitterManager output.
@@ -13505,7 +17206,7 @@ static void TestCheckerboardGeometry() {
                         if (tx < 0 || tx >= kW || ty < 0 || ty >= kH) continue;
                         ++coverage[ty][tx];
 
-                        const CheckerboardSample m = MapPixelToSample(tx, ty, parity, dir);
+                        const CheckerboardSample m = MapPixelToSample(tx, ty, parity, dir, kW);
                         CHECK(m.active);
                         CHECK(m.quarterX == qx && m.quarterY == qy && m.sample == s);
                     }
@@ -13521,13 +17222,19 @@ static void TestCheckerboardGeometry() {
         }
         CHECK(wrong == 0);
 
-        // Parity bookkeeping: exactly half of all pixels are active in each frame
+        // Parity bookkeeping: even frames cover half of all pixels; odd frames exclude shifted out-of-bounds edge pixels (H-NEW-03)
         for (uint32_t parity = 0; parity < 2; ++parity) {
             int active = 0;
             for (int y = 0; y < kH; ++y)
                 for (int x = 0; x < kW; ++x)
-                    if (MapPixelToSample(x, y, parity, dir).active) ++active;
-            CHECK(active == kW * kH / 2);
+                    if (MapPixelToSample(x, y, parity, dir, kW).active) ++active;
+            const int expectedActive = (parity == 0u) ? (kW * kH / 2) : (kW * kH / 2 - kH / 2);
+            CHECK(active == expectedActive);
+        }
+        if (dir > 0) {
+            CHECK(!MapPixelToSample(0, 1, 1, 1, kW).active);
+        } else {
+            CHECK(!MapPixelToSample(kW - 1, 0, 1, -1, kW).active);
         }
     }
     ConfigManager::Get().Modify([](CBRConfig& c) { c.jitterDirection = 1; });
@@ -13548,7 +17255,7 @@ static void TestCheckerboardGeometry() {
                         if (tx < 0 || tx >= kW || ty < 0 || ty >= kH) continue;
                         ++coverage[ty][tx];
 
-                        const CheckerboardSample m = MapPixelToSample(tx, ty, parity, 0);
+                        const CheckerboardSample m = MapPixelToSample(tx, ty, parity, 0, kW);
                         CHECK(m.active);
                         CHECK(m.quarterX == qx && m.quarterY == qy && m.sample == s);
                     }
@@ -13567,7 +17274,7 @@ static void TestCheckerboardGeometry() {
             int active = 0;
             for (int y = 0; y < kH; ++y)
                 for (int x = 0; x < kW; ++x)
-                    if (MapPixelToSample(x, y, parity, 0).active) ++active;
+                    if (MapPixelToSample(x, y, parity, 0, kW).active) ++active;
             CHECK(active == kW * kH / 2);
         }
     }
@@ -13608,6 +17315,11 @@ static void TestDepthConvention() {
         // Test near-zero denominator edge cases
         CHECK(!std::isfinite(LinearizeDepth(1.0f, DepthConvention::Standard, 0.0f, 0.0f)));
         CHECK(!std::isfinite(LinearizeDepth(0.0f, DepthConvention::Reversed, 0.0f, 0.0f)));
+        // H-NEW-01: Reversed-Z infinite far plane near camera (d ~= 1.0) must yield zNear (0.1), never NaN
+        const float zNearInf1 = LinearizeDepth(1.0f, DepthConvention::Reversed, 0.1f, 0.0f);
+        const float zNearInfClose = LinearizeDepth(0.9999999f, DepthConvention::Reversed, 0.1f, 0.0f);
+        CHECK(std::isfinite(zNearInf1) && std::fabs(zNearInf1 - 0.1f) < 1e-6f);
+        CHECK(std::isfinite(zNearInfClose) && std::fabs(zNearInfClose - 0.1f) < 1e-5f);
     }
     // Round trip: project a view-space distance to device depth, linearize it back.
     for (double z : { 0.2, 1.0, 10.0, 100.0, 1000.0, 5000.0 }) {
@@ -13753,14 +17465,14 @@ static void TestRenderTargets() {
     r.Initialize(1920, 1080);
     CHECK(r.GetTotalAllocatedVramBytes() == 62208000u);
 
-    // Single-sample 1x ASO mode (APU mode):
+    // Single-sample 1x ASO mode (includes SwapchainGuide + PresentOut native-scale buffers, M-NEW-10):
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 1; });
     r.Initialize(3840, 2160);
-    CHECK(r.GetTotalAllocatedVramBytes() == 223948800u);
+    CHECK(r.GetTotalAllocatedVramBytes() == 306892800u);
 
     // 720p 1x ASO mode:
     r.Initialize(1280, 720);
-    CHECK(r.GetTotalAllocatedVramBytes() == 24883200u);
+    CHECK(r.GetTotalAllocatedVramBytes() == 34099200u);
 
     // Reset back to 2x MSAA for subsequent tests
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 2; });
@@ -13859,6 +17571,14 @@ static void TestRenderTargets() {
     CHECK(!r.CanCopyToVelocity(validColor)); // 2x samples != 1x velocity buffer
     const VulkanImageMetadata vel32bpp{ 1920, 1080, 37, 1, 0x11 };
     CHECK(r.CanCopyToVelocity(vel32bpp)); // 1x color velocity buffer converted via BlitToImage to R16G16_SFLOAT (C-05/C-06)
+    const VulkanImageMetadata msaa2xVel{ 1920, 1080, 83, 2, 0x17 };
+    const VulkanImageMetadata msaa4xVel{ 1920, 1080, 83, 4, 0x17 };
+    const VulkanImageMetadata msaaVelNoSrc{ 1920, 1080, 83, 2, 0x10 };
+    CHECK(r.CanResolveToVelocity(msaa2xVel));    // C-02: MSAA G-buffer velocity resolved to 1x R16G16_SFLOAT
+    CHECK(r.CanResolveToVelocity(msaa4xVel));
+    CHECK(!r.CanResolveToVelocity(validVel));    // 1x source uses copy/blit, not resolve
+    CHECK(!r.CanResolveToVelocity(validColor));  // mismatched format (97 != 83) rejected
+    CHECK(!r.CanResolveToVelocity(msaaVelNoSrc)); // missing TRANSFER_SRC_BIT rejected
 
     const int fakeImg = 1;
     // Item H-07: Verify VK_IMAGE_USAGE_TRANSFER_DST_BIT validation
@@ -13964,7 +17684,8 @@ static void TestReconstructionPass(const fs::path& dir) {
     // 4. Safe dispatch, barrier transition, copy, and blit with null command buffer
     pass.ResetLayoutTransitions();
     pass.EnsureInitialLayoutsTransitioned(nullptr);
-    pass.DispatchVulkan(nullptr, 0);
+    CHECK(!pass.DispatchVulkan(nullptr, 0));
+    CHECK(!pass.DispatchDX12(nullptr, 0));
     pass.TransitionImageLayout(nullptr, nullptr, 0, 1, 0, 0, 0, 0);
     pass.CopyImageRegion(nullptr, nullptr, nullptr, 0, 0, 0, 0, 1920, 1080, 1, 2, 5, 2, 5, 1);
     pass.BlitToImage(nullptr, nullptr, nullptr, 1920, 1080, 3840, 2160, 2, 1, 2);
@@ -14108,6 +17829,7 @@ int main() {
     TestConfigHardening(dir);
     TestConfigMissingFileAndRoundTrip(dir);
     TestLoggerBufferingAndLevel(dir);
+    TestConfigClampWarnings(dir);
     TestJitter();
     TestCheckerboardGeometry();
     TestDepthConvention();
@@ -15245,7 +18967,11 @@ int main() {
         const uint32_t writtenIdx = 1u - activeSetIdx;
 
         // Dispatch CBR reconstruction compute shader
-        pass.DispatchVulkan(cmdBuf, frame);
+        if (!pass.DispatchVulkan(cmdBuf, frame)) {
+            std::cerr << "[FAIL] DispatchVulkan returned false on frame " << frame << ".\n";
+            failed = true;
+            break;
+        }
         rtm.SwapHistoryBuffers();
 
         // Read back just-written history color buffer into staging buffer
@@ -15367,7 +19093,10 @@ int main() {
                 beginInfo.flags = kVkCommandBufferUsageOneTimeSubmitBit;
                 pfnBeginCmdBuf(cmdBuf, &beginInfo);
 
-                pass.DispatchVulkan(cmdBuf, 0u);
+                if (!pass.DispatchVulkan(cmdBuf, 0u)) {
+                    std::cerr << "[FAIL] 1x APU DispatchVulkan returned false.\n";
+                    failed = true;
+                }
                 const uint32_t writtenIdx1x = rtm.GetPreviousHistoryIndex();
                 void* readImg1x = res1x.historyColor[writtenIdx1x].image;
                 cbr::ReconstructionPass::TransitionImageLayout(
@@ -15407,6 +19136,42 @@ int main() {
                 } else {
                     failed = true;
                 }
+
+                // Stage-2 Guided Present subtest (cbr_guided_present.spv) on 1x single-sample targets
+                if (!failed && std::filesystem::exists(spvDir / "cbr_guided_present.spv")) {
+                    pfnResetCmdBuf(cmdBuf, 0);
+                    pfnBeginCmdBuf(cmdBuf, &beginInfo);
+
+                    pass.DispatchVulkanTonemapPresent(cmdBuf, 0u, writtenIdx1x, false /* hasGuide */, true /* encodeSrgb */);
+                    cbr::ReconstructionPass::TransitionImageLayout(
+                        cmdBuf, res1x.presentOut.image, 1 /* GENERAL */, kVkImageLayoutTransferSrcOptimal,
+                        kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+                        0x40 /* SHADER_WRITE */, kVkAccessTransferReadBit, kVkImageAspectColorBit);
+                    pfnCmdCopyImageToBuffer(cmdBuf, res1x.presentOut.image, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyRegion1x);
+                    pfnEndCmdBuf(cmdBuf);
+
+                    pfnQueueSubmit(queue, 1, &submitInfo, nullptr);
+                    pfnQueueWaitIdle(queue);
+
+                    void* mappedS2 = nullptr;
+                    if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mappedS2) == 0 && mappedS2) {
+                        const auto* halfS2 = static_cast<const uint16_t*>(mappedS2);
+                        size_t finiteS2 = 0;
+                        for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
+                            const float r = HalfToFloat(halfS2[i * 4 + 0]);
+                            const float a = HalfToFloat(halfS2[i * 4 + 3]);
+                            if (std::isfinite(r) && std::isfinite(a) && std::fabs(a - 1.0f) < 1e-2f) ++finiteS2;
+                        }
+                        pfnUnmapMem(device, stagingMem);
+                        std::cout << "[INFO] Stage-2 Guided Present subtest (cbr_guided_present.spv): "
+                                  << finiteS2 << "/" << (kTargetW * kTargetH) << " valid pixels.\n";
+                        if (finiteS2 != static_cast<size_t>(kTargetW) * kTargetH) {
+                            failed = true;
+                        }
+                    } else {
+                        failed = true;
+                    }
+                }
             }
         }
         pfnDeviceWaitIdle(device);
@@ -15426,7 +19191,6 @@ int main() {
     std::cout << "Headless Vulkan compute reconstruction test passed (Frames 0, 1 & 2).\n";
     return 0;
 }
-
 ```
 
 <a id="testscheckshadermappingpy"></a>
@@ -15455,7 +19219,7 @@ def _check_coords(x: int, y: int, target_w: int, target_h: int) -> None:
     if target_w <= 0 or target_h <= 0:
         raise ValueError("target dimensions must be positive")
 
-def cpp_map_pixel_to_sample(x: int, y: int, frame_parity: int, shift_dir: int = 1, target_w: int = 0) -> Dict[str, int]:
+def cpp_map_pixel_to_sample(x: int, y: int, frame_parity: int, shift_dir: int, target_w: int) -> Dict[str, int]:
     if x < 0 or y < 0:
         raise ValueError(f"pixel coords must be >= 0, got ({x}, {y})")
     if frame_parity not in (0, 1):
@@ -15564,9 +19328,9 @@ def test_mapping_equivalence():
     print(f"[PASS] Verified mapping equivalence across {tested} coordinate combinations.")
 
 def test_two_frame_coverage():
-    # Verify 100% 4-quadrant coverage across 2 frames for 2x2 pixel blocks
+    # Verify 100% 4-quadrant coverage across 2 frames for interior 2x2 pixel blocks (x in [2, 62))
     for shift_dir in [1, -1, 0]:
-        for block_x in range(0, 64, 2):
+        for block_x in range(2, 62, 2):
             for block_y in range(0, 64, 2):
                 pixels = [
                     (block_x, block_y),
@@ -15574,14 +19338,16 @@ def test_two_frame_coverage():
                     (block_x, block_y + 1),
                     (block_x + 1, block_y + 1),
                 ]
-                f0_active = [p for p in pixels if cpp_map_pixel_to_sample(p[0], p[1], 0, shift_dir)["active"]]
-                f1_active = [p for p in pixels if cpp_map_pixel_to_sample(p[0], p[1], 1, shift_dir)["active"]]
+                f0_active = [p for p in pixels if cpp_map_pixel_to_sample(p[0], p[1], 0, shift_dir, target_w=64)["active"]]
+                f1_active = [p for p in pixels if cpp_map_pixel_to_sample(p[0], p[1], 1, shift_dir, target_w=64)["active"]]
 
                 assert len(f0_active) == 2, f"Frame 0 active count != 2 at block ({block_x}, {block_y})"
                 assert len(f1_active) == 2, f"Frame 1 active count != 2 at block ({block_x}, {block_y})"
                 assert set(f0_active).isdisjoint(set(f1_active)), f"Overlap between frame 0 and frame 1 at block ({block_x}, {block_y})"
                 assert len(set(f0_active) | set(f1_active)) == 4, f"Incomplete coverage across 2 frames at block ({block_x}, {block_y})"
 
+    assert cpp_map_pixel_to_sample(0, 1, 1, 1, 64)["active"] is False
+    assert cpp_map_pixel_to_sample(63, 0, 1, -1, 64)["active"] is False
     print("[PASS] Verified 100% 4-quadrant coverage across 2 frames.")
 
 def test_source_code_consistency():
@@ -15664,6 +19430,38 @@ def test_source_code_consistency():
     assert "if (qx < 0 || qx > qMax.x)" in comp_src, "M-17 boundary check missing in cbr_reconstruct.comp"
     assert "if (qx < 0 || qx > qMax.x)" in quad_src, "M-17 boundary check missing in cbr_reconstruct_quad.comp"
     assert "if (qx < 0 || qx > qMax.x)" in hlsl_src, "M-17 boundary check missing in cbr_reconstruct.hlsl"
+
+    # Verify H-NEW-01 LinearizeDepth checks infinite far (f <= 0) before denom in all 3 shaders
+    assert "if (f <= 0.0) return n / max(d, 1e-7);" in comp_src, "H-NEW-01 infinite-far check missing/misordered in cbr_reconstruct.comp"
+    assert "if (f <= 0.0) return n / max(d, 1e-7);" in quad_src, "H-NEW-01 infinite-far check missing/misordered in cbr_reconstruct_quad.comp"
+    assert "if (f <= 0.0f) return n / max(d, 1e-7f);" in hlsl_src, "H-NEW-01 infinite-far check missing/misordered in cbr_reconstruct.hlsl"
+
+    # Verify C-NEW-01: DebugView == 4 uses FetchColor (compiles cleanly with CBR_SINGLE_SAMPLE)
+    assert "g_QuarterColorMSAA.Load(qCoord, 0)" not in hlsl_src, "C-NEW-01 raw MSAA Load breaks CBR_SINGLE_SAMPLE in cbr_reconstruct.hlsl"
+    assert "FetchColor(dbg)" in hlsl_src and "FetchColor(dbg)" in comp_src and "FetchColor(dbg)" in quad_src
+
+    # Verify H-NEW-02: jitterDampener & pre-clamp offScreen synced across GLSL and HLSL
+    for label, src in (("cbr_reconstruct.comp", comp_src), ("cbr_reconstruct_quad.comp", quad_src), ("cbr_reconstruct.hlsl", hlsl_src)):
+        assert "jitterDampener" in src, f"H-NEW-02 jitterDampener missing in {label}"
+        assert "rawHistoryUV" in src and "offScreen" in src, f"H-NEW-02 pre-clamp offScreen missing in {label}"
+        assert "LinearizeDepth(cardinalDepth" not in src, f"Redundant Step-5 LinearizeDepth still present in {label}"
+
+    # Verify ICtCp specialization constant dead-stripping in GLSL reconstruction shaders
+    for label, src in (("cbr_reconstruct.comp", comp_src), ("cbr_reconstruct_quad.comp", quad_src)):
+        assert "layout(constant_id = 0) const uint kEnableICtCp" in src, f"kEnableICtCp spec constant missing in {label}"
+
+    # Verify Stage 2 is cleanly split into cbr_guided_present.comp with 18x18 RCAS tile & DebugView passthrough
+    assert "RunGuidedTonemapPresent" not in comp_src and "s_rcasTile" not in comp_src, (
+        "Stage-2 guided present code must remain split out of cbr_reconstruct.comp"
+    )
+    guided_path = os.path.join(repo_root, "shaders", "cbr_guided_present.comp")
+    assert os.path.isfile(guided_path), f"Missing {guided_path}"
+    with open(guided_path, "r", encoding="utf-8") as f:
+        guided_src = f.read()
+    assert "shared vec4 s_rcasTile[324];" in guided_src, "18x18 seam-free s_rcasTile[324] missing in cbr_guided_present.comp"
+    assert "(ly - 1) * 18 + lx" in guided_src, "18x18 apron RCAS indexing missing in cbr_guided_present.comp"
+    assert "pc.u_DebugView != 0u && hasCbrHistory" in guided_src, "DebugView passthrough missing in cbr_guided_present.comp"
+    assert "rawRatio" in guided_src and "chromaDelta" in guided_src, "Guided HDR-to-SDR ratio + chroma transfer missing"
 
     print("[PASS] Verified source code consistency across GLSL, HLSL, and C++ header.")
 
@@ -16044,6 +19842,7 @@ jobs:
           glslangValidator -V shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct.spv
           glslangValidator -V -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_1x.spv
           glslangValidator -V shaders/cbr_reconstruct_quad.comp -o shaders/spv/cbr_reconstruct_quad.spv
+          glslangValidator -V shaders/cbr_guided_present.comp -o shaders/spv/cbr_guided_present.spv
           glslangValidator -V shaders/cbr_resolve_simple.comp -o shaders/spv/cbr_resolve_simple.spv
           # glslang's HLSL front-end is a syntax/semantics gate that runs everywhere.
           glslangValidator -D -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_hlsl.spv
@@ -16129,6 +19928,7 @@ jobs:
             "3. (Optional) Adjust display resolution in cbr.ini (default 3840x2160 for 4K).",
             "4. Launch Red Dead Redemption 2 in Story Mode (Single Player).",
             "   Check 'cbr.log' in the game folder to verify mod initialization.",
+            "   In-game hotkeys: F11 / Insert toggles Telemetry OSD, F9 cycles DebugView (0..6).",
             "",
             "NOTE: Do NOT launch Red Dead Online with modified game files or ASI loaders.",
             "================================================================================"
@@ -16172,7 +19972,7 @@ jobs:
 </p>
 
 <p align="center">
-  <a href="https://github.com/ShreyasP10/Checkerboard-Rendering/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/ShreyasP10/Checkerboard-Rendering/build.yml?branch=feature%2Fcbr-pipeline&style=flat-square&label=ci" alt="CI status"></a>
+  <a href="https://github.com/ShreyasP10/Checkerboard-Rendering/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/ShreyasP10/Checkerboard-Rendering/build.yml?branch=main&style=flat-square&label=ci" alt="CI status"></a>
   <a href="https://github.com/ShreyasP10/Checkerboard-Rendering/releases"><img src="https://img.shields.io/github/v/release/ShreyasP10/Checkerboard-Rendering?style=flat-square&color=blue&label=release" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square" alt="Platform: Windows x64">
   <img src="https://img.shields.io/badge/API-Vulkan%20%7C%20DX12-green?style=flat-square" alt="API: Vulkan | DX12">
@@ -16197,31 +19997,29 @@ A community-driven native ASI graphics modification implementing **Checkerboard 
   <a href="#contributing">Contributing</a>
 </p>
 
-> **🚀 Project Status: Active Graphics Interception & Pipeline Execution Phase**  
-> The mod implements active **MinHook** detours across the **Vulkan** pipeline (`vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkAcquireNextImageKHR`, `vkAcquireNextImage2KHR`, `vkCreateFramebuffer`, `vkCreateImageView`, `vkCreateRenderPass`/`2`, `vkEnumeratePhysicalDevices`, `vkCreateSampler`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdResolveImage`, `vkCmdSetSampleLocationsEXT`), capturing rendered geometry into quarter-res 2× MSAA (or 1× single-sample APU `MsaaSamples = 1` via `cbr_reconstruct_1x.spv`) buffers via `ValidateImageTransfer` legality gates, managing ping-pong history descriptor sets (`historyColorViewA`/`B`) + `binding = 7` camera UBO with pre-dispatch layout barriers, executing `cbr_reconstruct.spv` / `cbr_reconstruct_1x.spv` mid-frame on `vkCmdEndRenderPass`, and blitting the reconstructed output into the intermediate full-res scene color target without overwriting UI/HUD overlays (gated by `rpCandidateGeometryPass && !colorIsSwapchain && !CBREngine::Get().HasDispatchedThisFrame()`). It also includes mutual-exclusive Strategy A / Strategy B sampling, selective `-1.0` `MipLodBias` on anisotropic mipmapped repeating samplers (`addressModeU/V == REPEAT`), multi-region `VirtualQuery` AVX2 AOB scanning, optional camera-only depth unprojection fallback & 5-tap RCAS sharpening (`SharpeningStrength = 0.0` default), two-tier anti-cheat safety (offline CLI arguments + 300-frame periodic module scans), loader-lock-safe preloaded `dbghelp.dll` minidumps (with heap-corruption SEH protection), and `F11` / `Insert` telemetry OSD controls.  
-> *Note on backend status:* Vulkan (`PreferredApi = Vulkan`) is the primary active backend, verified across 3-frame Lavapipe CI tests; DirectX 12 (`hooks_dx12.cpp`, `render_target_manager.cpp`, `reconstruction_pass.cpp`) implements official MSVC VMT detours, committed resources, descriptor heaps, root signature, compute PSO, and barrier submission, held in a true fail-open pass-through state (`kDx12AttachmentCaptureReady = false`) pending live in-engine RenderDoc capture of RDR2's DX12 attachments. Pre-built binaries are available on [GitHub Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) and CI artifacts (`rdr2-cbr-release.zip`).
+> **🚀 Project Status: Active Graphics Interception & 2-Stage Pipeline Execution Phase**  
+> The mod implements active **MinHook** detours across the **Vulkan** pipeline (`vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkAcquireNextImageKHR`, `vkAcquireNextImage2KHR`, `vkCreateFramebuffer`, `vkCreateImageView`, `vkCreateRenderPass`/`2`, `vkEnumeratePhysicalDevices`, `vkCreateSampler`, `vkCreateGraphicsPipelines`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdResolveImage`, `vkCmdSetSampleLocationsEXT`), executing Stage 1 temporal 2× MSAA checkerboard reconstruction (`cbr_reconstruct.spv` with `kEnableICtCp` SPIR-V specialization dead-stripping and optional `cbr_reconstruct_1x.spv` single-sample fallback) followed by standalone Stage 2 Guided Present (`cbr_guided_present.spv`) using bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma transfer and seam-free `18×18` shared-memory RCAS onto the swapchain. It also includes MSAA velocity resolution (`R16G16_SFLOAT` -> `1x`), pipeline-scoped 2× sample-rate shading (`ScopeSampleRateShading`), geometry-scoped Strategy A viewport shifting (`ShiftOnlyGeometryPasses`), selective `-1.0` `MipLodBias`, dual-stage GPU `VkQueryPool` timing telemetry, two-tier anti-cheat safety, loader-lock-safe preloaded `dbghelp.dll` minidumps, `F11` / `Insert` telemetry OSD, and `F9` live `DebugView` (`0..6`) cycling.  
+> *Note on backend status:* Vulkan (`PreferredApi = Vulkan`) is the primary active backend, verified across 3-frame + Stage-2 Lavapipe CI tests; DirectX 12 (`hooks_dx12.cpp`, `render_target_manager.cpp`, `reconstruction_pass.cpp`) implements official MSVC VMT detours, committed resources, descriptor heaps, root signature, compute PSO, and barrier submission, held in a true fail-open pass-through state (`kDx12AttachmentCaptureReady = false`) pending live in-engine RenderDoc capture of RDR2's DX12 attachments. Pre-built binaries are available on [GitHub Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) and CI artifacts (`rdr2-cbr-release.zip`).
 
 ---
 
 <a id="download-releases"></a>
 ## 📥 Download & Releases
 
-Pre-built binaries and complete packages are published via CI on [GitHub Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases):
+Pre-built binaries and complete packages are published via CI (`rdr2-cbr-release.zip`) on [GitHub Actions](https://github.com/ShreyasP10/Checkerboard-Rendering/actions/workflows/build.yml) and tagged releases on [GitHub Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases):
 
-| Package / Asset | Description | Direct Download |
+| Package / Asset | Description | Direct Link |
 |---|---|---|
-| **`rdr2-cbr-v0.1.0-alpha.zip`** | **Tagged Release Package** (`rdr2-cbr.asi`, `cbr.ini`, `shaders/`, `README_INSTALL.txt`) | [⬇️ **Download ZIP**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases/download/v0.1.0-alpha/rdr2-cbr-v0.1.0-alpha.zip) |
-| **`rdr2-cbr-release.zip`** | **Latest CI Build Artifact** (compiled from `main` via `.github/workflows/build.yml`) | [⚙️ **GitHub Actions**](https://github.com/ShreyasP10/Checkerboard-Rendering/actions/workflows/build.yml) |
-| **`rdr2-cbr.asi`** | Native Windows x64 ASI Mod Plugin binary | [⬇️ **Download .asi**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases/download/v0.1.0-alpha/rdr2-cbr.asi) |
-| **`cbr.ini`** | Default runtime configuration file | [⬇️ **Download .ini**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases/download/v0.1.0-alpha/cbr.ini) |
-| **Release Page** | Changelogs, checksums (`SHA256SUMS.txt`), and all tagged builds | [🔗 **View GitHub Releases**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) |
+| **`rdr2-cbr-release.zip`** | **Latest CI / Release Bundle** (`rdr2-cbr.asi`, `cbr.ini`, `shaders/`, `README_INSTALL.txt`) | [⚙️ **GitHub Actions**](https://github.com/ShreyasP10/Checkerboard-Rendering/actions/workflows/build.yml) · [🔗 **Releases**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) |
+| **`rdr2-cbr.asi`** | Native Windows x64 ASI Mod Plugin binary | [🔗 **Releases**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) |
+| **`cbr.ini`** | Default runtime configuration file | [🔗 **Releases**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) |
+| **`SHA256SUMS.txt`** | Cryptographic SHA-256 verification checksums | [🔗 **Releases**](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) |
 
 <a id="quick-start"></a>
 ### ⚡ Quick 3-Step Setup
-1. **Download:** Grab [`rdr2-cbr-v0.1.0-alpha.zip`](https://github.com/ShreyasP10/Checkerboard-Rendering/releases/download/v0.1.0-alpha/rdr2-cbr-v0.1.0-alpha.zip) from the table above (and verify against `SHA256SUMS.txt`).
+1. **Download:** Grab `rdr2-cbr-release.zip` from the latest green CI workflow run or [GitHub Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) (and verify against `SHA256SUMS.txt`).
 2. **Install ASI Loader:** Place `dinput8.dll` from the official [Script Hook RDR2](https://www.dev-c.com/rdr2/scripthookrdr2/) release into your main RDR2 directory (where `RDR2.exe` lives).
-3. **Deploy & Launch:** Extract `rdr2-cbr.asi`, `cbr.ini`, and the `shaders/` directory next to `RDR2.exe`, confirm `Graphics API = Vulkan` in RDR2 settings, and launch **Story Mode**.
-   *(Recommended optimization: Ensure `<asyncComputeEnabled value="false" />` in `Documents\Rockstar Games\Red Dead Redemption 2\Settings\system.xml` on Pascal GPUs and when using CBR to avoid cross-queue hazards on shared attachments).*
+3. **Deploy & Launch:** Extract `rdr2-cbr.asi`, `cbr.ini`, and the `shaders/` directory next to `RDR2.exe`, confirm `Graphics API = Vulkan` and `Async Compute = Off` (`<asyncComputeEnabled value="false" />` in `system.xml`), and launch **Story Mode**.
 
 ---
 
@@ -16300,27 +20098,27 @@ Reconstruct: Current Active Pixels  <─── Unpack exact MSAA Sample 0 / Samp
 Output:      Full 3840×2160 Frame   ───> Blitted back to Game Scene HDR Attachment pre-UI
 ```
 
-1. **Target Interception & Dynamic Redirection:** Intercepts `vkCreateRenderPass`/`2`, `vkCreateFramebuffer`, `vkCreateImageView`, `vkAcquireNextImageKHR`/`2KHR`, `vkCmdSetViewport`, `vkCmdSetScissor`, and `vkCmdBeginRenderPass` (gated by candidate geometry pass inspection: `slot->rpCandidateGeometryPass && !slot->colorIsSwapchain && !slot->reconstructionDoneThisFrame`) to redirect full-resolution geometry passes to quarter-resolution (e.g., 1920×1080 for 4K, 960×540 for 1080p) 2× MSAA targets while keeping HUD/UI passes at native output resolution.
+1. **Target Interception & Dynamic Redirection:** Intercepts `vkCreateRenderPass`/`2`, `vkCreateFramebuffer`, `vkCreateImageView`, `vkAcquireNextImageKHR`/`2KHR`, `vkCreateGraphicsPipelines`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`, and `vkCmdEndRenderPass` (gated by candidate geometry inspection and `!CBREngine::Get().HasDispatchedThisFrame()`) across both full-res viewport-downscale passes and RDR2's native quarter-res (`Resolution Scale = 1/2`) 2× MSAA geometry passes. With `ScopeSampleRateShading = true` and `ShiftOnlyGeometryPasses = true`, forced 2× per-sample shading (`minSampleShading = 1.0f`) and Strategy A `+0.5 px` viewport jitter apply to 2× MSAA geometry/MRT/alpha-to-coverage passes rather than single-target fullscreen deferred quads (`maxDrawsSeen <= 2`).
 2. **Mutual-Exclusive Subpixel Sampling (`StrategyA` vs. `StrategyB`):**
    - **`StrategyA` (Viewport Shift / Projection Jitter):** Shifts the viewport / camera projection horizontally by a complementary subpixel offset on odd frames, scanned dynamically across readable committed regions of `RDR2.exe` via the AVX2 SIMD AOB scanner (`pattern_scanner.cpp`) with non-accumulating tracked-base / previous-offset jitter handling.
    - **`StrategyB` (`VK_EXT_sample_locations`):** Alternates hardware 2× MSAA programmable sample coordinates (`(0.75, 0.75)/(0.25, 0.25)` on even frames, `(0.25, 0.75)/(0.75, 0.25)` on odd frames) with a stationary viewport, verified against Intel CBR hardware specifications.
 3. **Selective MIP LOD Bias (`-1.0`):** Applies the default `-1.0` `MipLodBias` selectively inside `Hooked_vkCreateSampler` ONLY to mipmapped anisotropic scene samplers (`maxLod > 1.0f && anisotropyEnable == VK_TRUE`), compensating for 2× wider texture gradients at quarter resolution without distorting UI/LUT samplers.
-4. **Mid-Frame Compute Reconstruction & Scene Blit:** At `vkCmdEndRenderPass` (prior to UI/HUD compositing), copies scene attachments into quarter-res buffers (gated by `ValidateImageTransfer` format and sample checks), transitions all 7 ping-pong images safely out of `UNDEFINED`, binds the alternating `VkDescriptorSet` + `binding = 7` camera UBO, runs `cbr_reconstruct.spv` (or quad-per-thread `cbr_reconstruct_quad.comp`, which evaluates both active 2×2 quad pixels first and shares their samples in thread-local registers without requiring `GL_KHR_shader_subgroup_quad` cross-lane intrinsics, or HLSL `cbr_reconstruct.hlsl`) with linearized depth disocclusion, optional camera-only depth unprojection fallback, NaN/Inf sanitization, `YCoCg`/`RGB`/`ICtCp` variance clipping (`gamma = 1.25`), cross-bilateral fallback, and optional 5-tap RCAS sharpening (`SharpeningStrength`, default `0.0`), then blits the reconstructed frame into the game's intermediate full-resolution scene color attachment with an explicit `COLOR_ATTACHMENT_OUTPUT` barrier (falling back to pre-present blit only if no intermediate scene target is tracked).
+4. **Two-Stage Compute Reconstruction & Guided Present (`ExecuteNativeQuarter2xCbrComposite`):** Captures 2× MSAA quarter-res HDR color + depth (`D32_SFLOAT_S8_UINT` / `D32_SFLOAT`) + MSAA-resolved velocity (`R16G16_SFLOAT` -> `1x`, gated by `ValidateImageTransfer`), executes Stage 1 (`cbr_reconstruct.spv` with `kEnableICtCp` specialization-constant dead-stripping, suppressed Stage 1 RCAS, cached Step-1 `cardinalLinear` depths, `YCoCg`/`RGB`/`ICtCp` `gamma = 1.25`/`2.0` variance clipping, and cross-bilateral fallback) into full-res HDR `historyColor`, then executes standalone Stage 2 (`cbr_guided_present.spv`) to transfer Stage 1's bandwidth-matched HDR-to-SDR luminance ratio and high-frequency chroma delta onto RAGE's graded `540p` swapchain guide with a seam-free `18×18` shared-memory 5-tap RCAS pass (`DebugView = 1..6` bypasses guide compositing directly). Single-sample `MsaaSamples = 1` runs `cbr_reconstruct_1x.spv` (Stage 1 spatial/temporal compute) or `cbr_guided_present.spv` (EASU+RCAS present composite).
 
 ---
 
 ## Key Features
 
 - [x] **Engineering Specifications & Hardware Guides:** Complete PRD, SRD, SRS, TRD, DEV_PLAN, RISK_REGISTER, Intel 2018 CBR reference analysis, AMD Vega 7 optimization guide, Vulkan hooking guide, and live Phase 1 baseline load test report (`docs/IN_GAME_TEST_REPORT_v1491.md`).
-- [x] **Multi-Backend Reconstruction Shaders:** GLSL (`cbr_reconstruct.comp`), 2×2 quad-per-thread GLSL (`cbr_reconstruct_quad.comp`, sharing active samples in thread-local registers without requiring subgroup extensions), spatial baseline fallback (`cbr_resolve_simple.comp`), and DirectX 12 HLSL (`cbr_reconstruct.hlsl`) verified for 100% coordinate-mapping equivalence across 55,296 combinations + Strategy B hardware sample locations.
-- [x] **Temporal Reprojection, Velocity Fallback & 5-Tap RCAS:** Reads motion vectors with automatic quarter-resolution coordinate downshifting (`>> 1` clamp), optional 3×3 closest-depth motion dilation, camera-only depth unprojection fallback (`u_CurrViewProjInv` / `u_PrevViewProj` via `binding = 7` / `register(b1)`), NaN/Inf sanitization on active/fallback paths, full-resolution history-depth output (`u_OutputDepth` / `g_OutputDepth`), and optional fused 5-tap RCAS sharpening (`SharpeningStrength`, default `0.0`).
-- [x] **Depth Convention & Disocclusion Defense:** Supports both RDR2 Reversed-Z (`DepthFar = 0.0` infinite far plane) and Standard linear depth unprojection (`depth_convention.h`) with cardinal cross-bilateral fallback on disocclusion.
-- [x] **Three Color-Space Clamping Modes (`gamma = 1.25`):** Unconditional 3×3 neighborhood variance clipping selectable between **YCoCg** (`0`), **RGB** (`1`), and **HDR10 / BT.2100 ICtCp** (`2`) to eliminate ghosting and pattern shimmer on static and dynamic scenes.
-- [x] **Live Vulkan MinHook Pipeline:** Active scoped detours on `vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkAcquireNextImageKHR`, `vkAcquireNextImage2KHR`, `vkCreateRenderPass`/`2`, `vkEnumeratePhysicalDevices`, `vkCreateSampler` (filtered anisotropic LOD bias), `vkCreateFramebuffer`, `vkCreateImageView`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, and `vkCmdSetSampleLocationsEXT` with ping-pong descriptor sets, GPU `VkQueryPool` timing, and intermediate scene color composite.
+- [x] **Multi-Backend Reconstruction & Present Shaders (5 shaders):** Stage 1 GLSL (`cbr_reconstruct.comp` with `kEnableICtCp` specialization constant), 2×2 quad-per-thread GLSL (`cbr_reconstruct_quad.comp`, register-shared active samples without subgroup extensions), Stage 2 Guided Present GLSL (`cbr_guided_present.comp` with `18×18` RCAS apron & luminance-ratio + chroma-delta fusion), spatial baseline fallback (`cbr_resolve_simple.comp`), and DirectX 12 HLSL (`cbr_reconstruct.hlsl`) verified across 55,296 coordinate combinations + Strategy B hardware locations.
+- [x] **Temporal Reprojection, Velocity Fallback & Seam-Free RCAS:** Reads motion vectors (`>> 1` clamp + MSAA `R16G16_SFLOAT` resolve), optional 3×3 closest-depth motion dilation, camera-only depth unprojection fallback (`u_CurrViewProjInv` / `u_PrevViewProj` via `binding = 7` / `register(b1)`), NaN/Inf sanitization, full-resolution history-depth output (`u_OutputDepth` / `g_OutputDepth`), suppressed Stage 1 RCAS during two-stage composite, and seam-free `18×18` shared-memory RCAS in Stage 2 (`SharpeningStrength`, default `0.0`).
+- [x] **Depth Convention & Disocclusion Defense:** Supports both RDR2 Reversed-Z (`DepthFar = 0.0` infinite far plane) and Standard linear depth unprojection (`depth_convention.h`) with cardinal cross-bilateral fallback reusing Step-1 cached `cardinalLinear` depths.
+- [x] **Three Color-Space Clamping Modes (`gamma = 1.25`):** Unconditional 3×3 neighborhood variance clipping selectable between **YCoCg** (`0`), **RGB** (`1`), and **HDR10 / BT.2100 ICtCp** (`2`, compiled cleanly via `VkSpecializationInfo` only when active).
+- [x] **Live Vulkan MinHook Pipeline & Scoping:** Scoped detours on `vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkAcquireNextImageKHR`, `vkAcquireNextImage2KHR`, `vkCreateRenderPass`/`2`, `vkCreateGraphicsPipelines` (`ScopeSampleRateShading`), `vkEnumeratePhysicalDevices`, `vkCreateSampler` (filtered anisotropic LOD bias), `vkCreateFramebuffer`, `vkCreateImageView`, `vkCmdSetViewport` / `vkCmdSetScissor` (`ShiftOnlyGeometryPasses`), `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdResolveImage`, and `vkCmdSetSampleLocationsEXT` with ping-pong descriptor sets and 4-timestamp (`S1` + `S2`) `VkQueryPool` timing.
 - [x] **DirectX 12 Runtime Parity Plumbing (`hooks_dx12.cpp`, `render_target_manager.cpp`, `reconstruction_pass.cpp`):** DXGI + `ID3D12CommandQueue::ExecuteCommandLists` and `ID3D12GraphicsCommandList` VMT hooks, `CreateCommittedResource` + `CBV_SRV_UAV` / `SAMPLER` descriptor heaps, root signature + PSO compilation, and `DispatchDX12` barrier/compute submission.
 - [x] **AVX2 SIMD Camera AOB Scanner:** Runtime CPUID AVX2 detection (`_mm256_cmpeq_epi8`) with scalar fallback, IDA wildcard parsing, RIP-relative resolution, SEH bounds protection, and region-by-region `VirtualQuery` traversal across `.text` sub-regions.
-- [x] **Interactive HUD API & Telemetry (`F11` / `Insert`):** Foreground-PID-gated hotkey toggling, live parameter setters (`SetHistoryWeight`, `SetDepthTolerance`, `SetMipLodBias`, `SetDebugView`, `SetColorSpace`, etc.), built-in default `DefaultTelemetryHudCallback` logging/debug OSD output (`GetFormattedTelemetry()`, FPS, and reconstruction duration), and pluggable `HudRenderCallback`.
-- [x] **Multi-Mode Debug Visualizer (`DebugView = 0..5`):** Reconstructed Output (`0`), Checkerboard Parity Mask (`1`), Disocclusion Heatmap (`2`), Motion Vector Field (`3`), Quarter-Res Raw (`4`), and Spatial Baseline (`5`).
+- [x] **Interactive HUD API, Live Hotkeys (`F11`/`Insert` & `F9`) & Telemetry:** Foreground-PID-gated hotkey toggling (`F11`/`Insert` OSD, `F9` live `DebugView` cycler), dual-stage GPU `VkQueryPool` duration telemetry (`Stage1` + `Stage2`), live tuning setters, and pluggable `HudRenderCallback`.
+- [x] **Multi-Mode Debug Visualizer (`DebugView = 0..6`):** Reconstructed Output (`0`), Checkerboard Parity Mask (`1`), Disocclusion Heatmap (`2`), Motion Vector Field (`3`), Quarter-Res Raw (`4`), Spatial Baseline (`5`), and Raw Stage 1 HDR (`6`).
 - [x] **Hardened Runtime, Safety Gates & CI:** Bounded `cbr.ini` parser, online launch-argument anti-cheat gate (`-rdo`, `-scOnlineOnly`, `-Multiplayer`), loader-lock-safe preloaded `dbghelp.dll` minidump `CrashHandler`, centralized limits (`include/cbr/limits.h`), CTest C++ unit suites (`cbr_tests`, `cbr_engine_tests`), headless Vulkan Lavapipe compute test (`cbr_vulkan_headless`), and automated GitHub Actions release builds.
 - [ ] **Live In-Game RDR2 DX12 Attachment Capture & Visual ImGui Draw Backend:** D3D12 VMT hooks and compute dispatch plumbing are implemented cleanly in source, while live in-game RAGE DX12 resource-binding validation, full visual Dear ImGui swapchain draw rendering, and multi-patch ViewProj AOB signatures remain open for live game testing.
 
@@ -16333,30 +20131,33 @@ Checkerboard-Rendering/
 ├── CMakeLists.txt                   # CMake build script for rdr2-cbr.asi & test targets
 ├── cbr.ini                          # Default runtime configuration
 ├── CHECKERBOARD.md                  # Foundational checkerboard rendering paper notes & math
-├── CODEBASE.md                      # Single-file synchronized codebase reference snapshot
+├── CODEBASE.md                      # Single-file synchronized codebase snapshot (93 tracked files)
 ├── CONTRIBUTING.md                  # Contribution guidelines & C++20/GLSL/HLSL standards
+├── HARDWARE.md                      # Target GPU/APU hardware requirements & VRAM analysis
 ├── LICENSE                          # MIT License
 ├── nextImplementationPhase.md       # Master roadmap for Phase 2 runtime interception
 ├── readme.md                        # Project overview & setup guide
 ├── REPORT.md                        # Final architectural engineering & verification report
+├── .gitattributes                   # Repository line-ending & text normalization rules
 ├── .github/workflows/build.yml      # CI: unit tests, glslang/dxc shaders, MinGW syntax, Release ZIP
 │
 ├── docs/                            # Engineering specifications, audits & hardware guides
 │   ├── assets/                      # Architectural pipeline diagrams & visual showcases
 │   │   └── cbr_pipeline_showcase.png # 2200×1400 full-pipeline architecture showcase diagram
-│   ├── PRD.md                       # Product Requirements Document
-│   ├── SRD.md                       # System Requirements Document
-│   ├── SRS.md                       # Software Requirements Specification (IEEE 830)
-│   ├── TRD.md                       # Technical Requirements Document
-│   ├── DEV_PLAN.md                  # Phased Development Roadmap & Milestones
-│   ├── RISK_REGISTER.md             # Risk Analysis & Mitigation Matrix
+│   ├── PRD.md / SRD.md              # Product & System Requirements Documents
+│   ├── SRS.md / TRD.md              # IEEE 830 Software & Technical Requirements
+│   ├── DEV_PLAN.md / RISK_REGISTER.md # Development Roadmap & Risk Mitigation Matrix
+│   ├── DEVLOG_2026-12-01.md         # Live in-game Vulkan hook diagnostic devlog
+│   ├── RAGE_ENGINE_ARCHITECTURE.md  # RAGE engine & Vulkan hook architecture breakdown
+│   ├── ENGINEERING_STANDARDS.md     # Project C++20/shader engineering & security standards
 │   ├── INTEL_CBR_REFERENCE.md       # Intel 2018 2× MSAA / SRT / depth disocclusion breakdown
 │   ├── AMD_VEGA_OPTIMIZATION.md     # AMD Radeon Vega 7 (GCN 5.0 / Wave64) tuning profile
 │   ├── VULKAN_HOOKING_GUIDE.md      # Vulkan detour mechanics, barriers & compute binding
 │   ├── IN_GAME_TEST_REPORT_v1491.md # Live RDR2 v1.0.1491.50 load & VRAM test report
 │   ├── IMPROVEMENTS.md              # Verified implementation changelog & prioritized backlog
 │   ├── REVIEW.md / REVIEW_v4.md     # Architecture, threading & shader audit reviews
-│   └── nextImplementationPhase.md   # Phase 2 detour implementation blueprint
+│   ├── cbr-*.patch                  # Historical audit patch archives
+│   └── checkerboard-rendering-for-real-time-upscaling-on-intel-integrated-graphics.pdf
 │
 ├── include/cbr/                     # Public & internal C++20 architecture headers (13 files)
 │   ├── cbr_engine.h                 # Core engine lifecycle, API selection & frame orchestration
@@ -16371,34 +20172,40 @@ Checkerboard-Rendering/
 │   ├── pattern_scanner.h            # AVX2 SIMD + scalar AOB signature scanner
 │   ├── reconstruction_pass.h        # Compute pipeline, descriptors, barriers & push constants
 │   ├── render_target_manager.h      # Quarter-res 2× MSAA & ping-pong history buffer allocation
-│   └── ui_overlay.h                 # Interactive F11/Insert HUD controls & telemetry OSD API
+│   └── ui_overlay.h                 # Interactive F11/Insert OSD & F9 DebugView API
 │
 ├── src/                             # C++20 implementation modules (13 files)
 │   ├── main.cpp                     # DllMain (pinned module), CBRInitThread & CBR_PluginInit
-│   ├── cbr_engine.cpp               # Anti-cheat/CLI gate, hook retry, push constants & parity
+│   ├── cbr_engine.cpp               # Anti-cheat/CLI gate, system.xml MSAA diagnostics & parity
 │   ├── config.cpp                   # Bounded INI parser/serializer with validation
 │   ├── crash_handler.cpp            # Loader-lock-safe preloaded dbghelp.dll minidump telemetry
 │   ├── hooks.cpp                    # HookManager lifecycle & API routing
-│   ├── hooks_vulkan.cpp             # Scoped Vulkan detours, attachment copy & mid-frame compute trigger
+│   ├── hooks_vulkan.cpp             # Scoped Vulkan detours, PSO/pass scoping & composite trigger
 │   ├── hooks_dx12.cpp               # DXGI + ID3D12CommandQueue/GraphicsCommandList VMT detours
 │   ├── jitter_manager.cpp           # Non-accumulating Strategy A/B projection & sample jitter
 │   ├── logger.cpp                   # Bounded lock-free/queued asynchronous file writer
 │   ├── pattern_scanner.cpp          # AVX2 + scalar IDA pattern scanner (multi-region VirtualQuery)
-│   ├── reconstruction_pass.cpp      # Vulkan + D3D12 compute pipeline, UBO/CBV & dispatch
+│   ├── reconstruction_pass.cpp      # Vulkan + D3D12 compute pipelines, spec constants & GPU timers
 │   ├── render_target_manager.cpp    # VRAM footprint math & VkImage / ID3D12Resource allocation
-│   └── ui_overlay.cpp               # Hotkey gating, live tuning setters & DefaultTelemetryHudCallback
+│   └── ui_overlay.cpp               # F11/F9 hotkeys, live tuning setters & DefaultTelemetryHudCallback
 │
-├── shaders/                         # GPU compute shaders (4 files)
-│   ├── cbr_reconstruct.comp         # Vulkan GLSL compute shader (16×16 Wave32/Wave64)
+├── shaders/                         # GPU compute shaders (5 files)
+│   ├── cbr_reconstruct.comp         # Stage 1 Vulkan GLSL checkerboard/1x compute shader (kEnableICtCp spec constant)
 │   ├── cbr_reconstruct_quad.comp    # Quad-per-thread GLSL shader (8×8, register-shared active samples)
+│   ├── cbr_guided_present.comp      # Stage 2 Guided Present GLSL shader (luminance ratio + chroma + 18×18 RCAS)
 │   ├── cbr_reconstruct.hlsl         # DirectX 12 HLSL compute shader (SM 5.1 / SM 6.0)
 │   └── cbr_resolve_simple.comp      # Spatial-only fallback resolve shader
 │
-└── tests/                           # Portable unit, shader & headless GPU compute tests
-    ├── test_core.cpp                # Config, logger, jitter, push constants, camera UBO, depth & scanner tests
-    ├── test_engine.cpp              # Hook retry, once-per-frame guard, CLI safety gate, parity & HUD tests
-    ├── test_vulkan_headless.cpp     # Headless Vulkan compute dispatch & 3-frame ping-pong readback test (Lavapipe CI)
-    └── check_shader_mapping.py      # 55,296-combination proof of 4-quadrant MSAA & Strategy B hardware coverage
+├── scripts/                         # Verification & arithmetic proof utilities
+│   └── audit_verify.py              # Quadrant coverage, format legality, VRAM & test-count proof
+│
+├── tests/                           # Portable unit, shader & headless GPU compute tests
+│   ├── test_core.cpp                # Config, logger, jitter, push constants, camera UBO, depth & scanner tests
+│   ├── test_engine.cpp              # Hook retry, once-per-frame guard, CLI safety gate, parity & HUD tests
+│   ├── test_vulkan_headless.cpp     # Headless Vulkan Stage-1 & Stage-2 compute test (Lavapipe CI)
+│   └── check_shader_mapping.py      # 55,296-combination proof of 4-quadrant MSAA & Strategy B coverage
+│
+└── vendor/minhook/                  # Vendored MinHook x64 hooking library
 ```
 
 ---
@@ -16467,8 +20274,8 @@ $$C_{\text{spatial}} = \frac{\sum_{k=1}^4 w_k C_k}{\sum_{k=1}^4 w_k}, \quad w_k 
 ## 🚀 How to Install & Run
 
 ### Option A: Download Pre-built Binaries (Recommended)
-1. Open the [Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) page.
-2. Download `rdr2-cbr-v0.1.0-alpha.zip` (includes `rdr2-cbr.asi`, `cbr.ini`, `shaders/`, and `README_INSTALL.txt`) and verify its SHA-256 hash against `SHA256SUMS.txt`.
+1. Open the [Actions](https://github.com/ShreyasP10/Checkerboard-Rendering/actions/workflows/build.yml) or [Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) page.
+2. Download `rdr2-cbr-release.zip` (includes `rdr2-cbr.asi`, `cbr.ini`, `shaders/`, and `README_INSTALL.txt`) and verify its SHA-256 hash against `SHA256SUMS.txt`.
 3. Follow **Step 3: Install into RDR2 from Scratch** below.
 
 ### Option B: Build from Source
@@ -16492,8 +20299,8 @@ cmake --build build --config Release
 
 Build outputs:
 - `build/bin/Release/rdr2-cbr.asi` — Compiled ASI plugin binary.
-- `build/bin/Release/cbr.ini` — Default configuration file.
-- `build/shaders/*.spv` (and `.dxil` when `dxc` is installed) — Compiled compute shaders.
+- `build/bin/Release/cbr.ini` — Copied default configuration file.
+- `build/shaders/Release/*.spv` (also copied to `build/bin/Release/shaders/`, plus `.dxil` when `dxc` is installed) — Compiled compute shaders (`cbr_reconstruct.spv`, `cbr_reconstruct_1x.spv`, `cbr_guided_present.spv`, etc.).
 
 ---
 
@@ -16510,8 +20317,8 @@ Find the folder containing `RDR2.exe`:
 2. Verify integrity before copying (`Get-FileHash dinput8.dll -Algorithm SHA256` against any official checksum, plus Windows Defender scan).
 3. Place `dinput8.dll` directly next to `RDR2.exe`. Remove ASI loaders before launching **Red Dead Online**.
 
-#### 3.3 Deploy CBR Plugin, Config & Shaders
-Copy `rdr2-cbr.asi`, `cbr.ini`, and the `shaders/` folder (containing `cbr_reconstruct.spv` and `cbr_reconstruct_1x.spv`) into your RDR2 root directory:
+#### 3.3 Deploy Plugin, Config & Shaders
+Copy `rdr2-cbr.asi`, `cbr.ini`, and the `shaders/` folder (containing `cbr_reconstruct.spv`, `cbr_guided_present.spv`, and `cbr_reconstruct_1x.spv`) into your RDR2 root directory:
 
 ```text
 Red Dead Redemption 2/
@@ -16520,8 +20327,9 @@ Red Dead Redemption 2/
 ├── rdr2-cbr.asi                 <-- Checkerboard Rendering Mod Plugin
 ├── cbr.ini                      <-- Mod configuration settings
 └── shaders/
-    ├── cbr_reconstruct.spv      <-- Compiled SPIR-V reconstruction shader (2× MSAA)
-    └── cbr_reconstruct_1x.spv   <-- Compiled SPIR-V reconstruction shader (1× APU mode)
+    ├── cbr_reconstruct.spv      <-- Stage 1 reconstruction shader (2× MSAA)
+    ├── cbr_guided_present.spv   <-- Stage 2 guided present shader (luminance ratio + chroma + 18×18 RCAS)
+    └── cbr_reconstruct_1x.spv   <-- Stage 1 single-sample fallback shader (1× mode)
 ```
 
 ---
@@ -16562,10 +20370,12 @@ JitterCompensation = 0.0     ; History reprojection jitter delta multiplier (-1.
 CameraMatrixVerified = false ; Opt-in gate for ViewProj camera motion fallback
 EnableProjectionJitterWrite = false ; Opt-in gate for projection matrix memory writes
 ForcedSceneRenderPassHandle = 0     ; 0 = automatic heuristic; nonzero = pin VkRenderPass handle
+ScopeSampleRateShading = true       ; Limit 2x forced sample shading to geometry/MRT/A2C pipelines
+ShiftOnlyGeometryPasses = true      ; Exclude single-target <=2-draw fullscreen passes from Strategy A shift
 
 [Debug]
 ShowOverlay = false          ; Toggle runtime HUD telemetry state (F11 / Insert in-game)
-DebugView = 0                ; 0=Normal, 1=CBR Mask, 2=Disocclusion, 3=Motion, 4=Raw, 5=Spatial Baseline
+DebugView = 0                ; 0=Normal..5=SpatialBaseline, 6=RawStage1Hdr (cycle live with F9)
 LogToFile = true             ; Writes cbr.log in the RDR2 folder
 LogLevel = Info              ; Debug, Info, Warning, Error
 ```
@@ -16574,7 +20384,7 @@ LogLevel = Info              ; Debug, Info, Warning, Error
 
 ### Step 5: Recommended In-Game Graphics Settings (Story Mode)
 
-> **Note:** Claims below about RDR2's internal passes (TAA velocity generation, VRAM headroom under Ultra textures, and Async Compute interplay) reflect architectural expectations calibrated against `v1.0.1491.50` testing; tune per GPU if VRAM-bound.
+> **Note:** Settings below are calibrated against live RDR2 `v1.0.1491.50` Vulkan testing on Vega 7 & Pascal. Always disable Async Compute (`<asyncComputeEnabled value="false" />`) and FSR 2.0 when running CBR.
 
 1. **Display & Window Settings:**
    - **Screen Type:** **Fullscreen**
@@ -16583,14 +20393,15 @@ LogLevel = Info              ; Debug, Info, Warning, Error
 2. **Advanced Graphics API:**
    - **Unlock Advanced Settings:** **Unlocked**
    - **Graphics API:** **Vulkan** (primary active backend; restart RDR2 if switching from DX12).
-   - **Async Compute:** **Off** (`<asyncComputeEnabled value="false" />` in `system.xml` to prevent cross-queue hazards on shared attachments).
+   - **Async Compute:** **Off** (`<asyncComputeEnabled value="false" />` in `system.xml` to avoid cross-queue hazards on shared attachments).
 3. **Anti-Aliasing & Resolution Scaling (Critical!):**
-   - **Resolution Scale & FSR 2.0:** **Off / 1.0×** (*Must stay 1.0× with FSR 2.0 Off so quarter-res parity maps 1:1 to output pixels*).
-   - **TAA:** **Medium** (ensures foliage/hair resolve cleanly and motion vector buffers remain active without `High` TAA blur).
-   - **MSAA:**
-     - **Discrete GPUs (`MsaaSamples = 2`):** Set in-game **MSAA = 2×** so scene color/depth attachments match `VK_SAMPLE_COUNT_2_BIT`.
-     - **APUs / Vega 7 (`MsaaSamples = 1`):** Set in-game **MSAA = Off** (uses `cbr_reconstruct_1x.spv` with zero MSAA bandwidth tax).
-   - **FXAA:** **Off** (recommended Off to prevent post-filtering blurring).
+   - **For True 2× MSAA Checkerboard Reconstruction (`MsaaSamples = 2`, `SamplingStrategy = StrategyA`):**
+     - **Resolution Scale:** **1/2 (`0.500×`)** (renders quarter-resolution 2× MSAA natively—e.g. `960×540` for `1080p`—and triggers the Stage 1 + Stage 2 composite pipeline).
+     - **MSAA:** **2×** (`<msaa value="1" />` in RDR2 `system.xml`, where `0 = Off, 1 = 2×, 2 = 4×, 3 = 8×`).
+     - **TAA:** **Off** (prevents RAGE TAA from pre-blurring sub-pixel checkerboard geometry before Stage 1).
+     - **AMD FSR 2.0 & FXAA:** **Off**.
+   - **For 1× Single-Sample Spatial Fallback Only (`MsaaSamples = 1`):**
+     - Set **MSAA = Off** (`cbr_reconstruct_1x.spv` + `cbr_guided_present.spv` runs 12-tap EASU + RCAS spatial upscaling only; **no** 2× MSAA temporal checkerboard reconstruction runs in this mode).
 4. **Quality Baseline (4K on 8 GB Pascal GPUs):**
    - Lower **Volumetrics**, **Water**, and **Reflections** to **Medium**; keep **Anisotropic Filtering** at **16×** and reduce **Texture Quality** from **Ultra** to **High** if approaching the 8 GB VRAM ceiling (`237.30 MiB` used by CBR buffers at 4K). On **AMD Vega 7 (512 MB UMA)** laptops, use **1080p** (`59.33 MiB` CBR buffers) and Low/Medium RDR2 presets (`docs/AMD_VEGA_OPTIMIZATION.md`).
 
@@ -16613,18 +20424,22 @@ After launching RDR2 Story Mode, inspect `cbr.log` next to `RDR2.exe`:
 [INFO] Quarter-Resolution 2x MSAA Buffer size: 1920x1080
 [INFO] Total CBR VRAM Footprint: 237.30 MiB (248.83 MB)
 [INFO] Vulkan graphics interception is now ACTIVE.
-[INFO] Vulkan CBR reconstruction compute pipeline created successfully!
+[INFO] Loaded Stage-1 Reconstruction SPIR-V shader (kEnableICtCp=0, MsaaSamples=2).
+[INFO] Loaded Stage-2 Guided Present SPIR-V shader: .../shaders/cbr_guided_present.spv
+[INFO] Sony CBR: ScopeSampleRateShading excluded ... non-geometry 2x MSAA pipeline(s) (depthWrite=0, colorCount<=1).
+[INFO] Sony 2x MSAA Checkerboard active! 960x540->1920x1080 hdrColor=... vel=...(fmt=83,s=2,resolve=1) strat=StrategyA sampleShading=1 guide=1 srgb=1
 ```
 
 #### 6.2 Hotkeys & Debug Visualizations
-- Press **`F11`** or **`Insert`** while RDR2 is the active foreground window to toggle `UIOverlay` telemetry (`GetFormattedTelemetry()` logs/renders current frame parity, buffer resolution, VRAM footprint, and hook status; supports custom `HudRenderCallback`).
-- Set `DebugView` in `cbr.ini` to inspect individual reconstruction stages:
-  - `0` — Normal reconstructed output
+- Press **`F11`** or **`Insert`** while RDR2 is the active foreground window to toggle `UIOverlay` telemetry (logs FPS, Stage 1 + Stage 2 GPU reconstruction times, buffer resolution, VRAM footprint, and active `DebugView`).
+- Press **`F9`** live in-game to cycle `DebugView` through `0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 0` without restarting:
+  - `0` — Normal reconstructed output (Stage 1 + Stage 2 Guided Present)
   - `1` — Checkerboard parity mask (white = natively shaded this frame, black = temporally reconstructed)
   - `2` — Disocclusion heatmap (green = valid history, red = spatial cross-bilateral fallback)
-  - `3` — Motion vector field (`R = Δx`, `G = Δy`)
+  - `3` — Motion vector field (`R = Δx`, `G = Δy`, `B = speed`)
   - `4` — Unresolved quarter-resolution native buffer
   - `5` — Naive spatial baseline resolve (for A/B quality comparison)
+  - `6` — Raw Stage 1 full-res HDR reconstruction (Filmic tonemap only, Stage 2 guide bypassed)
 
 ---
 
@@ -16635,7 +20450,7 @@ After launching RDR2 Story Mode, inspect `cbr.log` next to `RDR2.exe`:
 - **Q: `cbr.log` is never created.**  
   *A:* `dinput8.dll` is missing, blocked by antivirus/SmartScreen, or in the wrong folder. `dinput8.dll`, `rdr2-cbr.asi`, `cbr.ini`, and `shaders/` must sit in the exact same directory as `RDR2.exe`.
 - **Q: Image appears blurry or exhibits checkerboard crawling.**  
-  *A:* Confirm in-game **Resolution Scale** is **Off / 1.0×**, **TAA** is **Medium/High**, `MipLodBias = -1.0` in `cbr.ini`, and switch between `SamplingStrategy = StrategyA` / `StrategyB` (or adjust `JitterCompensation`) if needed.
+  *A:* Confirm `MsaaSamples = 2`, in-game **MSAA = 2×**, **TAA = Off**, **Resolution Scale = 1/2 (`0.500×`)**, **FSR 2.0 = Off**, `MipLodBias = -1.0` in `cbr.ini`, and press **`F9`** to inspect `DebugView = 1 / 2 / 3 / 6` to isolate temporal reprojection vs Stage 2 composite.
 - **Q: Can I use this in Red Dead Online?**  
   *A:* **No.** CBR is strictly for offline Story Mode (`CheckAntiCheatModules()` actively detects multiplayer/anti-cheat environments and refuses injection). Always remove `dinput8.dll` and `.asi` plugins before launching Red Dead Online.
 
@@ -16675,6 +20490,11 @@ JitterScale = 1.0
 JitterDirection = 1
 ProjectionJitterSign = 1
 JitterCompensation = 0.0
+CameraMatrixVerified = false
+EnableProjectionJitterWrite = false
+ForcedSceneRenderPassHandle = 0
+ScopeSampleRateShading = true
+ShiftOnlyGeometryPasses = true
 
 [Debug]
 ShowOverlay = false
@@ -16695,6 +20515,7 @@ mkdir -p shaders/spv
 glslangValidator -V shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct.spv
 glslangValidator -V -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_1x.spv
 glslangValidator -V shaders/cbr_reconstruct_quad.comp -o shaders/spv/cbr_reconstruct_quad.spv
+glslangValidator -V shaders/cbr_guided_present.comp -o shaders/spv/cbr_guided_present.spv
 glslangValidator -V shaders/cbr_resolve_simple.comp -o shaders/spv/cbr_resolve_simple.spv
 glslangValidator -D -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_hlsl.spv
 glslangValidator -D -DCBR_SINGLE_SAMPLE=1 -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_1x_hlsl.spv
@@ -16713,9 +20534,9 @@ python3 scripts/audit_verify.py
 ```
 
 ```bash
-# Strict cross-compile syntax check for all 13 Windows/portable translation units
-for f in logger config jitter_manager render_target_manager reconstruction_pass ui_overlay cbr_engine hooks main hooks_vulkan hooks_dx12 crash_handler pattern_scanner; do
-  x86_64-w64-mingw32-g++ -std=c++20 -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -Iinclude -Ivendor/minhook/include src/$f.cpp
+# Strict cross-compile syntax check matching .github/workflows/build.yml
+for f in logger config jitter_manager pattern_scanner render_target_manager reconstruction_pass ui_overlay cbr_engine hooks main hooks_vulkan hooks_dx12 crash_handler; do
+  x86_64-w64-mingw32-g++ -std=c++20 -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -Werror -Wno-error=cast-function-type -Iinclude -Ivendor/minhook/include src/$f.cpp
 done
 ```
 
@@ -16724,7 +20545,10 @@ done
 <a id="changelog"></a>
 ## Changelog / Recent Updates
 
-### Current (`feature/cbr-pipeline`)
+### Current (`main`)
+* **Two-Stage Shader Split, Guided Luminance+Chroma Composite & Pipeline Scoping:**
+  * Shaders: Split Stage 2 Guided Present into standalone [`shaders/cbr_guided_present.comp`](shaders/cbr_guided_present.comp) with seam-free `18×18` RCAS shared tile (`s_rcasTile[324]`), bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma delta fusion (replacing blurred `540p` EASU + `±0.20` clamped Laplacian), and `DebugView = 1..6` passthrough; added `kEnableICtCp` specialization-constant dead-stripping and removed redundant Step-5 `LinearizeDepth()` calls across GLSL/Quad/HLSL reconstruction shaders.
+  * Runtime & Scoping: Suppressed recursive Stage 1 RCAS when Stage 2 runs, wired independent Stage 1 (`0..1`) + Stage 2 (`2..3`) Vulkan `VkQueryPool` GPU timestamps (`S1` + `S2`), fixed RDR2 `system.xml` `<msaa value="0/1/2/3"/>` mapping in `LogRageSettingsDiagnostics`, added `VK_F9` live `DebugView` cycler (`0..6`), added `ScopeSampleRateShading` to avoid supersampling deferred fullscreen passes, and added `ShiftOnlyGeometryPasses` to skip Strategy A viewport shift on non-geometry fullscreen quads.
 * **Phases 1–7 Pipeline Completion, Security Hardening & Headless Vulkan Verification:**
   * Shaders (`C-05`, `H-05`, `M-01`, `M-02`, `M-07`, `M-08`, Sections 5.4 & 5.6): Quarter-res velocity coordinate downshift (`>> 1`), double-guarded NaN/Inf sanitization, HLSL `g_HistoryDepth.Load` + `cardinalColor[4]` caching, thread-local 2×2 quad register sharing (`cbr_reconstruct_quad.comp` without subgroup extensions), `binding = 7` / `register(b1)` camera-only depth unprojection fallback, and optional 5-tap RCAS sharpening (`SharpeningStrength`, default `0.0`).
   * Vulkan & DX12 Runtime (`C-01..C-04`, `H-02`, `H-03`, `H-06`, `M-03..M-05`): Framebuffer/render-pass attachment inspection (`draws >= 250`), `vkAcquireNextImage2KHR` tracking, ping-pong descriptor sets (`historyColorViewA`/`B`), tracked-layout pre-dispatch & zero-copy barriers, intermediate scene color blit without overwriting UI/HUD overlays, `VkQueryPool` GPU duration timing, selective anisotropic `MipLodBias`, scoped hook teardown, and full D3D12 command queue/list VMT hooks + committed resource/PSO dispatch.
@@ -16856,13 +20680,15 @@ MH_EnableHook(pfn_vkQueuePresentKHR);
 1. **SPIR-V Shader Module Management:**
    - Ensure [shaders/cbr_reconstruct.comp](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/shaders/cbr_reconstruct.comp) is compiled to SPIR-V bytecode (`cbr_reconstruct.spv`) during build time via `glslangValidator -V`.
    - Embed or load the binary at runtime via `vkCreateShaderModule`.
-2. **Descriptor Set Layout:**
-   - Binding 0: `QuarterColorMSAA` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
-   - Binding 1: `QuarterDepthMSAA` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
-   - Binding 2: `HistoryColor` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
-   - Binding 3: `VelocityVectors` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
-   - Binding 4: `ReconstructedOutput` (`VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`)
-   - Binding 5: Push Constants (Dimensions, Parity, Jitter Offsets, Camera Near/Far).
+2. **Descriptor Set Layout (`m_descriptorSetLayout` / `m_pipelineLayout`):**
+   - Binding 0: `u_QuarterColorMSAA` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
+   - Binding 1: `u_QuarterDepthMSAA` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
+   - Binding 2: `u_HistoryColor` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
+   - Binding 3: `u_HistoryDepth` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
+   - Binding 4: `u_Velocity` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`; bound to `swapchainGuide` in Stage 2)
+   - Binding 5: `u_OutputImage` (`VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`; `presentOut` in Stage 2)
+   - Binding 6: `u_OutputDepth` (`VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`)
+   - Binding 7: `CBRCameraData` (`VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER`, std140 matrices & sharpening/composite flags) + 80-byte Push Constants.
 3. **Dispatch Dimensions:**
    - Dispatch workgroups covering the 3840×2160 canvas:
      $$\text{Groups}_X = \lceil 3840 / 16 \rceil = 240, \quad \text{Groups}_Y = \lceil 2160 / 16 \rceil = 135$$
@@ -16911,7 +20737,7 @@ For checkerboard reconstruction to resolve clean geometry, alternating pixels mu
 | **Phase 2.3** | SPIR-V Loader & Compute Pipeline Dispatch | **COMPLETE** | Robust SPIR-V loader, `VkComputePipeline` creation, push constants (80B), and `vkCmdDispatch` |
 | **Phase 2.4** | Render Target Hooking & Resolution Redirection | **COMPLETE** | Intercept `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdEndRenderPass`, scale down to 1080p 2× MSAA |
 | **Phase 2.5** | Camera Jitter Injection / Sample Locations | **COMPLETE** | Strategy A (0.5px viewport jitter) & Strategy B (`VK_EXT_sample_locations`) + AOB camera pattern scanner |
-| **Phase 2.6** | Telemetry, UI Overlay & Performance Tuning | **IN PROGRESS** | Real-time FPS, frame-time graphs & interactive ImGui toggles |
+| **Phase 2.6** | Telemetry, Hotkeys, Stage-2 Split & Pipeline Scoping | **MOSTLY COMPLETE** | `F11`/`Insert` telemetry OSD (`S1`+`S2` `VkQueryPool` timers), `F9` `DebugView` (`0..6`), standalone `cbr_guided_present.comp`, `ScopeSampleRateShading`, and `ShiftOnlyGeometryPasses` complete; visual ImGui swapchain draw layer + DX12 live attachment capture remain Phase 3 |
 
 ---
 
@@ -16926,21 +20752,23 @@ For checkerboard reconstruction to resolve clean geometry, alternating pixels mu
 ## 5. RAGE Engine (RDR2) Runtime Rendering Gotchas & Engineering Countermeasures
 
 ### 5.1 Dithered Effects & Temporal Accumulation (TAA Interplay)
-* **The Gotcha:** RDR2 uses stippled, dithered subpixel patterns for Screen-Space Ambient Occlusion (SSAO), soft contact shadows, character hair/beard alpha cards, and foliage. If in-game TAA is turned Off, the RAGE engine ceases generating its primary velocity buffer and exposes raw dither dots. Conversely, if both in-game TAA and CBR's `HistoryWeight = 0.90` run back-to-back, temporal history becomes double-damped, resulting in excessive blurring and ghost trails on foliage and horse manes.
+* **The Gotcha:** RDR2 uses stippled, dithered subpixel patterns for Screen-Space Ambient Occlusion (SSAO), soft contact shadows, character hair/beard alpha cards, and foliage. Meanwhile, running RAGE TAA *before* or on top of Sony 2× MSAA checkerboard frames pre-blurs sub-pixel geometric contrast and adds ghosting/halos, whereas turning TAA Off preserves clean MSAA coverage as long as MSAA velocity (`#018`, `VK_FORMAT_R16G16_SFLOAT`, `samples=2/4`) is captured and resolved (`CanResolveToVelocity`).
 * **Countermeasure:**
-  1. Default `HistoryWeight` is adjusted to **`0.85`** in [cbr.ini](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/cbr.ini) (with a recommended range of `0.75`–`0.85` when in-game TAA is active).
-  2. Subpixel camera projection jitter is decoupled from the game's Halton sequence (see Section 5.5), ensuring that RDR2's native TAA and CBR operate on aligned phase offsets.
+  1. Default `HistoryWeight` remains **`0.90`** in [cbr.ini](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/cbr.ini) (`LogRageSettingsDiagnostics` warns when `<taa>` is enabled alongside 2× CBR and recommends **TAA = Off** + **MSAA = 2×** for sharpest checkerboard reconstruction).
+  2. MSAA velocity targets (`fmt=83, samples=2/4`) are resolved via `vkCmdResolveImage` into `res.velocity` (`1x`), keeping motion reprojection active even with TAA Off.
+  3. Subpixel camera projection jitter is decoupled from the game's Halton sequence (see Section 5.5) when `EnableProjectionJitterWrite = true`.
 
-### 5.2 Opaque Deferred vs. Forward Translucent Render Passes
+### 5.2 Opaque Deferred vs. Forward Translucent & Fullscreen Render Passes
 * **The Gotcha:** RDR2 separates its rendering pipeline into:
-  1. Deferred G-buffer pass (opaque geometry, terrain, structures)
-  2. Async compute passes (volumetric clouds, fog, atmospheric scattering)
-  3. Clustered deferred lighting passes
-  4. Forward translucent pass (glass, water surfaces, alpha-blended particles)
-  5. Post-processing (bloom, tonemapping, depth of field) and UI compositing.
-  If CBR downscales the early G-buffer pass and immediately resolves/blits mid-frame on `vkCmdEndRenderPass`, downstream forward lighting or translucent passes may receive mismatched resolutions or operate without reconstruction.
+  1. Early Depth Pre-Pass (`colorCount == 0`, `draws ~248`) and multi-pass G-Buffer geometry (`LOAD` / `CLEAR` across `#006..#023`, `draws = 12..116`)
+  2. Async compute passes (when `<asyncComputeEnabled value="true" />` — disabled recommended)
+  3. Single-target fullscreen deferred lighting / post-FX passes (`colorCount == 1`, `draws <= 2`)
+  4. Forward translucent pass and Post-processing / UI compositing.
+  Applying Strategy A `+0.5 px` viewport shift or `minSampleShading = 1.0f` globally to single-target deferred fullscreen passes adds horizontal 1 px seam clipping, UV drift, and 2× fragment shader cost on Vega APUs.
 * **Countermeasure:**
-  In [src/hooks_vulkan.cpp](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/src/hooks_vulkan.cpp), render pass tracking filters for HDR color + depth attachment candidates (`rpCandidateGeometryPass`) and enforces a threshold of $\ge 250$ draw calls. All sub-passes sharing G-buffer attachments are downscaled consistently, and `OnScenePassEnd` executes exactly once per frame (`m_lastDispatchedFrame.exchange(currentFrame)`) right before post-processing and UI passes begin.
+  1. In [src/hooks_vulkan.cpp](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/src/hooks_vulkan.cpp), `HandleEndRenderPassCommon` gates full-res capture on `rpCandidate && drawThresholdMet` (`draws >= 8u || (hasIndirectCnt && draws >= 2u)`), and `OnScenePassEnd` / `TryClaimFrameDispatch` executes at most once per frame.
+  2. `ScopeSampleRateShading = true` limits forced `sampleShadingEnable = VK_TRUE, minSampleShading = 1.0f` in `Hooked_vkCreateGraphicsPipelines` to depth-writing / MRT / alpha-to-coverage 2× MSAA geometry pipelines.
+  3. `ShiftOnlyGeometryPasses = true` tracks per-`VkRenderPass` `maxDrawsSeen` and excludes single-target (`rpColorCount == 1`) fullscreen quads (`maxDrawsSeen <= 2`) from Strategy A viewport shift while keeping all G-buffer and depth geometry passes shifted identically.
 
 ### 5.3 Camera Cutscenes, Scope Zooms, and Lighting Transitions
 * **The Gotcha:** During camera angle transitions in cutscenes, rapid sniper scope zooming, or transitions between interior and exterior spaces, $100\%$ of the temporal history buffer becomes invalid in a single frame. Previously, `ResetHistory()` merely flipped the ping-pong index to `0u` without forcing `u_FrameIndex = 0` in push constants, causing the shader to blend up to $90\%$ of the stale camera frame for 1 to 2 frames.
@@ -16951,9 +20779,9 @@ For checkerboard reconstruction to resolve clean geometry, alternating pixels mu
   4. In `SetCameraMatrices()`, cumulative matrix deltas exceeding a cut threshold ($\Delta > 15.0$) automatically invoke `ForceHistoryReset()`.
 
 ### 5.4 Dynamic Resolution & Windowed Borderless Alt-Tabbing
-* **The Gotcha:** Pressing Alt+Enter, Alt+Tab, or changing monitor displays prompts RDR2 to recreate swapchains or resize render extents. While `vkDeviceWaitIdle` prevents in-flight command crashes, internal tracking maps (`g_images`, `g_imageViews`, `g_framebuffers`, `g_renderPasses`) in [src/hooks_vulkan.cpp](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/src/hooks_vulkan.cpp) can retain stale pointers that collide with recycled driver handles.
+* **The Gotcha:** Pressing Alt+Enter, Alt+Tab, or changing monitor displays prompts RDR2 to recreate swapchains or resize render extents. Early implementations cleared all Vulkan tracking maps (`g_images`, `g_imageViews`, `g_framebuffers`, `g_renderPasses`) inside `Hooked_vkDestroySwapchainKHR`, which broke RAGE 8 because RDR2 creates its device-owned `VkRenderPass` objects once at startup and reuses their handles across swapchain recreations—causing G-Buffer passes (`0x50EAE040`) to become untracked and bypass HDR+Depth filtering.
 * **Countermeasure:**
-  Inside `Hooked_vkCreateDevice` and `Hooked_vkDestroySwapchainKHR`, `g_attachmentMutex` is locked and all tracking maps (`g_images`, `g_imageViews`, `g_framebuffers`, `g_renderPasses`) are explicitly cleared, guaranteeing that recycled Vulkan handles never inherit stale metadata across swapchain lifecycles.
+  `Hooked_vkCreateDevice` and `UninstallVulkanHooks` clear all tracking maps (`g_images`, `g_imageViews`, `g_framebuffers`, `g_renderPasses`), while individual `Hooked_vkDestroyImage`, `Hooked_vkDestroyImageView`, `Hooked_vkDestroyFramebuffer`, and `Hooked_vkDestroyRenderPass` detours erase destroyed handles immediately. `Hooked_vkDestroySwapchainKHR` intentionally purges ONLY swapchain-specific state (`g_swapchainImages`, `g_activeSwapchain`, `g_verifiedSceneRenderPass`), preserving persistent `VkRenderPass` classification across Alt+Tab and fullscreen/borderless transitions.
 
 ### 5.5 Overwriting Halton Subpixel Jitter to Prevent Double-Jittering
 * **The Gotcha:** When in-game TAA is active, RDR2 continuously injects a Halton subpixel jitter sequence into elements `proj[8]` and `proj[9]` of its camera projection matrix. In Strategy A, adding CBR's $1.0\text{ px}$ subpixel shift on top of an unknown Halton offset shifts rasterization off the exact $(0.25, 0.25)$ and $(0.75, 0.75)$ diagonal sample centers required by `MapPixelToSample`.
@@ -17018,6 +20846,37 @@ For checkerboard reconstruction to resolve clean geometry, alternating pixels mu
   Boosting temporal blend weight to $0.96$ on static frames completely damps 30 Hz parity shimmer to imperceptible levels.
 
 
+
+### 5.16 Empirical RDR2 RAGE 8 Multi-Pass Deferred Architecture Telemetry
+* **Observed Frame Behavior (`cbr.log` + `rdr2 video cbr issue.mp4`):**
+  1. RDR2 on Vulkan splits opaque G-Buffer geometry across multiple SDR MRT `VkRenderPass` invocations (`0x50EAE040`: `candidate=0, hdr=0, depth=1(fmt=126), colors=5(firstFmt=43 R8G8B8A8_SRGB)`, recorded in `cbr.log` across batches of `40, 106, 86, 17, 288` draws per frame alongside depth/stencil `0x941E3430`, plus secondary passes `0x4EC3D880` and `0x73D7CBE0`).
+  2. When swapchain recreation wiped `g_renderPasses`, `0x50EAE040` bypassed the tracked filter (`draws=288 >= 250`), shrinking only G-Buffer rasterization + depth into the top-left `960x540` quadrant while downstream deferred lighting and post-processing left native-size surrounding regions frozen (`18.9-24.6 FPS` in `cbr.log`, `19 FPS` OSD, `3.367-4.701 ms` compute overhead).
+  3. Downstream lighting resolves into an offscreen `R16G16B16A16_SFLOAT` (`fmt=97`) HDR target (`0x8AB02230`), with tracked HDR+Depth pass `0x50EB0E80` executing only `36` draws (`< 250` single-pass threshold) and full-screen deferred lighting / TAA / post work heavily utilizing compute dispatches (`vkCmdDispatch`).
+* **Countermeasure & Active Telemetry:**
+  1. `HandleBeginRenderPassCommon` in [src/hooks_vulkan.cpp](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/src/hooks_vulkan.cpp) now strictly enforces `rpCandidateGeometryPass` whenever `g_renderPasses` is populated (and requires `!colorIsSwapchain && hasHdrAndDepth` otherwise), preventing SDR MRT G-Buffer passes (`fmt=43`) from falsely triggering quarter-resolution viewport downscaling.
+  2. Bounded telemetry (`[DIAG-HDR]` for unique `rpCandidate` HDR+Depth passes with `draws >= 1`, and `Hooked_vkCmdDispatch` `[DIAG-DISP]` logging up to 24 unique `(gx, gy, gz)` compute grids for `frameIndex >= 300`) identifies whether RDR2's heavy Deferred Lighting runs in a low-draw HDR graphics pass or `vkCmdDispatch` compute shaders—guiding either low-draw HDR pass tuning or full pre-TAA compute/buffer scaling in the next milestone.
+
+---
+
+### 5.17 RAGE 8 Native Resolution Scale (`1/2` = `960×540`) Single-Pass 12-Tap EASU + `16×16` LDS RCAS Composite
+* **Problem Evolution (Observed in Live Test 2 `rdr 2 2nd test.mp4` + `cbr.log`):**
+  1. Using RDR2's built-in `Resolution Scale = 1/2` (`960×540`) with `TAA = Medium` runs G-Buffers, Depth (`0x7746B810`, `fmt=130`), Velocity (`0x82C44BA0`), Deferred Lighting, and Volumetrics at `960×540` in lockstep before compositing into the `1920×1080` swapchain (`fmt=44`).
+  2. The initial two-pass native-scale prototype (`ce0fa0b`, `d6e2d03`) hooked `960×540 -> 1080p` cleanly without border corruption, but running Pass-1 temporal variance-clipping + `0.90` history blend on top of already-resolved `TAA = Medium` frames kept world output blurry, while Pass-1 (`4.499 ms`) + Pass-2 + redundant `D32S8`/`RG16F` copies + ~32 unbatched `vkCmdPipelineBarrier` calls dropped frame rate to `26 FPS` in Valentine dusk.
+* **Countermeasure (`95f6b2a`):**
+  1. `ExecuteNativeQuarterEasuComposite(...)` in [src/reconstruction_pass.cpp](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/src/reconstruction_pass.cpp) and [src/hooks_vulkan.cpp](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/src/hooks_vulkan.cpp) (`TryConsumeNativeQuarterComposite`) replaces the two-pass temporal loop with a single spatial dispatch (`4` batched `TransitionImageBarriers`, skipping `D32S8`/`RG16F` copies and `history*` buffers, timed via `VkQueryPool` in `RecordDispatchWithGpuTimer`).
+  2. `RunGuidedTonemapPresent()` in [shaders/cbr_reconstruct.comp](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/shaders/cbr_reconstruct.comp) combines a `12×12` LDS preload (`s_easuFilmic[144]`, `s_easuBias[144]`), `pow()`-free sRGB/ACES approximation, 12-tap directional EASU (`EasuFilter12` Lanczos2 with anti-ringing), bounded `[-0.25, +0.25]` filmic bloom/LUT preservation, and `16×16` LDS (`s_rcasTile[256]`) 5-tap display-space RCAS (`0` global RCAS reads).
+  3. Tuned `cbr.ini` (`MipLodBias = -1.0`, `SharpeningStrength = 0.55`) and `system.xml` (`anisotropicFiltering = 16`, `POMQuality = Medium`, `decalQuality = High`).
+
+For the full chronological **Problem → Root Cause → Resolution → CI/Live Verification** record of initial CI/build milestones on `2026-12-01`, see [docs/DEVLOG_2026-12-01.md](docs/DEVLOG_2026-12-01.md).
+
+### 5.18 Two-Stage Native-Quarter 2× MSAA Sony CBR (`cbr_guided_present.comp` & `705c8e1`)
+* **Problem Evolution (Observed in Live 2× MSAA Test `c56621a` on Vega 7):**
+  1. Native-quarter 2× MSAA (`960×540 -> 1920×1080`) captured `hdrColor` (`fmt=97, s=2`), `depth` (`fmt=130, s=2`), and MSAA-resolved velocity (`fmt=83, s=2, resolve=1`), but Stage 2 (`RunGuidedTonemapPresent` embedded inside `cbr_reconstruct.comp`) discarded Stage 1's 1080p color in favor of 540p EASU + clamped Laplacian (`±0.20`), overwrote `DebugView = 1..5`, caused 16×16 RCAS grid seams, inflated `cbr_reconstruct_1x.spv` to 5 shared arrays, left `ICtCp` `pow(..., 0.25)` live in VGPRs, and shifted fullscreen deferred quads while forcing `minSampleShading = 1.0f` globally.
+  2. `LogRageSettingsDiagnostics` also misread RDR2's `system.xml` `<msaa value="1" />` (which encodes `0=Off, 1=2x, 2=4x, 3=8x`).
+* **Countermeasure (`705c8e1`):**
+  1. Split Stage 2 into standalone [`shaders/cbr_guided_present.comp`](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/shaders/cbr_guided_present.comp) with a seam-free `18×18` RCAS shared tile (`s_rcasTile[324]`), bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma delta fusion over `swapchainGuide`, `DebugView = 1..5` passthrough, and new **`DebugView = 6` (`RawStage1Hdr`)**.
+  2. Optimized Stage 1 ([`shaders/cbr_reconstruct.comp`](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/shaders/cbr_reconstruct.comp), [`shaders/cbr_reconstruct_quad.comp`](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/shaders/cbr_reconstruct_quad.comp), [`shaders/cbr_reconstruct.hlsl`](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/shaders/cbr_reconstruct.hlsl)): added `kEnableICtCp` specialization-constant dead-stripping via `VkSpecializationInfo`, suppressed recursive Stage 1 RCAS when Stage 2 runs, and reused Step-1 `cardinalLinear` depths in Step 5.
+  3. Added 4-timestamp `VkQueryPool` tracking (`S1` + `S2`), fixed `<msaa value="0/1/2/3"/>` diagnostics, added `VK_F9` `DebugView` cycler (`0..6`), and gated `ScopeSampleRateShading` + `ShiftOnlyGeometryPasses`.
 ````
 
 <a id="reportmd"></a>
@@ -17026,9 +20885,9 @@ For checkerboard reconstruction to resolve clean geometry, alternating pixels mu
 # RDR2 Checkerboard Rendering (CBR)
 ## Final Architectural Specification & Review Report
 
-**Date:** October 2026
+**Date:** October 2026 (Updated December 2026 for Stage-2 Guided Present & Pipeline Scoping)
 **Project Lead:** Shreyas Pawar
-**Target Environment:** Red Dead Redemption 2 (Vulkan / DX12 ASI Mod), targeting 4K reconstruction on Pascal architectures (e.g., GTX 1070 Ti).
+**Target Environment:** Red Dead Redemption 2 (Vulkan / DX12 ASI Mod), targeting 4K reconstruction on Pascal (e.g., GTX 1070 Ti) and 1080p Native-Quarter 2× MSAA CBR on Vega APUs.
 
 ---
 
@@ -17056,10 +20915,10 @@ The plugin intercepts the presentation layer and command recording passes of the
 * **PatternScanner:** IDA-style wildcard AOB scanner with RIP-relative resolution and SEH memory protection to automatically discover camera projection matrices.
 * **RenderTargetManager:** Manages Vulkan/DX12 VRAM allocations (237.30 MiB / 248.83 MB for 4K CBR; auxiliary output storage buffers omitted via Item M-06).
 * **ReconstructionPass:** 
-  - Manages internal `VkDescriptorPool` and 8-binding `VkDescriptorSet` (bindings 0–6 for MSAA color/depth, history color/depth, velocity, and output storage; binding 7 for `CBRCameraData` UBO).
-  - Synchronizes execution using explicit `vkCmdPipelineBarrier` memory transitions.
-  - Dispatches `cbr_reconstruct.comp` (or `cbr_reconstruct_quad.comp` using thread-local quad register sharing without requiring subgroup extensions).
-  - Implemented closest-depth motion-vector dilation, temporal history reprojection, depth delta disocclusion testing, and YCoCg / RGB / ICtCp neighborhood variance clipping.
+  - Manages internal `VkDescriptorPool`, dual ping-pong & Stage-2 present `VkDescriptorSet`s (bindings 0–6 for color/depth/history/velocity/output; binding 7 for `CBRCameraData` UBO), and 4-timestamp `VkQueryPool` tracking (`S1` + `S2`).
+  - Synchronizes execution using batched `vkCmdPipelineBarrier` memory transitions (`TransitionImageBarriers`).
+  - Dispatches Stage 1 (`cbr_reconstruct.comp`, `cbr_reconstruct_1x.spv`, or `cbr_reconstruct_quad.comp` with `kEnableICtCp` `VkSpecializationInfo` dead-stripping and Step-1 cached `cardinalLinear` depths) followed in native-quarter mode by standalone Stage 2 (`cbr_guided_present.comp` using HDR-to-SDR luminance ratio + high-frequency chroma delta + seam-free `18×18` RCAS).
+  - Implements closest-depth motion-vector dilation, MSAA `R16G16_SFLOAT` velocity resolution, temporal history reprojection, depth delta disocclusion testing, and YCoCg / RGB / ICtCp neighborhood variance clipping.
 
 ## 4. Software Requirements Document (SRD) - Security & Robustness
 The latest audit (v0.1.0-alpha) identified and resolved key operational risks for ASI mods:
@@ -17070,7 +20929,7 @@ The latest audit (v0.1.0-alpha) identified and resolved key operational risks fo
 ## 5. Development Plan (DEV_PLAN) & Changelog
 * **Phase 1 (Complete):** Core architecture, config systems, memory allocation logic, and robust temporal reconstruction shaders (GLSL & HLSL).
 * **Phase 2 (Complete):** Live Vulkan MinHook detours (`vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdSetSampleLocationsEXT`), dynamic resolution redirection, Strategy A & B sampling, AOB pattern scanner, descriptor pool/set allocation, barrier synchronization, and GitHub CI/CD automated release packaging (`v0.1.0-alpha`).
-* **Phase 2.6 & Phase 3 (Active Focus):** Real-time Dear ImGui telemetry overlay (F11/Insert toggle) and DirectX 12 parity hooking via dummy device swapchain VMT method.
+* **Phase 2.6 & Stage-2 Guided Present (Active Focus):** Real-time telemetry OSD (`F11`/`Insert`, Stage 1 + Stage 2 GPU durations) and live `DebugView` cycler (`F9`, modes `0..6`) are complete alongside Stage-2 guided present (`cbr_guided_present.comp`), `ScopeSampleRateShading`, and `ShiftOnlyGeometryPasses`; visual ImGui draw overlay and live DX12 in-engine attachment capture remain open.
 
 ## 6. Risk Register
 | Risk | Impact | Mitigation Status |
@@ -17104,7 +20963,7 @@ The latest audit (v0.1.0-alpha) identified and resolved key operational risks fo
   - *C-02 Resolved:* Handled 2× MSAA passes without inline 1× resolve attachments via separate blit/resolve path.
   - *1× Single-Sample ASO Mode (Vega 7 APU Support):* Added `MsaaSamples` (`1` or `2`, default `2`) to `CBRConfig` and `cbr.ini`. Enables DDR4-bound integrated APUs running at 720p/1080p with in-game MSAA Off to bind `sampler2D` (`cbr_reconstruct_1x.spv`) and single-sample `quarterColor`/`quarterDepth`, eliminating 2× MSAA bandwidth overhead.
   - *5.1 Step 3 Blit Restore Transition:* Explicit `restoreDstStage = kVkPipelineStageColorAttachmentOutputBit` with `COLOR_ATTACHMENT_WRITE_BIT | COLOR_ATTACHMENT_READ_BIT` ensures subsequent UI/post passes observe complete blit image writes.
-* **Scene Pass Identification (Section 5.2):** **Present & Hardened** — `Hooked_vkCreateRenderPass` and `Hooked_vkCreateRenderPass2`/`KHR` inspect attachment formats and sample counts (`RecordTrackedRenderPass`), and `Hooked_vkCmdEndRenderPass` gates on `rpCandidate && draws >= 250 && !colorIsSwapchain`. Verified depth `finalLayout == SHADER_READ_ONLY_OPTIMAL` and `config.forcedSceneRenderPassHandle` override.
+* **Scene Pass Identification & Pipeline Scoping (Section 5.2):** **Present & Hardened** — `Hooked_vkCreateRenderPass` and `Hooked_vkCreateRenderPass2`/`KHR` inspect attachment formats and sample counts (`RecordTrackedRenderPass`), and `Hooked_vkCmdEndRenderPass` gates on `rpCandidate && drawThresholdMet && !colorIsSwapchain` (`draws >= 8u || (hasIndirectCnt && draws >= 2u)`). `ScopeSampleRateShading` limits forced 2× per-sample shading to depth-writing / MRT / alpha-to-coverage pipelines, and `ShiftOnlyGeometryPasses` excludes single-target fullscreen quads (`maxDrawsSeen <= 2`) from Strategy A viewport shift. Verified depth `finalLayout` handling and `config.forcedSceneRenderPassHandle` override.
 * **DirectX 12 Parity (Section 5.3):** **Present & Hardened** — `CreateDX12Pipeline` (RootSignature + Compute PSO + runtime D3DCompile fallback + b1 camera CBV), `DispatchDX12` (resource barriers + descriptor table binding), and command-list VMT hooks (`ExecuteCommandLists`, `RSSetViewports`, `RSSetScissorRects`, `OMSetRenderTargets`, `DrawInstanced`, `DrawIndexedInstanced`) are implemented with official MSVC VMT indices (OMSetRenderTargets 46, RSSetViewports 21, ExecuteCommandLists 10).
   - *C-03 Resolved:* Saves and restores game descriptor heaps and compute PSO before and after CBR compute dispatch.
   - *H-02 Resolved:* Gated `OnScenePassEnd` and root signature/heap restoration behind `dx12InputsCaptured` safety check so D3D12 fails open cleanly without executing compute reconstruction over uninitialized buffers or corrupting root parameters.
@@ -17113,9 +20972,9 @@ The latest audit (v0.1.0-alpha) identified and resolved key operational risks fo
 * **Motion Vector Fallback & Matrix Gating (Section 5.4):** **Present & Guarded** — `CBRCameraUniforms` UBO (binding = 7 / register(b1)), `InvertMatrix4x4`, and `SetCameraMatrices` are implemented. Gated behind `cam.u_HasCameraMatrices != 0u` to prevent unvalidated ViewProj corruption.
   - *H-01 Resolved:* Removed duplicate `SetCameraMatrices` call in `CBREngine::OnBeginFrame()` and added floating-point difference check in `ReconstructionPass::SetCameraMatrices()` so intra-frame duplicate calls do not clobber `prevViewProj` to identity.
   - *M-02 Resolved:* Perspective cotangent bounds validation in `PatternScanner::GetCameraProjectionMatrix` ($0.2 \le \cot \le 5.0$) safely falls back to pure Strategy A viewport shift if camera scanning matches stale or dead memory.
-* **In-Game ImGui Overlay & GPU Telemetry (Section 5.5):** **Decoupled API Contract** — Telemetry state management, hotkeys, and `GetFormattedTelemetry()` are present with `RegisterHudRenderCallback`; Dear ImGui draw backend remains planned for Phase 3.
-  - *H-03 Resolved:* In `DispatchVulkan()`, prevented ~0.001 ms CPU time flicker when `vkGetQueryPoolResults` returns `VK_NOT_READY` by preserving the last valid GPU dispatch measurement. Added headerless `timestampPeriod` extraction from `VkPhysicalDeviceProperties` at offset 796 on 64-bit so GPU timing functions reliably across headerless and SDK builds.
-* **Contrast Adaptive Sharpening (Section 5.6 & M-02):** **Present & Symmetrical** — Symmetric 5-tap RCAS with duplicate diagonal tap deduplicated (`(kCardinal[i].x, kCardinal[i].y != 0 ? kCardinal[i].y : 1)` mapping `i=2→(1,−1)` and `i=3→(1,1)`).
+* **In-Game HUD Telemetry & GPU Timing (Section 5.5):** **Complete Telemetry API (`F11`/`Insert` & `F9`)** — Telemetry state management, `VK_F11`/`Insert` OSD toggle, `VK_F9` `DebugView` cycler (`0..6`), and `GetFormattedTelemetry()` (`S1` + `S2` durations) are active; custom Dear ImGui draw backend remains planned for Phase 3.
+  - *H-03 Resolved:* In `RecordDispatchWithGpuTimer()`, prevented ~0.001 ms CPU time flicker when `vkGetQueryPoolResults` returns `VK_NOT_READY` by preserving the last valid GPU dispatch measurement. Added headerless `timestampPeriod` extraction from `VkPhysicalDeviceProperties` at offset 720 on 64-bit (712 on 32-bit, `static_assert`ed against SDK headers) across Stage 1 (`0..1`) and Stage 2 (`2..3`) timestamps.
+* **Two-Stage Guided Present & Seam-Free RCAS (Section 5.6 & M-02):** **Split & Upgraded** — Stage 2 runs standalone in [`shaders/cbr_guided_present.comp`](shaders/cbr_guided_present.comp) with bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma delta fusion and a `18×18` shared-memory RCAS tile (suppressing Stage 1 RCAS when Stage 2 runs, plus `kEnableICtCp` `VkSpecializationInfo` dead-stripping and cached `cardinalLinear` reuse in Stage 1).
 * **HDR / scRGB Dynamic Variance Floor (Section 5.7):** **Present & Scaled** — Dynamic std-dev floor scaling `max(rawStdDev, max(vec3(0.005), abs(mean) * 0.01))` across GLSL, Quad, and HLSL compute shaders, preserving HDR specular highlights.
 * **Asynchronous Compute (Section 5.8):** **Intentionally Synchronous** — Kept on graphics queue to prevent cross-queue semaphore hazards on Pascal GP104.
 * **Halton Jitter (Section 5.9):** **Intentionally Omitted** — Rejects Halton jitter with fallback warning to preserve 100% 4-quadrant checkerboard coverage.
@@ -17130,9 +20989,9 @@ The headless verification pipeline executes in GitHub Actions CI using headless 
   1. `cbr_core` — Unit tests covering configuration parsing, logger buffering, thread-safe access, jitter calculation, math invariants, and `ValidateImageTransfer`.
   2. `cbr_engine` — Lifecycle tests verifying engine initialization, swapchain transitions, graphics API detection, and VRAM footprint assertions (237.30 MiB at 4K).
   3. `cbr_engine_auto` — API autodetection tests selecting Vulkan or DX12 based on active module exports.
-  4. `cbr_vulkan_headless` — Headless Vulkan compute execution allocating resources, binding descriptors, and dispatching 3 frames of ping-pong history feedback via Lavapipe.
-  5. `cbr_shader_mapping` — Mathematical verification across 55,296 coordinate combinations, 100% 4-quadrant sample coverage, and 272 velocity shift/clamp boundary tests.
-* **Compiler & Syntax Verification:** Verified under GCC/Clang with `-Wall -Wextra -Wpedantic`, MinGW cross-compilation syntax checks, and MSVC Release builds with security flags enabled.
+  4. `cbr_vulkan_headless` — Headless Vulkan compute execution allocating resources, binding descriptors, dispatching 3 frames (`frame < 3`) of 2× MSAA ping-pong feedback + `cbr_reconstruct_1x.spv` + standalone Stage 2 (`cbr_guided_present.spv`) via Lavapipe.
+  5. `cbr_shader_mapping` — Mathematical verification across 55,296 coordinate combinations, 100% 4-quadrant sample coverage, 272 velocity shift/clamp cases, and Stage 2/ICtCp source consistency checks.
+* **Compiler & Syntax Verification:** Verified under GCC/Clang with `-Wall -Wextra -Wpedantic`, MinGW cross-compilation syntax checks (`-Werror`), and MSVC Release builds with `/sdl /guard:cf`.
 
 ### 8.2 In-Engine Verification & Critical Defect (C-01) Guardrails
 * **`quarterDepth` Format Alignment:** `res.quarterDepth` in `RenderTargetManager::CreateVulkanResources` is allocated as `VK_FORMAT_D32_SFLOAT` (126) with aspect mask `VK_IMAGE_ASPECT_DEPTH_BIT` (2u). This matches RDR2's scene depth buffer format, satisfying `VUID-VkImageCopy-aspectMask-00142`.
@@ -17170,7 +21029,7 @@ Since the initial prototype release, the CBR pipeline has undergone extensive ar
 | :--- | :--- | :--- |
 | *"Active MinHook detours across the Vulkan pipeline (15+ entry points)"* | **Fully Implemented; CI Verified** | `InstallVulkanHooks` creates all 15+ listed detours via MinHook on loader exports. M-11 resolved: partial failure does not report ACTIVE. Verified across 3-frame Lavapipe CI tests; live in-engine RenderDoc capture protocol scheduled per Section 6. |
 | *"capturing rendered geometry into quarter-res 2× MSAA buffers"* | **Hardened via Transfer Gate** | `RenderTargetManager::ValidateImageTransfer(srcMeta, dstMeta, isBlit)` centralizes format compatibility, aspect mask, sample count (2× MSAA required), and transfer usage flags (`TRANSFER_SRC`/`DST`), failing open safely if in-game MSAA is Off (C-02 & H-07 resolved). |
-| *"blitting the reconstructed output into the intermediate full-res scene color target without overwriting UI/HUD overlays"* | **Qualified via Geometry Gate** | Blit targets the tracked 1× offscreen target (never swapchain). Viewport/scissor redirection is qualified by candidate geometry pass inspection (`slot->rpCandidateGeometryPass && !slot->colorIsSwapchain && !slot->reconstructionDoneThisFrame`), preventing UI/HUD overlays from being shrunk (C-04 resolved). |
+| *"blitting the reconstructed output into the intermediate full-res scene color target without overwriting UI/HUD overlays"* | **Qualified via Geometry & Composite Gates** | Blit targets the tracked 1× offscreen target (never swapchain) in viewport-downscale mode, or runs `ExecuteNativeQuarter2xCbrComposite` (Stage 1 + Stage 2 Guided Present) cleanly right before present. Viewport/scissor redirection is qualified by candidate geometry pass inspection (`rpCandidateGeometryPass && !colorIsSwapchain && !CBREngine::Get().HasDispatchedThisFrame()`) and `ShiftOnlyGeometryPasses`, preventing UI/HUD and single-target deferred quads from shifting (C-04 resolved). |
 | *"mutual-exclusive Strategy A / Strategy B sampling"* | **Hardened & Hardware Verified** | Mutual exclusivity enforced in `Hooked_vkCmdSetViewport`. Strategy B hardware sample locations `(0.75, 0.75)/(0.25, 0.25)` (Frame 0) and `(0.25, 0.75)/(0.75, 0.25)` (Frame 1) verified against `MapPixelToSample` with stationary viewport (`shiftDir = 0`), verified across 196 hardware points in `check_shader_mapping.py` (H-01 resolved). |
 | *"selective −1.0 MipLodBias on anisotropic mipmapped samplers"* | **True** | `Hooked_vkCreateSampler` gates on `maxLod > 1.0 && anisotropyEnable && REPEAT` address modes. Shader-side `u_MipLodBias` push constant is preserved for 80-byte ABI compatibility (M-05). |
 | *"verify 100% coordinate-mapping equivalence across 55,296 combinations"* | **True & Expanded** | Verified across 55,296 combinations comparing clamped C++, GLSL, and HLSL sample mappings (including right-edge clamp and Strategy B hardware sample positions), and independently verified via C++ simulation in `test_core.cpp:281-371`. |
@@ -17178,7 +21037,7 @@ Since the initial prototype release, the CBR pipeline has undergone extensive ar
 | *"loader-lock-safe preloaded dbghelp.dll minidumps"* | **True & Hardened** | `LoadLibraryExA(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` in `Install()`; filter uses pre-opened file handles. Hardened in Section 4 with SEH `__try / __except` and heap corruption (`0xC0000374`) minidump bypass. |
 | *"CheckAntiCheatModules() so CBR remains inert outside offline Story Mode"* | **Two-Tier Defense** | Launch arguments checked at startup (`-rdo`, `-scOnlineOnly`, `-Multiplayer`) + periodic scan every 300 frames in `OnPostPresent` to disable CBR on late-loaded online modules (RSK-13). |
 | *"HistoryWeight = 0.90 / SharpeningStrength = 0.0 default"* | **True (Reconciled in cbr.ini)** | Shipped `cbr.ini` lines 46 & 65 set `HistoryWeight = 0.90` and `SharpeningStrength = 0.0` (Item M-15 resolved), in 100% agreement with `CBRConfig` defaults. |
-| *"headless Vulkan Lavapipe compute test (cbr_vulkan_headless) in CI"* | **True & Expanded** | In CMake + GitHub Actions workflow; expanded to 3 frames (`frame < 3`), verifying multi-frame ping-pong history readback (`interiorExact == interiorTotal`). |
+| *"headless Vulkan Lavapipe compute test (cbr_vulkan_headless) in CI"* | **True & Expanded** | In CMake + GitHub Actions workflow; executes 3 frames (`frame < 3`) of 2× ping-pong feedback, `cbr_reconstruct_1x.spv`, and Stage 2 `cbr_guided_present.spv` readback integrity on Lavapipe in CI. |
 | *"Total CBR VRAM Footprint: 237.30 MiB (248.83 MB at 4K)"* | **True (Optimized from 300.59 MiB)** | `RenderTargetManager::CalculateDimensions` eliminated auxiliary full-res output storage buffers (Item M-06), reducing active footprint from 300.59 MiB to 237.30 MiB (248.83 MB) at 4K and 59.33 MiB (62.21 MB) at 1080p. |
 | *"docs/IN_GAME_TEST_REPORT_v1491.md — live test report"* | **Clarified as Phase 1 Baseline** | Clearly documented as the Phase 1 baseline load and VRAM test (dormant stubs, verifying host stability and memory allocation); active Phase 2 interception was developed subsequently and verified in CI. |
 | *"Automated GitHub Actions release builds"* | **True & Actively Executing** | Workflow (`.github/workflows/build.yml`) actively executes on every push across `windows-syntax-check`, `tests-and-shaders`, and `windows-release`, producing compiled SPIR-V shaders and `rdr2-cbr-release.zip`. |
@@ -18452,9 +22311,9 @@ The central reason unmodified RDR2 struggles on integrated GPUs is **pixel shadi
 
 By installing the **CBR Mod**, the primary scene viewport is scaled down by $50\%$ on each axis (rendering only **$25\%$ of the total pixels**), while our Vulkan compute reconstruction shader (`cbr_reconstruct_1x.spv`) temporally synthesizes the missing samples using motion-compensated history buffers.
 
-### 4.1 Side-by-Side Benchmark Matrix
+### 4.1 Side-by-Side Benchmark Matrix (*Historical Pre-Live `1×` Estimates*)
 
-*All tests executed in Red Dead Redemption 2 Build v1491 on ASUS VivoBook 16X M1603QA (Ryzen 5 5600H, Vega 7 @ 1800 MHz, 16 GB DDR4-3200 Dual-Channel, Windows 11, Vulkan API, Texture Quality: High, Anisotropic Filtering: 4×, All Other Graphics Settings: Low/Off).*
+*Historical theoretical comparison against native rendering on ASUS VivoBook 16X M1603QA (Ryzen 5 5600H, Vega 7, 16 GB DDR4-3200, Vulkan API, High textures, Low/Off post effects). For observed live `v1491` `2× MSAA` Vega 7 telemetry (where `c56621a` showed ~14–16 FPS / 6.26–10.01 ms Stage 1 prior to `705c8e1`'s Stage 2 shader split, `kEnableICtCp` specialization dead-stripping, and `ScopeSampleRateShading`), see `cbr.log` & `docs/AMD_VEGA_OPTIMIZATION.md`.*
 
 ```
 +------------------------------------+----------------+----------------+----------------+----------------+
@@ -18511,13 +22370,13 @@ Our newly implemented `msaaSamples = 1` setting and companion compute shader `cb
 
 Because the ASUS VivoBook 16X has a default dedicated UMA allocation of **512 MB** (`AdapterRAM = 536,870,912`), buffer sizing is vital. The table below illustrates why running the default 4K configuration caused performance regression, and how the 720p/1080p single-sample modes resolve it:
 
-| Configuration Profile | Quarter Color | Quarter Depth | History Color (A+B) | History Depth (A+B) | Output Target (Item M-06) | Total CBR VRAM Footprint | Impact on 512 MB UMA Carve-out |
+| Configuration Profile | Quarter Color | Quarter Depth | History Color (A+B) | History Depth (A+B) | Stage-2 Guide+Present (1× Mode) | Total Tracked CBR Footprint | Impact on 512 MB UMA Carve-out |
 |---|---|---|---|---|---|---|---|
-| **4K Target (2× MSAA - Default)** | 33.18 MB | 16.59 MB | 132.71 MB | 66.36 MB | 0.00 MB | **248.83 MB (237.30 MiB)** | **Consumes 46.3% of VRAM** |
-| **1080p Target (2× MSAA)** | 8.29 MB | 4.15 MB | 33.18 MB | 16.59 MB | 0.00 MB | **62.21 MB (59.33 MiB)** | Consumes 11.6% of VRAM |
-| **1080p Target (1× Single-Sample)**| 4.15 MB | 2.07 MB | 33.18 MB | 16.59 MB | 0.00 MB | **55.99 MB (53.40 MiB)** | **Consumes only 10.4% of VRAM** |
-| **720p Target (2× MSAA)** | 3.69 MB | 1.84 MB | 14.75 MB | 7.37 MB | 0.00 MB | **27.65 MB (26.37 MiB)** | Consumes 5.2% of VRAM |
-| **720p Target (1× Single-Sample)** | 1.84 MB | 0.92 MB | 14.75 MB | 7.37 MB | 0.00 MB | **24.88 MB (23.73 MiB)** | **Consumes only 4.6% of VRAM** |
+| **4K Target (2× MSAA - Default)** | 33.18 MB | 16.59 MB | 132.71 MB | 66.36 MB | 0.00 MB *(core)* | **248.83 MB (237.30 MiB)** | **Consumes 46.3% of VRAM** |
+| **1080p Target (2× MSAA)** | 8.29 MB | 4.15 MB | 33.18 MB | 16.59 MB | *(allocates on composite)* | **62.21 MB (59.33 MiB)** | Consumes 11.6% of VRAM |
+| **1080p Target (1× Single-Sample)**| 4.15 MB | 2.07 MB | 33.18 MB | 16.59 MB | 20.74 MB *(M-NEW-10)* | **76.72 MB (73.17 MiB)** | **Consumes ~14.3% of VRAM** |
+| **720p Target (2× MSAA)** | 3.69 MB | 1.84 MB | 14.75 MB | 7.37 MB | *(allocates on composite)* | **27.65 MB (26.37 MiB)** | Consumes 5.2% of VRAM |
+| **720p Target (1× Single-Sample)** | 1.84 MB | 0.92 MB | 14.75 MB | 7.37 MB | 9.22 MB *(M-NEW-10)* | **34.10 MB (32.52 MiB)** | **Consumes ~6.4% of VRAM** |
 
 ---
 
@@ -18569,45 +22428,48 @@ By default, the ASUS BIOS allocates only 512 MB to `AdapterRAM`. This forces RDR
 
 Depending on whether you prioritize **maximum frame rates (60 FPS)** or **crisp visual fidelity (1080p)**, choose one of the two profiles below and save it to `cbr.ini` in your RDR2 root game directory (where `RDR2.exe` is located):
 
-#### Profile A: High Performance (Smooth 45–60 FPS @ 720p Native HUD) — *RECOMMENDED*
+#### Profile A: High Performance (720p `1×` Spatial Mode) — *Fastest Spatial Fallback*
 ```ini
 [General]
 Enabled = true
 TargetWidth = 1280
 TargetHeight = 720
-MsaaSamples = 1                  ; Single-Sample APU Mode (zero MSAA overhead)
+MsaaSamples = 1                  ; 1x Single-Sample spatial EASU+RCAS fallback (no checkerboard recon)
 PreferredApi = Vulkan            ; Vulkan has direct GCN hardware access & lower CPU overhead
-MipLodBias = -0.50               ; Sharpens textures to compensate for 360p geometry
+MipLodBias = -1.0                ; Restores sharp sampling on repeating anisotropic textures
 
 [Reconstruction]
 DepthTolerance = 0.012
-EnableColorClamping = true       ; Prevents edge ghosting behind moving horses and Arthur
-ColorSpace = YCoCg               ; Lowest ALU cost on Vega 7
-HistoryWeight = 0.88             ; Balances temporal stability with responsive camera turns
-EnableSpatialFallback = true     ; Cardinal 4-tap filter fills disoccluded disocclusions
-EnableMotionDilation = false     ; CRITICAL FOR VEGA: Disables 9-tap depth dilation (ASO Mode)
+EnableColorClamping = true
+ColorSpace = YCoCg               ; Lowest ALU cost (kEnableICtCp=0 dead-strips ICtCp transforms)
+HistoryWeight = 0.90
+EnableSpatialFallback = true
+EnableMotionDilation = false     ; Minimizes memory traffic when testing 1x mode
 
 [Jitter]
 JitterPattern = Checkerboard
 JitterScale = 1.0
-JitterCompensation = 1
+JitterCompensation = 0.0         ; Keep 0.0 (whole-pixel shift is absorbed by MapPixelToSample)
+SamplingStrategy = StrategyA
+ScopeSampleRateShading = true
+ShiftOnlyGeometryPasses = true
 
 [Debug]
 ShowOverlay = false
-DebugView = 0
+DebugView = 0                    ; Cycle 0..6 live via F9 (F11/Insert toggles Telemetry OSD)
 LogToFile = true
 LogLevel = Info
 ```
 
-#### Profile B: Balanced Quality (Crisp 30–45 FPS @ 1080p Native HUD)
+#### Profile B: Sony 2× MSAA Checkerboard (1080p Native-Quarter CBR)
 ```ini
 [General]
 Enabled = true
 TargetWidth = 1920
 TargetHeight = 1080
-MsaaSamples = 1                  ; Single-Sample APU Mode
+MsaaSamples = 2                  ; True 2x MSAA CBR (use RDR2 Resolution Scale=1/2, MSAA=2x, TAA=Off)
 PreferredApi = Vulkan
-MipLodBias = -0.50
+MipLodBias = -1.0
 
 [Reconstruction]
 DepthTolerance = 0.010
@@ -18615,12 +22477,16 @@ EnableColorClamping = true
 ColorSpace = YCoCg
 HistoryWeight = 0.90
 EnableSpatialFallback = true
-EnableMotionDilation = false
+EnableMotionDilation = true      ; Reuses Step-1 cardinalLinear depths on reconstructed pixels
+SharpeningStrength = 0.0         ; Stage 2 18x18 RCAS when > 0.0
 
 [Jitter]
 JitterPattern = Checkerboard
 JitterScale = 1.0
-JitterCompensation = 1
+JitterCompensation = 0.0         ; Must stay 0.0
+SamplingStrategy = StrategyA     ; StrategyB auto-falls back if VK_EXT_sample_locations unsupported
+ScopeSampleRateShading = true
+ShiftOnlyGeometryPasses = true
 
 [Debug]
 ShowOverlay = false
@@ -18638,30 +22504,10 @@ Open RDR2's in-game **Settings $\rightarrow$ Graphics** (or edit `Documents\Rock
 * **Advanced Graphics:** Unlocked
 * **Graphics API:** **Vulkan** (*Crucial: Do not use DirectX 12; Vulkan provides better frame pacing on AMD APUs*)
 * **Async Compute (`asyncComputeEnabled` in `system.xml`):** **False** (*Crucial: Prevents cross-queue family hazards on shared scene attachments*)
-* **Resolution:** Set to match your `cbr.ini` `TargetWidth` and `TargetHeight` (`1280x720` or `1920x1080`)
-* **Refresh Rate:** 60 Hz
-* **V-Sync:** Off (use AMD FreeSync if external monitor supports it)
-* **Triple Buffering:** Off
-* **Texture Quality:** **High** (*Vega 7 handles High textures easily when UMA is set to 2 GB; High textures dramatically improve visual fidelity*)
-* **Anisotropic Filtering:** **4×** or **8×** (Minimal performance impact on Vega)
-* **Lighting Quality:** **Low**
-* **Global Illumination Quality:** **Low**
-* **Shadow Quality:** **Low**
-* **Far Shadow Quality:** **Low**
-* **Screen Space Ambient Occlusion (SSAO):** **Low** or **Medium**
-* **Reflection Quality:** **Low**
-* **Mirror Quality:** **Low**
-* **Water Quality:** **Low**
-* **Volumetrics Quality:** **Low** (*Volumetrics are the heaviest pass in RDR2*)
-* **Particle Quality:** **Low**
-* **Tessellation Quality:** **Low**
-* **TAA (Temporal Anti-Aliasing):** **Medium** (*Essential for RDR2 vegetation and hair reconstruction*)
-* **FXAA:** Off
-* **MSAA:** **Off** (*Crucial: Must match `MsaaSamples = 1` in `cbr.ini`*)
-* **Tree Quality:** **Low**
-* **Parallax Occlusion Mapping Quality:** **Low**
-* **Decal Quality:** **Medium**
-* **Fur Quality:** **Medium**
+* **Resolution:** Match `cbr.ini` `TargetWidth` × `TargetHeight` (`1920x1080` or `1280x720`)
+* **Resolution Scale:** **1/2 (`0.500×`)** when running Native-Quarter `2×` MSAA CBR (`960×540 -> 1080p`)
+* **TAA / FXAA / FSR 2.0:** **Off** for true `2×` MSAA CBR (prevents RAGE TAA from pre-blurring sub-pixel checkerboard geometry before Stage 1); for `MsaaSamples = 1` spatial fallback only, TAA can optionally smooth foliage
+* **MSAA:** **2×** (`<msaa value="1" />` in `system.xml`) for `MsaaSamples = 2` CBR, or **Off** (`<msaa value="0" />`) for `MsaaSamples = 1` spatial fallback
 
 ---
 
@@ -18683,11 +22529,9 @@ In the AMD Software: Adrenalin Edition control panel, configure the following se
 2. **Base Game Experience:**  
    Running vanilla RDR2 at native 1080p yields an unplayable **14–20 FPS**. Dropping to native 720p achieves an average of **~30 FPS** in wilderness areas, but suffers severe frame drops down to **16–22 FPS** in Valentine and Saint Denis, with noticeable blurriness.
 
-3. **CBR Mod Experience (The Game Changer):**  
-   With the **CBR Mod configured in Single-Sample APU Mode (`msaaSamples = 1`)**:
-   * **At 720p CBR:** Frame rates jump to **~53 FPS average** in the wilderness and **~44 FPS** in towns, delivering a silky-smooth, console-grade experience on an ultra-thin laptop.
-   * **At 1080p CBR:** Frame rates reach **~39 FPS average** in the wilderness and **~34 FPS** in towns, maintaining sharp 1080p UI text and HUD elements while reducing fragment shading by 75%.
-   * **Bandwidth & Memory:** The CBR buffers consume only **32.26 MB** (at 720p) and **72.58 MB** (at 1080p), effortlessly accommodating the laptop's UMA constraints.
+3. **CBR Mod Architecture & VRAM Summary:**
+   * With **`MsaaSamples = 2` (Native-Quarter Sony CBR):** Core CBR targets use **59.33 MiB (`62.21 MB`)** at `1080p` (`237.30 MiB / 248.83 MB` at `4K`) plus Stage 2 `swapchainGuide`/`presentOut` when compositing, with standalone `cbr_guided_present.comp` (`18×18` RCAS), `kEnableICtCp` specialization dead-stripping, `ScopeSampleRateShading`, and `ShiftOnlyGeometryPasses`.
+   * With **`MsaaSamples = 1` (Single-Sample Spatial Mode):** Tracked footprint is **32.52 MiB (`34.10 MB`)** at `720p` and **73.17 MiB (`76.72 MB`)** at `1080p` (including `M-NEW-10` `swapchainGuide`/`presentOut`). Live `v1491` benchmarks with `705c8e1` optimizations can be recorded via **`F11`** (Stage 1 + Stage 2 GPU durations) and **`F9`** (`DebugView 0..6`).
 
 ---
 
@@ -18726,14 +22570,16 @@ While Rockstar's internal **RAGE Technology Group** (Rockstar San Diego, formerl
 - **GTA IV (RAGE 4)** used a standard $[0.0\,\text{near} \dots 1.0\,\text{far}]$ depth buffer, which suffered from distant Z-fighting on buildings when flying helicopters at high altitude.
 - **RAGE 7 & 8 (GTA V & RDR2)** switched to a **Reversed-Z** ($1.0\,\text{near} \dots 0.0\,\text{far}$) floating-point depth buffer (`VK_FORMAT_D32_SFLOAT_S8_UINT` = 130) with an infinite far plane ($z_{\text{far}} = 0.0$) and a near clip plane around $0.10\,\text{m}$–$0.15\,\text{m}$.
 - Because IEEE-754 32-bit floating-point numbers have exponentially higher mantissa density near $0.0$, Reversed-Z allocates massive precision to distant geometry, completely eliminating Z-fighting across RDR2's 10+ kilometer landscapes.
-- **CBR Mod Implementation**: In `shaders/cbr_reconstruct.comp`, the depth linearization function handles this directly:
+- **CBR Mod Implementation**: In `shaders/cbr_reconstruct.comp`, the depth linearization function handles this directly (and caches cardinal linearized depths in `cardinalLinear[4]` for Step-5 spatial fallback):
   ```glsl
   float LinearizeDepth(float d) {
-      if (pc.u_ZFar == 0.0) {
-          // Reversed-Z infinite far plane: zNear / max(d, 1e-7)
-          return pc.u_ZNear / max(d, 1e-7);
+      float n = pc.u_DepthNear;
+      float f = pc.u_DepthFar;
+      if (pc.u_DepthMode == 1u) {
+          if (f <= 0.0) return n / max(d, 1e-7); // Infinite far plane Reversed-Z
+          return (n * f) / max(f + d * (n - f), 1e-7);
       }
-      return (pc.u_ZNear * pc.u_ZFar) / (pc.u_ZFar + d * (pc.u_ZNear - pc.u_ZFar));
+      return (n * f) / max(f - d * (f - n), 1e-7);
   }
   ```
   And `include/cbr/depth_convention.h` sets `DepthConvention::Reversed`, ensuring bilateral depth weighting and disocclusion detection operate in true linear metric space.
@@ -18769,13 +22615,13 @@ When `RDR2.exe` records a frame on Vulkan, it executes the following stages in s
 
 | Stage # | RAGE 8 Frame Stage | Resolution & Format | Draw Calls | How `rdr2-cbr.asi` Interacts With It |
 |---|---|---|---|---|
-| **1** | **Resource Streaming & Mud/Snow POM Map** | $2048\times 2048$ R16_UNORM | ~10–50 | **Ignored by CBR**: Viewport dimensions do not match full scene (`w != dims.fullWidth`) and draw count is low (`< 250`). Accumulates dynamic terrain deformation (footprints, wagon ruts). |
+| **1** | **Resource Streaming & Mud/Snow POM Map** | $2048\times 2048$ R16_UNORM | ~10–50 | **Ignored by CBR**: Viewport dimensions do not match full scene (`w != dims.fullWidth`) and draw count fails `drawThresholdMet`. Accumulates dynamic terrain deformation (footprints, wagon ruts). |
 | **2** | **Dynamic Environment Cubemap (6 Faces)** | $128\times 128$ per face (`RGBA8_SRGB`, `RGBA8_UNORM`, `D32S8` $\to$ `R11G11B10_FLOAT`) | ~30 / face | **Ignored by CBR**: Extent filter `extentMatchesMainScene == false` rejects 128×128 / 512×512 cubemap faces, preventing probe passes from corrupting temporal history. |
-| **3** | **Terrain Depth Pre-Pass & G-Buffer Pass** | Full Target Res (`D32S8` + 5 MRTs: `RGBA8` / `R16G16B16A16_SFLOAT`) | 500 – 3,000+ | **Primary Interception Candidate**: Early depth prepass runs full res; main PBR geometry pass is downscaled to quarter resolution ($960\times 540$ or $640\times 360$) via `Hooked_vkCmdSetViewport`. |
+| **3** | **Terrain Depth Pre-Pass & G-Buffer Pass** | Full or `1/2` Native Res (`D32S8` + 5 MRTs) | 12 – 3,000+ | **Primary Geometry Target**: `ScopeSampleRateShading` enables 2× sample shading on depth-writing / MRT pipelines; Strategy A shifts multi-draw geometry passes cleanly while full-res path downscales `vkCmdSetViewport`. |
 | **4** | **Shadow Map Array Generation** | 2D Texture Arrays & Cube Arrays (`D16_UNORM` / `D32_SFLOAT`) | 200 – 1,500 | **Filtered out by CBR**: `RecordTrackedRenderPass` verifies `hasHdrColor == true`; depth-only passes are discarded so shadow cascades never trigger reconstruction. |
-| **5** | **3× Depth Downsample Passes (SSAO, SSR, Volumetric Fog)** | Half / Quarter Res (`R32_SFLOAT`) | 1 – 5 each | **Filtered out by CBR**: Draw call gate (`draws >= 250u`) rejects downsample utility passes. Passes read pristine full-res depth from Stage 3. |
-| **6** | **Deferred Lighting Stage (Sun/Moon + Stencil Local Lights)** | Target Res (`R16G16B16A16_SFLOAT` / `B10G11R11_UFLOAT`) | 10 – 150 | **Downscaled & Shaded**: Viewport remains downscaled; uses hardware-filtered `BlitToImage` for format 122 (`B10G11R11`) intermediate conversions on APUs. |
-| **7** | **Forward Shading Stage (Translucent Glass, Water, Particles)** | Target Res (Main HDR Color + `D32S8` Depth) | 50 – 400 | **Reconstruction Anchor**: Translucent geometry renders back-to-front. `OnScenePassEnd` triggers `cbr_reconstruct.spv` immediately upon pass completion, right before PostFX. |
+| **5** | **Deferred Lighting / Utility Quads (SSAO, SSR, Volumetrics)** | Half / Quarter Res | 1 – 5 each | **Scoped Out of Shift & 2× Shading**: `ShiftOnlyGeometryPasses` excludes single-target fullscreen passes (`maxDrawsSeen <= 2`), and `ScopeSampleRateShading` keeps non-depth-writing deferred lighting at 1× shader invocations. |
+| **6** | **HDR Lighting + MSAA Velocity (`#018`, `R16G16_SFLOAT`)** | Target Res (`R16G16B16A16_SFLOAT`, `R16G16_SFLOAT`) | 10 – 150 | **Captured & Resolved**: 2×/4× MSAA `R16G16_SFLOAT` velocity resolves via `vkCmdResolveImage` into `res.velocity` (`1x`); HDR color + `D32S8` depth feed Stage 1 (`cbr_reconstruct.spv`). |
+| **7** | **Forward Shading Stage & Mid-Frame Dispatch** | Main HDR Color + `D32S8` Depth | 8 – 400 | **Reconstruction Anchor**: `draws >= 8u` gates mid-frame compute on full-res interception; in native-quarter (`1/2`) mode, Stage 1 captures before post-FX and Stage 2 composites over the graded swapchain guide. |
 | **8** | **Post-Processing, 7-Mip Bloom & UI/HUD** | Full Target Res (`R11G11B10_FLOAT` $\to$ Swapchain Backbuffer) | 20 – 200 | **Runs at Native Resolution**: Tonemapping, bloom, and UI overlay execute at unscaled display resolution ($1280\times 720$, $1920\times 1080$, or $3840\times 2160$), keeping text and HUD razor-sharp. |
 
 ---
@@ -18788,7 +22634,7 @@ Rockstar used the 2025 PC update of Grand Theft Auto V Enhanced as a production 
    - RAGE 7 and 8 relied on 6-face dynamic camera cubemaps and Screen-Space Reflections (SSR), which could not reflect dynamic vehicles behind the camera or handle complex indoor-outdoor multi-bounce lighting.
    - RAGE 9 transitions to BVH (Bounding Volume Hierarchy) hardware acceleration structures with real-time Ray-Traced Global Illumination (RTGI), dynamic colored bounce lighting, and real-time physical reflections.
 2. **GPU-Driven Geometry Pipeline (Meshlets & Indirect Submission)**:
-   - In RAGE 8 (RDR2), geometry culling and LOD selection are still primarily CPU-driven (`vkCmdDrawIndexed` loops generating thousands of draw calls, which is why the `drawCount >= 250u` heuristic is so reliable).
+   - In RAGE 8 (RDR2), geometry culling and LOD selection are primarily CPU-driven (`vkCmdDrawIndexed` loops alongside indirect-count draws), which `drawThresholdMet` (`draws >= 8u || (hasIndirectCnt && draws >= 2u)`) and `ShiftOnlyGeometryPasses` distinguish cleanly from single-target fullscreen quads.
    - In RAGE 9, geometry submission shifts to GPU-driven pipelines using mesh shaders (`vkCmdDrawMeshTasksEXT`) and `ExecuteIndirect` with compute-driven frustum and occlusion culling.
 3. **Physically Simulated 3D Water Grids & Strand-Based Hair**:
    - RDR2's planar water displacement maps and dithered alpha-card hair are replaced with full 3D FFT/Navier-Stokes fluid surface simulations and per-strand hair/fur physics.
@@ -18840,10 +22686,9 @@ Based on architectural breakdowns comparing **Death Stranding (Decima Engine / P
   ```
   Stippled hair and foliage matching either average depth or individual foreground hair strands remain temporally accumulated, eliminating checkerboard holes on hair and beards.
 
-### Upgrade D: Fused 5-Tap RCAS Contrast-Adaptive Sharpening
-- **The Issue in PS4 Pro CBR**: Decima and native PS4 Pro CBR suffered from soft textures and blurred small text/gear decals due to Nyquist roll-off during corner averaging.
-- **The Solution**: In Step 6, when `SharpeningStrength > 0.0`, a fused 5-tap RCAS (Robust Contrast-Adaptive Sharpening) block operates directly on the already-loaded `cardinalColor[0..3]` registers without additional texture bandwidth. Combined with the mod's negative MIP LOD bias (`MipLodBias = -1.0`), small text, compass markings, saddle leather engravings, and clothing weaves remain razor-sharp.
-
+### Upgrade D: Stage-2 Guided Present (`18×18` Seam-Free RCAS & Luminance/Chroma Fusion)
+- **The Issue in PS4 Pro / Early Single-Pass Composite:** Running RCAS recursively into Stage 1's temporal history rings/sharpens feedback across frames, while a `540p` EASU + `±0.20` Laplacian present pass throws away Stage 1's full-res texture and chromatic detail and suffers 16×16 tile border clamping seams.
+- **The Solution:** During two-stage native-quarter composite, Stage 1 suppresses RCAS (`sharpeningStrength = 0.0f` in UBO) to keep temporal history clean, and standalone [`shaders/cbr_guided_present.comp`](../shaders/cbr_guided_present.comp) transfers Stage 1's bandwidth-matched HDR-to-SDR luminance ratio and high-frequency chroma delta onto RAGE's graded swapchain guide, followed by a seam-free **`18×18` `s_rcasTile[324]`** display-space RCAS pass whenever `SharpeningStrength > 0.0`.
 ````
 
 <a id="docsengineeringstandardsmd"></a>
@@ -19071,9 +22916,9 @@ This mod targets Pascal-era and mid-range PC hardware—specifically the **NVIDI
 - Interception of main scene G-Buffer / forward render targets and dynamic viewport/scissor downscaling in Vulkan and DirectX 12.
 - Subpixel projection jitter injector and programmable sample locations (**Strategy A** viewport shift, **Strategy B** `VK_EXT_sample_locations`) with strict mutual exclusivity.
 - Automated camera projection matrix scanning via AOB pattern scanner with RIP-relative address calculation and SEH memory protection.
-- Compute shader-based temporal reconstruction with linearized depth disocclusion testing, unconditional variance color clipping ($\mu \pm 1.25\sigma$), and quad-based acceleration (`cbr_reconstruct_quad.comp`).
-- 6 full-fidelity diagnostic and visualization modes (Normal, Mask, Disocclusion Heatmap, Motion Vectors, Raw Quarter-Resolution, Spatial Baseline Resolve).
-- Vulkan 8-binding descriptor set layout (bindings 0–6 for images/storage, binding 7 for camera UBO), dynamic descriptor pool allocation, and pipeline barrier memory synchronization.
+- **FR-02:** Two-stage compute reconstruction: Stage 1 (`cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl`) + standalone Stage 2 Guided Present (`cbr_guided_present.comp`, seam-free `18×18` RCAS + HDR-to-SDR luminance ratio & chroma delta fusion).
+- 7 diagnostic visualization modes (`0..6` cycled live via `F9`: Normal, Mask, Disocclusion Heatmap, Motion Vectors, Raw Quarter-Resolution, Spatial Baseline Resolve, Raw Stage 1 HDR).
+- Vulkan 8-binding descriptor set layout (bindings 0–6 for images/storage, binding 7 for `CBRCameraData` UBO), `VkSpecializationInfo` `kEnableICtCp` specialization dead-stripping, dual-stage `VkQueryPool` GPU timing, and pipeline/pass scoping (`ScopeSampleRateShading`, `ShiftOnlyGeometryPasses`).
 - Texture MIP LOD bias injection (-1.0f bias) to preserve fine texture details.
 - Centralized limits and boundaries in `include/cbr/limits.h`.
 - Automated CI build pipeline distributing pre-compiled SPIR-V shaders and release binaries via GitHub Releases.
@@ -19099,8 +22944,8 @@ This mod targets Pascal-era and mid-range PC hardware—specifically the **NVIDI
 - **Phase 2 (Viewport Downscaling & Render Pass Interception):** **COMPLETE**.
 - **Phase 3 (Jitter Manager & Limits Centralization):** **COMPLETE**.
 - **Phase 4 (Reconstruction Compute Shaders & Variance Clipping):** **COMPLETE** (Single-pixel GLSL/HLSL and Quad-based GLSL).
-- **Phase 4.5 (Code Audit & System Hardening):** **COMPLETE** (Commit `80382d5`, 19 audit findings resolved).
-- **Phase 5 (Post-Processing & In-Engine TAA Interplay):** **ACTIVE FOCUS**.
+- **Phase 4.5 (Code Audit & System Hardening):** **COMPLETE** (`80382d5` & `c56621a` security, MSAA velocity resolve, and transfer gating).
+- **Phase 5 & Two-Stage Native-Quarter 2× MSAA (`705c8e1`):** **VULKAN COMPLETE** (`cbr_guided_present.comp` Stage 2 split, luminance+chroma composite, `ScopeSampleRateShading`, `ShiftOnlyGeometryPasses`, `F11`/`F9` telemetry & debug cycler); visual ImGui draw backend & live DX12 attachment capture open.
 ```
 
 <a id="docssrdmd"></a>
@@ -19186,11 +23031,11 @@ The system intercepts render target allocations, alters viewport and projection 
 | **SRD-F-01** | **Target Interception & Viewport Redirection:** The system shall detect and intercept full-resolution (3840×2160) scene geometry passes via `vkCmdSetViewport` and `vkCmdSetScissor`, dynamically downscaling them to quarter resolution (1920×1080 2× MSAA) while leaving UI/HUD passes at native 4K. | High | **COMPLETE** |
 | **SRD-F-02** | **Sampling Strategy Selection:** The system shall support mutually exclusive sampling modes: **Strategy A** (±0.5px horizontal viewport jitter) and **Strategy B** (hardware `VK_EXT_sample_locations` with stationary viewport) to achieve 100% 4-quadrant coverage without sample cancellation. | High | **COMPLETE** |
 | **SRD-F-03** | **Texture MIP LOD Bias:** The system shall apply a $-1.0$ MIP LOD bias across active scene samplers during the reduced-resolution pass to guarantee full-resolution texture sampling. | High | **COMPLETE** |
-| **SRD-F-04** | **Reconstruction Compute Pass (Single & Quad):** The system shall dispatch a compute shader on `vkCmdEndRenderPass` immediately following scene rendering to reconstruct a full 4K frame using current MSAA samples, previous frame history, motion vectors, and variance clipping ($\mu \pm 1.25\sigma$), supporting both single-pixel and quad-based pipelines with 6 debug modes. | High | **COMPLETE** |
+| **SRD-F-04** | **Two-Stage Reconstruction Compute Pass:** Dispatches Stage 1 (`cbr_reconstruct.comp` / `cbr_reconstruct_quad.comp` with `kEnableICtCp` specialization constant and Step-1 cached `cardinalLinear` depths) and standalone Stage 2 Guided Present (`cbr_guided_present.comp` with HDR-to-SDR luminance ratio + chroma delta + `18×18` RCAS apron) supporting `7` debug modes (`0..6`). | High | **COMPLETE** |
 | **SRD-F-05** | **Double-Buffered History Management:** The system shall maintain ping-pong full-resolution history buffers (Color, Depth, Motion Vectors) without causing GPU pipeline stalls. | High | **COMPLETE** |
 | **SRD-F-06** | **Disocclusion Rejection & Safe Fallback:** The system shall detect disoccluded pixels via linearized depth delta testing (`depth_convention.h`) and extrapolate color from adjacent current-frame samples rather than reprojecting invalid history, preserving native sample values for active pixels. | High | **COMPLETE** |
 | **SRD-F-07** | **AOB Camera Pattern Scanner:** Automated IDA-style signature scanner with RIP-relative address resolution and SEH memory protection to discover camera projection matrices dynamically. | High | **COMPLETE** |
-| **SRD-F-08** | **Runtime Toggling & Fallback:** The system shall allow instant runtime toggling (via hotkey or `cbr.ini`) returning the pipeline directly to standard native or scaled rendering. | Medium | **IN PROGRESS** |
+| **SRD-F-08** | **Runtime Toggling, Hotkeys & Scoping:** Supports `F11`/`Insert` HUD telemetry, `F9` live `DebugView` cycling (`0..6`), `SetCbrEnabled()`, `ScopeSampleRateShading`, and `ShiftOnlyGeometryPasses`. | Medium | **COMPLETE** |
 | **SRD-F-09** | **ABI Hardening & Concurrency Safety:** The system shall enforce compile-time assertions on Vulkan ABI struct layouts (`imageExtent` offset 44/28), `sType` validation, thread-safe config snapshots, and deadlock-free mutex acquisition. | High | **COMPLETE** |
 
 ---
@@ -19202,13 +23047,11 @@ The system intercepts render target allocations, alters viewport and projection 
 - Target frame time reduction across the complete frame pipeline: **≥ 15%** in GPU-bound scenarios.
 
 ### 4.2 Memory Budget (SRD-NF-02)
-- Added VRAM allocation must remain strictly **under 300 MB**:
-  - History Buffer 0 (3840×2160, RGBA16F): $\approx 63.3\,\text{MB}$
-  - History Buffer 1 (3840×2160, RGBA16F): $\approx 63.3\,\text{MB}$
-  - Depth History (3840×2160, R32F): $\approx 31.6\,\text{MB}$
-  - Motion History (3840×2160, RG16F): $\approx 31.6\,\text{MB}$
-  - Quarter-res 2× MSAA Color/Depth Targets: $\approx 35.0\,\text{MB}$
-  - **Total Estimated VRAM Footprint:** $\approx 224.8\,\text{MB}$ ($\le 300\,\text{MB}$ ceiling).
+- Core CBR VRAM allocation remains strictly **under 300 MB** (`237.30 MiB / 248.83 MB` at 4K via Item M-06 elimination of redundant auxiliary output targets):
+  - History Buffer 0 & 1 (`3840×2160`, `RGBA16F`): $126.56\,\text{MiB}$ ($132.71\,\text{MB}$)
+  - Depth History A & B (`3840×2160`, `R32F`): $63.28\,\text{MiB}$ ($66.36\,\text{MB}$)
+  - Quarter-res 2× MSAA Color/Depth (`1920×1080`): $47.46\,\text{MiB}$ ($49.77\,\text{MB}$)
+  - **Total Tracked 4K Core Footprint:** **$237.30\,\text{MiB}$ ($248.83\,\text{MB}$)** ($\le 300\,\text{MB}$ ceiling).
 
 ### 4.3 Reliability & Compatibility (SRD-NF-03)
 - No crashes during resolution switching, window resizing, alt-tabbing, or display mode changes (Fullscreen, Borderless, Windowed).
@@ -19222,14 +23065,14 @@ The system intercepts render target allocations, alters viewport and projection 
 - **Reference GPU:** NVIDIA GeForce GTX 1070 Ti (8 GB GDDR5, 256-bit bus, 256.3 GB/s bandwidth, Pascal GP104).
 - **Driver Baseline:** NVIDIA Game Ready Driver 512.15 or newer.
 - **Target Resolution:** 4K (3840×2160) reconstructed from 1080p quarter-resolution 2× MSAA.
-- **Memory Overhead:** ~268.95 MB dedicated VRAM.
+- **Memory Overhead:** `237.30 MiB` (`248.83 MB`) core tracked 4K footprint.
 
 ### 5.2 Primary Integrated / APU Baseline (1080p Reconstruction)
-- **Reference APU:** AMD Radeon Vega 7 (Ryzen 5 4600G / 5600G / 4700U / 5700U, GCN 5.0 Architecture, 7 CUs, 448 Stream Processors).
+- **Reference APU:** AMD Radeon Vega 7 (Ryzen 5 4600G / 5600G / 5600H / 5700U, GCN 5.0 Architecture, 7 CUs, 448 Stream Processors).
 - **Memory Architecture:** Unified Memory Architecture (UMA) on Dual-Channel DDR4-3200 (~45–51.2 GB/s bandwidth).
-- **Target Resolution:** 1080p (1920×1080) reconstructed from 540p ($960 \times 540$) quarter-resolution 2× MSAA.
-- **Memory Overhead:** ~78.79 MB shared VRAM footprint.
-- **Bandwidth Optimization:** Enforces ASO (Assume Shading Occluded) mode (`EnableMotionDilation = false`) to bypass 3×3 dilation depth fetches, conserving DDR4 bus bandwidth. Detailed in [`docs/AMD_VEGA_OPTIMIZATION.md`](AMD_VEGA_OPTIMIZATION.md).
+- **Target Resolution:** 1080p (1920×1080) reconstructed from 540p ($960 \times 540$) quarter-resolution 2× MSAA (or `1×` spatial fallback).
+- **Memory Overhead:** `59.33 MiB` (`62.21 MB`) core `2×` footprint (`73.17 MiB / 76.72 MB` tracked in `1×` mode with guide/present buffers).
+- **Optimizations:** Stage 2 split into `cbr_guided_present.comp`, `kEnableICtCp` specialization dead-stripping, `cardinalLinear` depth caching, `ScopeSampleRateShading`, and `ShiftOnlyGeometryPasses`. Detailed in [`docs/AMD_VEGA_OPTIMIZATION.md`](AMD_VEGA_OPTIMIZATION.md).
 
 ### 5.3 System & Software
 - **Operating System:** Windows 10 (64-bit, Build 19041+) / Windows 11.
@@ -19273,7 +23116,7 @@ The software package provides a real-time graphics interception and compute reco
 ### 2.1 FR-01: Injection & Hook Lifecycle
 - **FR-01.1:** The module must initialize from `DllMain` upon `DLL_PROCESS_ATTACH` in a dedicated background worker thread to prevent blocking game initialization.
 - **FR-01.2:** The module must verify the host process name (`RDR2.exe`). If running in an unsupported process, it must cleanly detach without throwing exceptions.
-- **FR-01.3:** Upon `DLL_PROCESS_DETACH`, all API hooks installed via MinHook must be disabled and restored to their original function pointers.
+- **FR-01.3:** Process exit retains a dead-by-design hook policy to prevent multi-threaded teardown hazards (`CBRInitThread` safely aborts without races), while `Shutdown()` frees allocated Vulkan/DX12 resources on explicit teardown.
 
 ### 2.2 FR-02: Render Target Interception & Resolution Scaling
 - **FR-02.1:** The system shall hook Vulkan image creation (`vkCreateImage`), command buffer viewports (`vkCmdSetViewport`), and scissors (`vkCmdSetScissor`).
@@ -19283,8 +23126,7 @@ The software package provides a real-time graphics interception and compute reco
 - **FR-02.4:** UI, HUD, and minimap rendering passes must be detected and preserved at native full resolution (3840×2160) without downscaling.
 
 ### 2.3 FR-03: Subpixel Jitter & Sampling Strategy
-- **FR-03.1 (Strategy A - Viewport Shift Jitter):** The projection matrix or viewport shall be offset on alternating frames according to a 2-phase checkerboard sequence:
-  $$\text{Offset}_x = \begin{cases} +0.5 / W_{\text{render}} & \text{if FrameIndex is Odd} \\ -0.5 / W_{\text{render}} & \text{if FrameIndex is Even} \end{cases}$$
+- **FR-03.1 (Strategy A - Viewport Shift Jitter):** On odd frames, geometry viewports are offset horizontally by one full-resolution pixel (`+0.5 * shiftSign` quarter-res texel via `BuildQuarterViewport`), while even frames remain unshifted; `ShiftOnlyGeometryPasses` excludes single-target fullscreen deferred quads (`maxDrawsSeen <= 2`).
 - **FR-03.2 (Strategy B - Programmable Sample Locations):** For hardware supporting `VK_EXT_sample_locations`, the viewport is kept stationary at integer pixels while sample positions alternate per frame:
   - Even Frames: Sample 0 at $(0.75, 0.75)$, Sample 1 at $(0.25, 0.25)$
   - Odd Frames: Sample 0 at $(0.25, 0.75)$, Sample 1 at $(0.75, 0.25)$
@@ -19292,7 +23134,7 @@ The software package provides a real-time graphics interception and compute reco
 - **FR-03.4 (AOB Camera Pattern Scanner):** The system shall scan game memory using wildcard byte signatures to automatically locate camera projection matrix pointers with RIP-relative address resolution.
 
 ### 2.4 FR-04: Reconstruction Compute Pass
-- **FR-04.1:** The reconstruction pass shall be executed as a compute shader dispatched immediately following the main scene render pass on `vkCmdEndRenderPass`.
+- **FR-04.1:** Reconstruction runs as Stage 1 compute (`vkCmdEndRenderPass` mid-frame or pre-present Stage 1 + standalone Stage 2 `cbr_guided_present.comp` in native-quarter `1/2` mode), timed independently via `VkQueryPool`.
 - **FR-04.2 (Single-Pixel Pipeline):** Standard single-pixel compute pipeline (`cbr_reconstruct.comp`, `cbr_reconstruct.hlsl`) with $16 \times 16 \times 1$ thread group dimensions.
   - Dispatch dimension for $3840 \times 2160$:
     $$\text{Groups}_X = \lceil 3840 / 16 \rceil = 240, \quad \text{Groups}_Y = \lceil 2160 / 16 \rceil = 135$$
@@ -19334,15 +23176,16 @@ The software package provides a real-time graphics interception and compute reco
 - **FR-08.2:** The $-1.0\text{f}$ bias guarantees full 4K Nyquist frequency detail during quarter-resolution shading passes.
 - **FR-08.3:** All dimension, configuration, buffer, and clipping limits are centralized in `include/cbr/limits.h` (`kVarianceClipGamma = 1.25f`, `kMinSwapchainExtent = 320`, `kMaxSwapchainExtent = 16384`).
 
-### 2.9 FR-09: ImGui Overlay & Diagnostic Modes
-- **FR-09.1:** Toggleable overlay activated via keypress (default: `F11` or `Insert`).
-- **FR-09.2:** Supported debug visualizers (Modes 0–5 implemented in both single-pixel and quad shaders):
-  - Mode 0: Normal CBR Output
+### 2.9 FR-09: Telemetry Overlay, Hotkeys & Diagnostic Modes
+- **FR-09.1:** Toggleable telemetry OSD activated via `F11` or `Insert`, plus live `DebugView` cycler on `F9` (`0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 0`).
+- **FR-09.2:** Supported debug visualizers (`0..6` implemented across Stage 1/2 shaders):
+  - Mode 0: Normal CBR Output (+ Stage 2 Guided Present)
   - Mode 1: Checkerboard Sample Pattern (visualizing alternating subpixel grid)
   - Mode 2: Disocclusion Heatmap (Green = Valid Reprojection, Red = Disoccluded Fallback)
   - Mode 3: Motion Vector Field
   - Mode 4: Quarter-Resolution Raw Color
   - Mode 5: Spatial Baseline Resolve (average of 4 cardinal samples)
+  - Mode 6: Raw Stage 1 HDR Reconstruction (Filmic tonemapped, bypasses Stage 2 guide)
 
 ### 2.10 FR-10: Configuration File
 - **FR-10.1:** Settings read from `cbr.ini` placed alongside `RDR2.exe`:
@@ -19351,6 +23194,7 @@ The software package provides a real-time graphics interception and compute reco
   Enabled = true
   TargetWidth = 3840
   TargetHeight = 2160
+  MsaaSamples = 2
   PreferredApi = Vulkan
   SamplingStrategy = StrategyA
   MipLodBias = -1.0
@@ -19363,11 +23207,14 @@ The software package provides a real-time graphics interception and compute reco
   EnableSpatialFallback = true
   EnableMotionDilation = true
 
+  [Jitter]
+  ScopeSampleRateShading = true
+  ShiftOnlyGeometryPasses = true
+
   [Debug]
   ShowOverlay = false
   DebugView = 0
   LogToFile = true
-  ```
 
 ---
 
@@ -19390,14 +23237,13 @@ The software package provides a real-time graphics interception and compute reco
 | **FR-01** | Injection & Lifecycle | **VERIFIED & AUDITED** | `main.cpp`, `hooks.cpp`, `crash_handler.cpp` |
 | **FR-02** | Render Target & Viewport Interception | **COMPLETE & AUDITED** | `hooks_vulkan.cpp`, `render_target_manager.cpp` |
 | **FR-03** | Subpixel Jitter & Sampling Strategy | **COMPLETE & AUDITED** | `jitter_manager.cpp`, `hooks_vulkan.cpp`, `pattern_scanner.cpp` |
-| **FR-04** | Reconstruction Compute Pass (Single & Quad) | **COMPLETE & AUDITED** | `reconstruction_pass.cpp`, `cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl` |
+| **FR-04** | Reconstruction Pass (`Stage 1` + `Stage 2`) | **COMPLETE & AUDITED** | `reconstruction_pass.cpp`, `cbr_reconstruct.comp`, `cbr_guided_present.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl` |
 | **FR-05** | Temporal Reprojection & Linear Depth Test | **COMPLETE & AUDITED** | `cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl`, `depth_convention.h` |
-| **FR-06** | YCoCg Neighborhood Variance Clipping | **COMPLETE & AUDITED** | `cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl`, `limits.h` |
-| **FR-07** | Motion Vector Acquisition & Fallback | **IN PROGRESS** | G-Buffer velocity hook complete; matrix fallback queued |
-| **FR-08** | MIP LOD Bias (-1.0f) & Centralized Limits | **COMPLETE & AUDITED** | `config.h`, `limits.h`, `cbr.ini`, sampler intercept |
-| **FR-09** | ImGui Overlay & Diagnostic Modes | **IN PROGRESS** | `ui_overlay.cpp`, shaders (Modes 0–5 fully implemented) |
+| **FR-06** | YCoCg/RGB/ICtCp Variance Clipping (`kEnableICtCp`) | **COMPLETE & AUDITED** | `cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl`, `limits.h` |
+| **FR-07** | Motion Vector Acquisition & Camera Fallback | **COMPLETE & GATED** | MSAA `R16G16_SFLOAT` velocity resolve + `binding = 7` / `b1` unprojection (`CameraMatrixVerified`) |
+| **FR-08** | MIP LOD Bias (-1.0f) & Centralized Limits | **COMPLETE & AUDITED** | `config.h`, `limits.h`, `cbr.ini`, selective `vkCreateSampler` |
+| **FR-09** | Telemetry OSD (`F11`), `F9` Cycler & Modes (`0..6`) | **OSD + HOTKEYS COMPLETE** | `ui_overlay.cpp`, `cbr_guided_present.comp`, shaders (visual ImGui draw layer open) |
 | **FR-10** | Configuration Management | **COMPLETE & AUDITED** | `config.cpp`, `cbr.ini`, `limits.h` |
-
 ````
 
 <a id="docstrdmd"></a>
@@ -19462,13 +23308,10 @@ The mod intercepts the Vulkan runtime via `vulkan-1.dll` (located at `0x00007FFE
    - `vkCreateSwapchainKHR` & `vkDestroySwapchainKHR`: Captures backbuffer resolution, format, and swapchain recreation events.
    - `vkAcquireNextImageKHR`: Tracks the active presentation backbuffer index.
    - `vkCmdSetViewport` & `vkCmdSetScissor`: Intercepts 4K geometry passes, downscaling them to 1080p 2× MSAA while keeping UI/HUD overlays at native 4K.
-   - `vkCmdBeginRenderPass` & `vkCmdEndRenderPass`: Detects scene geometry pass completion mid-frame to execute the SPIR-V reconstruction compute pass prior to post-processing and UI compositing.
+   - `vkCmdBeginRenderPass` / `2` & `vkCmdEndRenderPass` / `2`: Detects scene geometry pass completion mid-frame (`draws >= 8u || (hasIndirectCnt && draws >= 2u)`), and via `ShiftOnlyGeometryPasses` excludes single-target fullscreen quads (`maxDrawsSeen <= 2`) from Strategy A `+0.5 px` shift.
+   - `vkCreateGraphicsPipelines`: With `ScopeSampleRateShading = true`, scopes forced 2× per-sample shading (`minSampleShading = 1.0f`) to depth-writing / MRT / alpha-to-coverage geometry pipelines.
    - `vkCmdSetSampleLocationsEXT`: Toggles hardware subpixel sample locations on alternate frames when Strategy B is active.
-2. **Hook Table Interception:** Wraps the device dispatch table pointers:
-   - `vkCreateDevice`
-   - `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`
-   - `vkCmdDraw`, `vkCmdDrawIndexed`
-   - `vkCreateImage`, `vkCreateSampler`
+2. **Hook Table & Resource Tracking:** Wraps device dispatch table (`vkGetDeviceProcAddr`), `vkCreateDevice`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdDraw*`, `vkCmdResolveImage`, `vkCreateImage`/`View`, `vkCreateFramebuffer`, and `vkCreateSampler`.
 
 ```cpp
 // Hook prototype for vkQueuePresentKHR with safe fallback
@@ -19521,13 +23364,13 @@ On DX12, the mod hooks the VMT (Virtual Method Table) of:
 
 | Resource Identifier | Dimensions | Format | Usage / Flags | Memory Size |
 |---|---|---|---|---|
-| `QuarterColorMSAA` | 1920×1080 | `VK_FORMAT_R16G16B16A16_SFLOAT` (2× MSAA) | Color Attachment, Sampled | ~31.64 MB |
-| `QuarterDepthMSAA` | 1920×1080 | `VK_FORMAT_D32_SFLOAT` (2× MSAA) | Depth Attachment, Sampled | ~15.82 MB |
-| `HistoryColor_A` | 3840×2160 | `VK_FORMAT_R16G16B16A16_SFLOAT` | Storage Image, Sampled | ~63.28 MB |
-| `HistoryColor_B` | 3840×2160 | `VK_FORMAT_R16G16B16A16_SFLOAT` | Storage Image, Sampled | ~63.28 MB |
-| `HistoryDepth` | 3840×2160 | `VK_FORMAT_R32_SFLOAT` | Storage Image, Sampled | ~31.64 MB |
-| `ResolvedColorOut` | 3840×2160 | `VK_FORMAT_R16G16B16A16_SFLOAT` | Storage Image, Transfer Src | ~63.28 MB |
-| **Total Added VRAM** | | | | **~268.95 MB** |
+| `QuarterColorMSAA` | 1920×1080 | `VK_FORMAT_R16G16B16A16_SFLOAT` (2× MSAA) | Color Attachment, Transfer Dst, Sampled | ~31.64 MiB |
+| `QuarterDepthMSAA` | 1920×1080 | `VK_FORMAT_D32_SFLOAT_S8_UINT` / `D32_SFLOAT` (2× MSAA) | Depth Attachment, Transfer Dst, Sampled | ~15.82 MiB |
+| `HistoryColor_A` | 3840×2160 | `VK_FORMAT_R16G16B16A16_SFLOAT` | Storage Image, Sampled | ~63.28 MiB |
+| `HistoryColor_B` | 3840×2160 | `VK_FORMAT_R16G16B16A16_SFLOAT` | Storage Image, Sampled | ~63.28 MiB |
+| `HistoryDepth_A/B` | 3840×2160 | `VK_FORMAT_R32_SFLOAT` (ping-pong) | Storage Image, Sampled | ~63.28 MiB |
+| `OutputColor/Depth` | — | *(Omitted via Item M-06; writes directly to ping-pong history)* | — | 0.00 MiB |
+| **Total Core 4K CBR** | | | | **237.30 MiB (248.83 MB)** |
 
 *All memory is allocated via `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` using a dedicated sub-allocator.*
 
@@ -19575,26 +23418,27 @@ $$\mathbf{YCoCg}_{\text{clamped}} = \text{clamp}(\mathbf{YCoCg}_{\text{hist}}, \
 Converted back to RGB before history blending and output image storage.
 - Variance clipping is applied unconditionally (without `isMoving` guards) to maintain checkerboard stability on static frames.
 
-### 4.6 Debug Visualization Modes (Modes 0–5)
-Both the single-pixel and quad-based compute shaders implement 6 real-time visualization modes controlled via `u_DebugView`:
-- **Mode 0 (Normal):** Fully reconstructed high-fidelity CBR image.
+### 4.6 Debug Visualization Modes (Modes 0–6, Cycle via `F9`)
+All shaders implement diagnostic modes controlled via `u_DebugView` (cycled live via `VK_F9` with passthrough in `cbr_guided_present.comp`):
+- **Mode 0 (Normal):** Fully reconstructed high-fidelity CBR image (+ Stage 2 Guided Present when active).
 - **Mode 1 (Checkerboard Mask):** White ($1.0, 1.0, 1.0$) for natively shaded samples this frame; dark grey ($0.05, 0.05, 0.05$) for temporally reconstructed pixels.
 - **Mode 2 (Disocclusion Heatmap):** Green ($0.1, 0.9, 0.1$) for valid temporal history reprojection; Red ($1.0, 0.1, 0.1$) for disoccluded pixels resolving via spatial cross-bilateral filter.
-- **Mode 3 (Motion Vectors):** Normalized screen-space velocity vector field scaled by 50×.
+- **Mode 3 (Motion Vectors):** Directional color wheel (`velocity * 20.0`, RG = direction, B = speed).
 - **Mode 4 (Raw Quarter-Resolution):** Unfiltered quarter-resolution color showing raw native samples.
 - **Mode 5 (Spatial Baseline Resolve):** Pure spatial resolve (unweighted average of 4 cardinal native samples) enabling direct A/B image quality comparisons against temporal CBR.
+- **Mode 6 (Raw Stage 1 HDR):** Raw Stage 1 full-resolution HDR reconstruction with Filmic tonemapping only (bypasses Stage 2 swapchain guide).
 
 ---
 
 ## 5. GPU Architecture Optimizations & Compute Kernels
 
-### 5.1 Single-Pixel Compute Pipeline (`cbr_reconstruct.comp` / `cbr_reconstruct.hlsl`)
+### 5.1 Stage 1 (`cbr_reconstruct.comp` / `.hlsl`) & Stage 2 (`cbr_guided_present.comp`)
 1. **Warp Size & Thread Group Dimensions:**
-   - Workgroup size configured to $16 \times 16 = 256$ threads ($8$ warps per workgroup), providing 100% occupancy on Pascal Streaming Multiprocessors (SMs) and 4 full wavefronts on AMD GCN 5.0 (Vega Wave64).
-2. **Register Pressure Management:**
-   - Shaders limited to $\le 32$ VGPRs per thread to prevent local memory register spills.
-3. **Half-Precision (FP16) Considerations:**
-   - Pascal GP104 lacks hardware FP16 (1:64 rate); internal calculations use FP32 floats, packing final outputs into `R16G16B16A16_SFLOAT`.
+   - Workgroup size configured to $16 \times 16 = 256$ threads ($8$ warps per workgroup on Pascal Wave32, $4$ full wavefronts on AMD GCN 5.0 Wave64).
+2. **Specialization & Cache Optimizations:**
+   - Stage 1 declares `layout(constant_id = 0) const uint kEnableICtCp = 0u;` (`VkSpecializationInfo`), keeping `pow(..., 0.25)` stripped out of VGPRs unless `ColorSpace = ICtCp`.
+   - Step-5 spatial fallback reuses cached Step-1 `cardinalLinear[4]` depths (0 extra `LinearizeDepth` calls).
+   - Stage 2 lives standalone in `cbr_guided_present.comp` using a `12×12` `s_easuTile[144]` and seam-free **`18×18` `s_rcasTile[324]`**, computing bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma delta over `swapchainGuide` (with Stage 1 RCAS suppressed to protect temporal history).
 
 ### 5.2 Quad-Based Compute Pipeline (`cbr_reconstruct_quad.comp`)
 1. **1 Quad (2×2 Pixels) per Thread:**
@@ -19704,7 +23548,7 @@ The development roadmap is structured into 8 distinct phases designed to de-risk
   - Unified all hardware, configuration, buffer, and variance clipping constants into `include/cbr/limits.h` (`kVarianceClipGamma = 1.25f`, `kMinSwapchainExtent = 320`, `kMaxSwapchainExtent = 16384`).
   - Standardized texture MIP LOD bias to `-1.0f` to compensate for quarter-resolution 2× MSAA.
   - Eliminated lock-order inversion between `JitterManager` and `ConfigManager` to guarantee deadlock-free frame updates.
-  - Formally proven 100% 4-quadrant geometric coverage across alternating frames (verified via `tests/check_shader_mapping.py` across 36,864 coordinate permutations).
+  - Formally proven 100% 4-quadrant geometric coverage across alternating frames (verified via `tests/check_shader_mapping.py` across 55,296 coordinate permutations + 196 Strategy B points + 272 velocity cases).
 - **Deliverables:**
   - Jitter subsystem, projection offsets, centralized limits header, and unit tests.
 
@@ -19718,7 +23562,7 @@ The development roadmap is structured into 8 distinct phases designed to de-risk
   - Implemented linearized depth disocclusion testing (`LinearizeDepth()`, `RelativeDepthDelta()`) supporting Reversed-Z with infinite far plane.
   - Implemented variance color clipping ($\mu \pm 1.25\sigma$) in YCoCg space to suppress ghosting while preserving sharp edges.
   - Removed problematic `&& isMoving` guard to eliminate static geometry ghosting and TAA checkerboard shimmer.
-  - Implemented all 6 debug visualization modes (0: Normal, 1: Mask, 2: Disocclusion, 3: Motion, 4: Raw, 5: Spatial Baseline Resolve) across all shaders.
+  - Implemented all 7 debug visualization modes (`0..6`: Normal, Mask, Disocclusion, Motion, Raw, Spatial Baseline Resolve, Raw Stage 1 HDR) across shaders and live `VK_F9` hotkey cycling.
   - Added NaN/Inf guards for depth averaging, history reprojection, and depth buffer outputs.
 - **Deliverables:**
   - Complete SPIR-V and HLSL compute reconstruction pipeline with unit and equivalence test suites.
@@ -19732,27 +23576,18 @@ The development roadmap is structured into 8 distinct phases designed to de-risk
   - Eliminated render-thread per-message disk I/O stalls by restricting logger `flush()` to Warning and Error levels.
   - Hardened config parser, logger string truncation, and plugin initialization gating.
 
-### Phase 5 & Phase 2.6: Post-Processing, In-Game Overlay & DirectX 12 Parity [🔄 ACTIVE FOCUS]
-- **Status:** **In Progress**
-- **Duration:** 3 Weeks
+### Phase 5 & Phase 2.6: Guided Present, Telemetry Hotkeys & DirectX 12 Parity [🔄 IN PROGRESS]
+- **Status:** **Vulkan Two-Stage Composite Complete; DX12 Live Capture & ImGui Draw Layer Open**
 - **Objectives:**
-  - Insert reconstruction pass output before tone mapping, bloom, depth-of-field, and UI composition in live game render graph.
-  - Complete interactive Dear ImGui overlay integration (F11/Insert toggle) for real-time telemetry, frame time metrics, and debug visualization modes.
-  - Complete DirectX 12 hooking parity via dummy device swapchain VMT method (`IDXGISwapChain3::Present` VMT index 8).
-  - Tune interaction between CBR reconstruction and RDR2's native TAA pass.
-  - Address edge artifacts around alpha-tested foliage, fur, and horse tails.
-- **Deliverables:**
-  - Clean image composition without flickering or halos around alpha assets.
+  - [x] Standalone Stage 2 Guided Present (`cbr_guided_present.comp`) with HDR-to-SDR luminance ratio + high-frequency chroma delta + `18×18` RCAS apron (`705c8e1`).
+  - [x] Telemetry OSD (`F11`/`Insert`) with Stage 1 + Stage 2 `VkQueryPool` GPU timings and live `F9` `DebugView` cycler (`0..6`).
+  - [x] Pipeline/pass scoping (`ScopeSampleRateShading`, `ShiftOnlyGeometryPasses`), MSAA `R16G16_SFLOAT` velocity resolve, and `<taa>`/`<msaa value="0/1/2/3"/>` `system.xml` diagnostics.
+  - [ ] Interactive visual Dear ImGui swapchain draw layer + DirectX 12 live RAGE attachment capture (`kDx12AttachmentCaptureReady`).
 
-### Phase 6: Pascal & GTX 1070 Ti Hardware Optimization
-- **Duration:** 2 Weeks
+### Phase 6: Pascal & Vega 7 Hardware Optimization [🔄 IN PROGRESS]
 - **Objectives:**
-  - Profile kernel execution using NVIDIA Nsight Graphics on GP104.
-  - Optimize shared memory tiling (18×18 tile with border apron).
-  - Minimize register pressure to ensure 100% occupancy (≤ 32 VGPRs).
-  - Verify 15%+ frame-time reduction vs native 4K.
-- **Deliverables:**
-  - High-occupancy, low-latency compute kernel achieving target KPIs.
+  - [x] Split Stage 2 (`s_easuTile[144]`, `18×18` `s_rcasTile[324]`) out of Stage 1, dead-strip `ICtCp` via `kEnableICtCp` `VkSpecializationInfo`, and eliminate redundant Step-5 `LinearizeDepth()` calls.
+  - [ ] Profile live `705c8e1` Vega 7 & GTX 1070 Ti frame times (`F11` `S1`/`S2` + RenderDoc) across Story Mode scenes.
 
 ### Phase 7: Polish, Packaging & Release
 - **Duration:** 2 Weeks
@@ -19772,10 +23607,10 @@ The development roadmap is structured into 8 distinct phases designed to de-risk
 | **M1: Hook & Lifecycle Framework** | **COMPLETED** | Verified in RDR2 build 1.0.1491.50 |
 | **M2: Quarter-Res Target Intercept & Redirection** | **COMPLETED** | MinHook detours on viewport & end render pass |
 | **M3: Jitter & LOD Bias (-1.0f) Verified** | **COMPLETED** | Tested via `test_core.cpp` & `check_shader_mapping.py` |
-| **M4: Compute Reconstruction Pass (Single & Quad)** | **COMPLETED** | GLSL / HLSL shaders with variance clipping & 6 debug modes |
-| **M4.5: Codebase Audit & System Hardening** | **COMPLETED** | 19 audit findings resolved (commit `80382d5`) |
-| **M5: Post-Processing & In-Engine TAA Interplay** | **IN PROGRESS** | Proper render graph insertion order |
-| **M6: Pascal & APU Hardware Optimization** | **IN PROGRESS** | Nsight profiling, quad shader evaluation, ASO mode |
+| **M4: Compute Reconstruction Pass (Single, Quad & Stage 2)** | **COMPLETED** | Stage 1 + `cbr_guided_present.comp` (`18×18` RCAS), `kEnableICtCp` spec constant & `7` debug modes (`0..6`) |
+| **M4.5: Codebase Audit & System Hardening** | **COMPLETED** | 19 audit findings + `c56621a`/`705c8e1` Vulkan hardening verified |
+| **M5: Native-Quarter Two-Stage Composite & DX12 Parity** | **IN PROGRESS** | Vulkan two-stage complete; DX12 live capture & ImGui draw pass open |
+| **M6: Pascal & APU Hardware Optimization** | **IN PROGRESS** | Shader split, `kEnableICtCp` & `ScopeSampleRateShading` done; live GPU profiling next |
 | **M7: Public Release v1.0** | Planned | Beta community testing |
 ````
 
@@ -19936,8 +23771,8 @@ Vulkan uses an Explicit Multi-Layer Loader Architecture. Unlike DirectX, where i
 | **B. GetProcAddr Interception** | Hook `vkGetInstanceProcAddr` & `vkGetDeviceProcAddr` to return custom wrapper function pointers | ⭐⭐⭐⭐ High | Medium | **Secondary / Fallback** |
 | **C. Implicit Vulkan Layer** | Register custom JSON manifest layer in Windows registry (`VK_LAYER_PATH`) | ⭐⭐⭐ Medium | High | Overkill for ASI mod |
 
-### Selected Strategy: Export Detour with MinHook
-Because `vulkan-1.dll` is directly loaded by RDR2 (`0x00007FFE66510000`), placing inline detours on the exported `vkQueuePresentKHR` and `vkCreateSwapchainKHR` symbols guarantees capture of all presentation and swapchain lifecycle calls regardless of how RAGE engine cached its function pointers.
+### Selected Strategy: Export Detour + ProcAddr + Pipeline/RenderPass Interception
+Because `vulkan-1.dll` exports entry points while RAGE also resolves device dispatch functions via `vkGetDeviceProcAddr`, `hooks_vulkan.cpp` installs MinHook detours across loader exports (`vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkCreateDevice`, `vkAcquireNextImageKHR`/`2KHR`, `vkCreateRenderPass`/`2`, `vkCreateGraphicsPipelines`, `vkCreateSampler`, `vkCreateImage`/`View`, `vkCreateFramebuffer`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`/`2`, `vkCmdEndRenderPass`/`2`, `vkCmdResolveImage`, `vkCmdSetSampleLocationsEXT`) and wraps `vkGetDeviceProcAddr` / `vkGetInstanceProcAddr` cleanly.
 
 ---
 
@@ -20030,30 +23865,22 @@ int Hooked_vkQueuePresentKHR(void* queue, const void* pPresentInfo) {
 
 ---
 
-### Step 3.3: Dynamic Viewport & Scissor Downscaling (`vkCmdSetViewport`, `vkCmdSetScissor`)
+### Step 3.3: Dynamic Viewport/Scissor Downscaling & Pipeline Scoping
+To handle both full-res interception and native quarter-resolution (`Resolution Scale = 1/2`) passes cleanly:
 
-To achieve quarter-resolution rendering without altering RDR2's window or swapchain resolution, CBR intercepts `vkCmdSetViewport` and `vkCmdSetScissor`.
-
-1. **Geometry Pass Detection:** When RDR2 sets a full-resolution viewport (e.g. 3840×2160), CBR identifies it as a candidate 3D scene pass and downscales it to 1080p (1920×1080).
-2. **Strategy A (Viewport Shift Jitter):** For `SamplingStrategy::StrategyA`, CBR applies a ±0.5px horizontal subpixel offset on alternate frames:
-   ```cpp
-   if (cfg.samplingStrategy == SamplingStrategy::StrategyA) {
-       float jitterOffset = (g_frameIndex % 2 == 1) ? 0.5f : -0.5f;
-       scaledViewport.x += jitterOffset;
-   }
-   ```
-3. **Strategy B (Stationary Viewport):** For `SamplingStrategy::StrategyB`, the viewport is kept stationary at integer pixel coordinates, deferring subpixel sampling to `vkCmdSetSampleLocationsEXT`.
-4. **UI/HUD Pass Passthrough:** Viewports smaller than full resolution (or flagged as UI overlays) pass through unmodified to guarantee 100% native clarity for the minimap and menus.
+1. **Geometry Pass & Native-Quarter Detection:** `HandleBeginRenderPassCommon` / `PrepareCandidatePassBegin` tracks full-resolution candidate passes (`rpCandidateGeometryPass`) as well as native quarter-resolution (`quarterWidth × quarterHeight`) 2× MSAA geometry passes.
+2. **Strategy A (Odd-Frame +0.5 px Viewport Shift) & `ShiftOnlyGeometryPasses`:** For `SamplingStrategy::StrategyA`, odd frames apply `+0.5f * shiftSign` (`BuildQuarterViewport`) while even frames stay at integer coordinates. When `ShiftOnlyGeometryPasses = true`, per-`VkRenderPass` `maxDrawsSeen` is tracked and single-target (`rpColorCount == 1`) fullscreen passes with `maxDrawsSeen <= 2` are excluded from the +0.5 px shift to prevent deferred post-FX edge clipping and UV drift.
+3. **Strategy B (Stationary Viewport):** Keeps viewport stationary and configures `vkCmdSetSampleLocationsEXT` (`VK_EXT_sample_locations`); auto-falls back to Strategy A when unsupported (e.g., Vega APUs).
+4. **Pipeline Sample-Rate Shading (`vkCreateGraphicsPipelines`):** In 2× MSAA mode with `ScopeSampleRateShading = true`, forced `sampleShadingEnable = VK_TRUE, minSampleShading = 1.0f` is applied only to 2× MSAA pipelines with `depthWriteEnable != 0`, MRT (`attachmentCount >= 2` / `colorCount >= 2`), or `alphaToCoverageEnable != 0`, keeping single-target deferred fullscreen passes at 1× shading.
+5. **UI/HUD Pass Passthrough:** Swapchain and non-matching utility passes remain untouched at full native resolution.
 
 ---
 
-### Step 3.4: Mid-Frame Interception & Scene Pass Completion (`vkCmdEndRenderPass`)
+### Step 3.4: Mid-Frame & Pre-Present Two-Stage Execution (`vkCmdEndRenderPass` & `vkQueuePresentKHR`)
+CBR supports two paths depending on whether RDR2 renders natively at full resolution or `1/2` (`960×540`) quarter resolution:
 
-Executing reconstruction compute passes during `vkQueuePresentKHR` can lead to artifacts if post-processing or UI compositing has already completed. CBR detours `vkCmdBeginRenderPass` and `vkCmdEndRenderPass`:
-
-1. **Scene Pass Tracking:** `Hooked_vkCmdBeginRenderPass` monitors the active render pass.
-2. **Reconstruction Trigger:** When the primary HDR geometry render pass finishes in `Hooked_vkCmdEndRenderPass`, CBR dispatches the reconstruction compute shader (`cbr_reconstruct.comp` or quad-optimized `cbr_reconstruct_quad.comp`) before post-processing and UI passes begin. All 6 debug modes (0–5) are supported.
-3. **Pipeline Barriers:** Inserts `VkMemoryBarrier` and `VkImageMemoryBarrier` transitions from `VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT` to `VK_ACCESS_SHADER_READ_BIT`.
+1. **Full-Res Interception (`OnScenePassEnd`):** Copies quarter color/depth/velocity (`ValidateImageTransfer` gated), dispatches `cbr_reconstruct.comp` / `cbr_reconstruct_quad.comp`, and blits back to the offscreen 1× scene target before UI.
+2. **Native-Quarter 2× MSAA Two-Stage Composite (`ExecuteNativeQuarter2xCbrComposite`):** Captures 2× MSAA HDR color + depth (`D32S8` / `D32F`) + MSAA-resolved velocity (`R16G16_SFLOAT`, `vkCmdResolveImage`), runs **Stage 1** (`cbr_reconstruct.spv`, RCAS suppressed, `kEnableICtCp` specialization constant), transitions `historyColor` to `SHADER_READ_ONLY_OPTIMAL`, and runs **Stage 2** (`cbr_guided_present.spv`) over `swapchainGuide` (HDR-to-SDR luminance ratio + high-frequency chroma delta + seam-free `18×18` RCAS, with `DebugView = 1..6` passthrough) before blitting to the swapchain. Target timings for `Stage 1` (`0..1`) and `Stage 2` (`2..3`) are recorded via `VkQueryPool`.
 
 ---
 
@@ -20072,39 +23899,28 @@ When `SamplingStrategy = StrategyB` is configured in `cbr.ini`, CBR utilizes the
 
 In `reconstruction_pass.cpp`, CBR manages compute pipeline resources dynamically:
 
-### Descriptor Set Layout (Bindings 0–6)
-* Binding 0: `s_CurrentColorMS` (2× MSAA sampler2DMS)
-* Binding 1: `s_CurrentDepthMS` (2× MSAA sampler2DMS)
-* Binding 2: `s_HistoryColor` (sampler2D, Linear Clamp)
-* Binding 3: `s_HistoryDepth` (sampler2D, Point Clamp)
-* Binding 4: `s_Velocity` (sampler2D, Linear Clamp)
-* Binding 5: `u_ReconstructedColor` (image2D, write-only storage)
-* Binding 6: `u_ReconstructedDepth` (image2D, write-only storage)
+### Descriptor Set Layout (Bindings 0–7)
+* Binding 0: `u_QuarterColorMSAA` (`sampler2DMS` / `sampler2D`)
+* Binding 1: `u_QuarterDepthMSAA` (`sampler2DMS` / `sampler2D`)
+* Binding 2: `u_HistoryColor` (`sampler2D`, Linear Clamp; Stage 1 reconstructed HDR in Stage 2)
+* Binding 3: `u_HistoryDepth` (`sampler2D`, Point Clamp)
+* Binding 4: `u_Velocity` (`sampler2D`, Point Clamp; graded quarter-res `swapchainGuide` in Stage 2)
+* Binding 5: `u_OutputImage` (`image2D rgba16f`, write-only storage; `presentOut` in Stage 2)
+* Binding 6: `u_OutputDepth` (`image2D r32f`, write-only storage)
+* Binding 7: `CBRCameraData` (`UNIFORM_BUFFER`, std140 matrices, sharpening, and present flags)
 
-### Execution Barriers
+### Execution Barriers (Two-Stage Native-Quarter Flow)
 ```
-[RDR2 Geometry Pass Completes]
+[RDR2 Geometry + PostFX + Swapchain Guide Captured]
           │
-          ▼
- Pipeline Barrier:
-   SrcStage: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
-   DstStage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-   AccessMask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT -> VK_ACCESS_SHADER_READ_BIT
+          ▼  (Batched Transfer + Layout Barriers)
+  [Stage 1 Compute: cbr_reconstruct.spv (10x10 LDS, kEnableICtCp spec)]
           │
-          ▼
- [Dispatch Compute Shader: cbr_reconstruct.comp]
+          ▼  (Compute -> Compute Read/Write Barrier on historyColor/Depth)
+  [Stage 2 Compute: cbr_guided_present.spv (12x12 EASU + 18x18 RCAS)]
           │
-          ▼
- Pipeline Barrier:
-   SrcStage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-   DstStage: VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
-   AccessMask: VK_ACCESS_SHADER_WRITE_BIT -> VK_ACCESS_SHADER_READ_BIT
-          │
-          ▼
- [RDR2 Post-Processing & UI Compositing]
-          │
-          ▼
- [vkQueuePresentKHR Presentation]
+          ▼  (Compute Write -> Transfer Src -> Final Swapchain Blit)
+  [vkQueuePresentKHR Presentation]
 ```
 
 ---
@@ -20115,7 +23931,6 @@ In `reconstruction_pass.cpp`, CBR manages compute pipeline resources dynamically
 2. **Device Lost Handling:** If `VK_ERROR_DEVICE_LOST` or `VK_SUBOPTIMAL_KHR` occurs, tear down intermediate buffers immediately and defer reconstruction until the swapchain is re-established.
 3. **SEH Safe Memory Scanning:** Memory signature scans for camera matrices use structured exception handling and `VirtualQuery` bounds verification to prevent access violations.
 4. **Strict Exception Suppression:** Graphics APIs expect pure C calling conventions (`VKAPI_CALL`). Never leak a C++ exception into RDR2's render thread.
-
 ````
 
 <a id="docsingametestreportv1491md"></a>
@@ -20283,7 +24098,7 @@ While discrete GPUs like the NVIDIA GeForce GTX 1070 Ti (Pascal GP104) possess 2
 | **VRAM Subsystem** | 8 GB Dedicated GDDR5 (256-bit) | 512 MB – 2 GB Shared UMA DDR4-3200 | Strict memory footprint budget |
 | **Memory Bandwidth** | **256.3 GB/s** | **~45–51.2 GB/s** | Bandwidth conservation is critical |
 | **FP16 Math (Rapid Packed)**| 1:64 (Slow, FP32 required) | **2:1 (Rapid Packed Math enabled)** | Native 2× FP16 ALU throughput |
-| **Asynchronous Compute** | Software / Emulated queue overlap | Native Asynchronous Compute Engines (ACE) | Zero-overhead compute pass overlap |
+| **Asynchronous Compute** | Software / Emulated queue overlap | Native Asynchronous Compute Engines (ACE) | Kept **Off** (`<asyncComputeEnabled value="false"/>`) with CBR for queue coherency |
 | **Optimal CBR Target** | 4K (3840×2160) from 1080p 2× MSAA | **1080p (1920×1080) from 540p 2× MSAA** | Resolution scaling strategy |
 
 ---
@@ -20302,19 +24117,16 @@ Pascal GP104 lacks hardware FP16 support (executing at 1:64 rate), requiring ful
 * Color space transformations (`RGB <-> YCoCg`), variance clipping calculations, and cardinal blending can execute entirely in packed 16-bit floats.
 * Doubles arithmetic instruction throughput on Vega 7's 448 stream processors while reducing register pressure from 32-bit VGPRs to 16-bit VGPRs.
 
-### 3.3 Memory Bandwidth Conservation: Disabling Motion Dilation (ASO Mode)
-Because DDR4 memory bandwidth (~50 GB/s) is shared between the CPU and GPU, texture fetching is the primary performance bottleneck on Vega 7.
-* **The Cost of CSO:** Standard Check Shading Occlusion (CSO) with 3×3 closest-depth motion dilation requires **9 additional depth texture fetches per reconstructed pixel**. At 1080p, this consumes over 9.3 million depth texture reads per frame (~37 MB/s additional bus traffic).
-* **Vega Optimization (ASO Mode):** By setting `EnableMotionDilation = false` in `cbr.ini`:
-  - The shader bypasses the 3×3 dilation loop entirely, fetching velocity directly from the pixel's un-dilated UV.
-  - History blending and variance clipping continue to run unconditionally, preventing checkerboard shimmer while eliminating 100% of extraneous dilation depth reads.
-  - This cuts texture read bus traffic by ~35% on Vega APUs.
+### 3.3 Memory Bandwidth Conservation & Shader Specialization
+Because DDR4 memory bandwidth (~50 GB/s) is shared between the CPU and GPU, register occupancy and texture bandwidth determine Vega 7 frame times:
+* **Step-1 Depth Caching:** Inactive pixels already fetch their 4 cardinal depths in Step 1 (`cardinalLinear[4]`); Step 5 spatial fallback reuses `cardinalLinear[i]` directly (zero redundant `LinearizeDepth` calls).
+* **`kEnableICtCp` Specialization Dead-Stripping:** Stage 1 declares `layout(constant_id = 0) const uint kEnableICtCp = 0u;`, bound via `VkSpecializationInfo` only when `ColorSpace = ICtCp`, so the driver strips heavy `pow(..., 0.25)` transforms out of the 3×3 neighborhood clamp loop when using `YCoCg` (recommended for Vega 7).
+* **Scoped `minSampleShading = 1.0f`:** `ScopeSampleRateShading = true` prevents single-target deferred fullscreen passes from running 2× per-sample shading unnecessarily.
+* **Optional ASO Mode (`EnableMotionDilation = false`):** Bypasses diagonal dilation reads over active pixels when ultra-low bandwidth overhead is desired in `1×` or constrained scenarios.
 
-### 3.4 Quad-Based Reconstruction Alignment (`cbr_reconstruct_quad.comp`)
-Vega's GCN 5.0 compute units execute in 64-thread wavefronts (Wave64).
-* The quad-based compute shader (`cbr_reconstruct_quad.comp`) operates with an $8 \times 8 \times 1$ workgroup layout ($64$ threads exactly = 1 Wavefront).
-* Each thread processes 1 Quad ($2 \times 2 = 4$ pixels), writing 256 pixels per workgroup.
-* This achieves **100% wave occupancy** without wave divergence, while quadrupling spatial cache locality for texture samplers across the DDR4 unified memory bus.
+### 3.4 Two-Stage Native-Quarter Split & Quad Alignment
+* **Stage 1 (`cbr_reconstruct.comp`) + Standalone Stage 2 (`cbr_guided_present.comp`):** Splitting Stage 2 (`s_easuTile[144]` + seam-free `18×18` `s_rcasTile[324]`) out of `cbr_reconstruct.comp` restores minimal `10×10` LDS tiles and cuts VGPR spill pressure on GCN 5.0 CUs (`Stage 1` + `Stage 2` measured independently via 4-timestamp `VkQueryPool`).
+* **Quad-Based Kernel (`cbr_reconstruct_quad.comp`):** Uses an $8 \times 8 \times 1$ workgroup (64 threads = 1 Wave64) where each thread processes a 2×2 quad and shares active samples in registers.
 
 ---
 
@@ -20328,44 +24140,50 @@ $$\text{Full Presentation Resolution (1080p)} = 1920 \times 1080 \text{ pixels}$
 | Buffer Name | Resolution | Format | Bytes/Pixel | Total Size (MB) |
 |---|---|---|---|---|
 | **Quarter Color (2× MSAA)** | $960 \times 540$ | `RGBA16_FLOAT` | 8 bytes × 2 | 8.29 MB |
-| **Quarter Depth (2× MSAA)** | $960 \times 540$ | `D32_FLOAT` | 4 bytes × 2 | 4.15 MB |
-| **History Color A (Ping-Pong)** | $1920 \times 1080$ | `RGBA16_FLOAT` | 8 bytes | 16.59 MB |
-| **History Color B (Ping-Pong)** | $1920 \times 1080$ | `RGBA16_FLOAT` | 8 bytes | 16.59 MB |
-| **History Depth A (Ping-Pong)** | $1920 \times 1080$ | `R32_FLOAT` | 4 bytes | 8.29 MB |
-| **History Depth B (Ping-Pong)** | $1920 \times 1080$ | `R32_FLOAT` | 4 bytes | 8.29 MB |
-| **Output Image** | $1920 \times 1080$ | `RGBA16_FLOAT` | 8 bytes | 16.59 MB |
-| **Total CBR VRAM Footprint** | — | — | — | **~78.79 MB** |
+| **Quarter Depth (2× MSAA)** | $960 \times 540$ | `D32_SFLOAT` (`D32S8` matched) | 4 bytes × 2 | 4.15 MB |
+| **History Color A & B** | $1920 \times 1080$ | `RGBA16_FLOAT` | 8 bytes × 2 | 33.18 MB |
+| **History Depth A & B** | $1920 \times 1080$ | `R32_SFLOAT` | 4 bytes × 2 | 16.59 MB |
+| **Output Staging (Omitted, M-06)** | — | — | — | **0.00 MB** |
+| **Core Tracked 2× CBR Footprint** | — | — | — | **62.21 MB (59.33 MiB)** |
 
-The entire 1080p CBR pipeline consumes only **~78.79 MB**, leaving over 95% of the APU's VRAM pool for RDR2's native asset streaming.
+*Note:* Native-Quarter composite also allocates `swapchainGuide` (4.15 MB @ 540p) + `presentOut` (16.59 MB @ 1080p) and `1×` velocity (`RG16_SFLOAT`, 2.07 MB @ 540p) when active (`73.17 MiB / 76.72 MB` tracked total in `MsaaSamples = 1` mode). Live `v1491` Vega 7 testing of `c56621a` confirmed 2× MSAA triggering with ~6.26–10.01 ms Stage 1 compute prior to the `705c8e1` shader split and `ScopeSampleRateShading` optimization.
 
 ---
 
-## 5. Recommended `cbr.ini` Configuration for AMD Vega 7
+## 5. Recommended `cbr.ini` Configurations for AMD Vega 7
 
 ```ini
+; Profile 1: True 2x MSAA Native-Quarter CBR (use RDR2 Resolution Scale=1/2, MSAA=2x, TAA=Off, Async Compute=Off)
 [General]
 Enabled = true
 TargetWidth = 1920
 TargetHeight = 1080
-PreferredApi = Vulkan        ; Vulkan provides direct GCN hardware access & lower driver overhead
-MipLodBias = -0.5            ; Preserves 1080p texture sharpness on 540p geometry
+PreferredApi = Vulkan
+MsaaSamples = 2              ; Set 1 only if disabling in-game MSAA for 1x spatial EASU+RCAS fallback
+MipLodBias = -1.0            ; Compensates 540p derivatives on repeating anisotropic scene samplers
 
 [Reconstruction]
 DepthTolerance = 0.010
-EnableColorClamping = true   ; Eliminates moving edge ghosting
-ColorSpace = YCoCg           ; Minimal ALU overhead
+EnableColorClamping = true
+ColorSpace = YCoCg           ; Keeps kEnableICtCp=0 so driver dead-strips heavy ICtCp transforms
 HistoryWeight = 0.90
-EnableSpatialFallback = true ; 4-tap cardinal fallback on disoccluded edges
-EnableMotionDilation = false ; CRITICAL FOR VEGA: Disables 9-tap depth fetches (ASO mode) to conserve DDR4 bandwidth
+EnableSpatialFallback = true
+EnableMotionDilation = true  ; Set false if minimizing bandwidth on 1x spatial tests
+SharpeningStrength = 0.0     ; Applied in Stage 2 (18x18 RCAS) when > 0.0
 
 [Jitter]
-JitterPattern = Checkerboard ; 2-phase complementary horizontal jitter
+JitterPattern = Checkerboard
 JitterScale = 1.0
-JitterCompensation = 1       ; Verifies subpixel jitter delta alignment
+JitterDirection = 1
+ProjectionJitterSign = 1
+JitterCompensation = 0.0     ; Whole-pixel jitter is absorbed by MapPixelToSample (do NOT set to 1)
+SamplingStrategy = StrategyA ; Vega 7 lacks VK_EXT_sample_locations (Strategy B auto-falls back)
+ScopeSampleRateShading = true
+ShiftOnlyGeometryPasses = true
 
 [Debug]
 ShowOverlay = false
-DebugView = 0
+DebugView = 0                ; Cycle 0..6 live via F9 (6 = RawStage1Hdr)
 LogToFile = true
 LogLevel = Info
 ```
@@ -20374,11 +24192,11 @@ LogLevel = Info
 
 ## 6. Implementation Checklist for Vega Support
 
-1. [x] **Wave64 Compatibility:** Workgroups structured in $16 \times 16 = 256$ threads, executing as 4 full Wave64 wavefronts on Vega CUs.
-2. [x] **Bandwidth Throttling:** `EnableMotionDilation = false` option implemented to switch from CSO to ASO mode, protecting DDR4 memory bandwidth.
-3. [x] **Vulkan Driver Integration:** Vulkan 1.3 hooks bypass AMD proprietary driver overhead and leverage GCN's native async compute queues.
-4. [x] **VRAM Footprint Compliance:** 1080p profile requires only 78.79 MB VRAM, fitting within 512 MB – 2 GB APU partitions.
-5. [x] **Linear Depth Thresholds:** Distance-invariant disocclusion testing ensures consistent edge detection across all resolutions.
+1. [x] **Wave64 Compatibility & Shader Split:** `16×16 = 256` threads (4 Wave64 wavefronts), standalone `cbr_guided_present.spv`, and `kEnableICtCp` specialization dead-stripping.
+2. [x] **Pipeline & Pass Scoping:** `ScopeSampleRateShading` + `ShiftOnlyGeometryPasses` avoid 2× supersampling and viewport shifting on single-target deferred fullscreen quads.
+3. [x] **Synchronous Vulkan Queue Safety:** `<asyncComputeEnabled value="false"/>` keeps shared scene attachments coherent without cross-queue semaphore hazards.
+4. [x] **Compact UMA Footprint:** `59.33 MiB` (2× core) / `73.17 MiB` (`1×` with guide/present buffers) fits well inside a 512 MB–2 GB UMA carve-out.
+5. [x] **Live Diagnostics:** `F11` / `Insert` HUD telemetry reports Stage 1 + Stage 2 GPU durations and `F9` cycles `DebugView 0..6`.
 ````
 
 <a id="docsintelcbrreferencemd"></a>
@@ -20555,7 +24373,7 @@ Companion to `REVIEW.md`. Part 1 lists what was implemented and verified in this
 | Shaders | `cbr_reconstruct.{comp,hlsl}` now **write a full-res history-depth target** (`u_OutputDepth` / `g_OutputDepth`). Before, nothing produced the depth that the disocclusion test reads. | glslang (GLSL + HLSL front-end) |
 | Shaders | History depth is read with an exact `texelFetch` (GLSL), so a linear sampler can no longer blend depth across edges | glslang |
 | Shaders | `ColorSpace` (YCoCg/RGB) and `EnableSpatialFallback` now actually control the shader (push constants / cbuffer) | glslang |
-| C++ | Push-constant struct is `static_assert`ed to 48 bytes so C++ and shader layouts cannot silently drift | compile |
+| C++ | Push-constant struct is `static_assert`ed to 80 bytes so C++ and shader layouts cannot silently drift | compile |
 | Config | `PreferredApi = Auto` is parsed and resolved from the loaded runtime (`vulkan-1.dll` / `d3d12.dll`) | compile, MinGW |
 | Config | `JitterPattern = Halton` now warns and falls back instead of silently doing nothing | unit test |
 | Jitter | `JitterScale` is honored | unit test + mutation test |
@@ -20563,7 +24381,7 @@ Companion to `REVIEW.md`. Part 1 lists what was implemented and verified in this
 | Engine | `OnSwapchainRecreated()` resets parity and history; wired into the Vulkan swapchain hook | compile |
 | Tests | New `tests/test_core.cpp` (config hardening, logger buffering and level, jitter, Apply/Remove inverse, VRAM = 268.95 MB, push-constant size). `-DCBR_BUILD_TESTS=ON` | passes in Release and Debug; **fails when code is deliberately broken**; clean under ASan + UBSan and `-Wall -Wextra -Wpedantic -Wshadow -Wconversion` |
 | CI | `.github/workflows/build.yml`: unit tests, shader validation, MSVC Release build, SHA-256 file | **CI verified (runs passed 100%)** |
-| Docs | README (Testing section, new features), `CODEBASE.md` regenerated (round-trip verified, 29 files) | extraction diff |
+| Docs | README, architecture specs, and `CODEBASE.md` synchronized (`93` tracked files) | extraction & mapping check |
 | Vulkan Hooks | **Phase 2.1 - 2.4 Detours:** MinHook detours on `vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdSetSampleLocationsEXT` | In-game tested & CI verified |
 | Mid-Frame Pass | **Phase 2.4 Mid-Frame Execution:** Intercepted `vkCmdEndRenderPass` to trigger compute reconstruction before post-processing and UI compositing | Architecture & CI verified |
 | Resolution | **Phase 2.4 Dynamic Redirection:** Viewport/scissor downscaled from 4K to 1080p 2× MSAA while keeping UI/HUD at native 4K | Code review & CI verified |
@@ -20576,7 +24394,8 @@ Companion to `REVIEW.md`. Part 1 lists what was implemented and verified in this
 | Limits Centralization | **`include/cbr/limits.h`:** Unified all dimension, configuration, buffer, and variance clipping constants (`kVarianceClipGamma = 1.25f`, `kMinSwapchainExtent = 320`, `kMaxSwapchainExtent = 16384`) | Unit tests (`test_core.cpp`) |
 | Depth & Reversed-Z | **`depth_convention.h`:** Linearized depth disocclusion testing (`LinearizeDepth()`, `RelativeDepthDelta()`, `SanitizeDepthRange()`) supporting Reversed-Z with infinite far plane | Unit tests & shader parity tests |
 | Comprehensive Audit | **19-Finding Reliability & Thread-Safety Resolution (Commit `80382d5`):** Fixed uninitialized quad depth, active fallback `(0,0)` read, Vulkan ABI `imageExtent` offset assert + `sType` validation, `RenderTargetManager` memory visibility race, `JitterManager` lock-order inversion deadlock, render-thread per-message disk I/O stall, and NaN depth history poisoning | 36,864 coordinate tests + static analysis + clean build |
-| Advanced Reconstruction | **Decima / DLSS 2.0 Architectural Enhancements (Branch `feature/cbr-advanced-reconstruction`):**<br>• **Upgrade A (Karis Inverse-Luma Weighting):** Inverse-luma weighted neighborhood statistics ($w_i = \frac{1}{1 + \text{luma}}$) in Step 4 variance clipping, preventing specular highlights ($L > 10.0$) on wet jackets/rocks from exploding the standard deviation bounding box.<br>• **Upgrade B (Decima Gradient Spatial Fallback):** Directional gradient weighting across opposite cardinal pairs (Left/Right vs Up/Down) in Step 5 spatial fallback, resolving along geometric contours to eliminate diagonal wire/seam stair-stepping.<br>• **Upgrade C (Alpha-to-Coverage Hair & Moss Disocclusion Fix):** Dual-metric linear depth delta testing ($\min(\Delta_{\text{avg}}, \Delta_{\text{closest}})$) for inactive pixels, preventing dithered alpha hair cards, beards, and foliage from falsely disoccluding against sky backgrounds.<br>• **Upgrade D (Fused 5-Tap RCAS Contrast Sharpening):** Fused 5-tap RCAS filter restoring crisp small text and saddle gear decals using registers already in cache at 0 additional texture bandwidth cost. | Verified via glslang, HLSL front-end, 36,864 coordinate tests & CI |
+| Advanced Reconstruction | **Decima / DLSS 2.0 Architectural Enhancements (Branch `feature/cbr-advanced-reconstruction`):**<br>• **Upgrade A (Karis Inverse-Luma Weighting):** Inverse-luma weighted neighborhood statistics ($w_i = \frac{1}{1 + \text{luma}}$) in Step 4 variance clipping, preventing specular highlights ($L > 10.0$) on wet jackets/rocks from exploding the standard deviation bounding box.<br>• **Upgrade B (Decima Gradient Spatial Fallback):** Directional gradient weighting across opposite cardinal pairs (Left/Right vs Up/Down) in Step 5 spatial fallback, resolving along geometric contours to eliminate diagonal wire/seam stair-stepping.<br>• **Upgrade C (Alpha-to-Coverage Hair & Moss Disocclusion Fix):** Dual-metric linear depth delta testing ($\min(\Delta_{\text{avg}}, \Delta_{\text{closest}})$) for inactive pixels, preventing dithered alpha hair cards, beards, and foliage from falsely disoccluding against sky backgrounds.<br>• **Upgrade D (Fused 5-Tap RCAS Contrast Sharpening):** Fused 5-tap RCAS filter restoring crisp small text and saddle gear decals without extra texture passes. | Verified via glslang, HLSL front-end, 55,296 coordinate tests & CI |
+| Two-Stage Guided Present & Scoping | **Stage 2 Split, Quality Redesign & Pipeline Scoping (`705c8e1`):**<br>• Split `RunGuidedTonemapPresent()` into standalone [`shaders/cbr_guided_present.comp`](../shaders/cbr_guided_present.comp) with seam-free `18×18` RCAS shared tile (`s_rcasTile[324]`), bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma delta fusion over `swapchainGuide`, `DebugView 1..5` passthrough, and `DebugView = 6` (`RawStage1Hdr`).<br>• Added `kEnableICtCp` SPIR-V specialization constant (`VkSpecializationInfo`), removed redundant Step-5 `LinearizeDepth()` calls, suppressed recursive Stage 1 RCAS during two-stage composite, added `S1`+`S2` `VkQueryPool` GPU timestamps, fixed `<msaa value="0/1/2/3"/>` diagnostics, added `VK_F9` `DebugView` cycler (`0..6`), and added `ScopeSampleRateShading` + `ShiftOnlyGeometryPasses`. | Verified via `check_shader_mapping.py`, `audit_verify.py` & `test_vulkan_headless.cpp` |
 
 ---
 
@@ -20687,13 +24506,15 @@ See [`docs/INTEL_CBR_REFERENCE.md`](INTEL_CBR_REFERENCE.md) for the complete mat
 | **Catmull-Rom (bicubic) history sampling** | Planned | Reduces progressive bilinear history blur |
 | **Blend in tonemapped/perceptual space**, un-tonemap after | Planned | HDR highlights otherwise dominate blends and flicker |
 | **Motion-dependent history weight** | Planned | Lower `HistoryWeight` when velocity is large; fewer smear trails |
-| **Optional sharpening pass** (CAS/RCAS-style) | Planned | Recovers high-frequency texture details |
+| **Optional sharpening pass** (RCAS-style) | **IMPLEMENTED** | Standalone Stage 2 `18×18` shared-memory RCAS (`cbr_guided_present.comp`) + Stage 1 RCAS (`SharpeningStrength`) |
+| **Guided HDR-to-SDR luminance + chroma transfer** | **IMPLEMENTED** | Replaces 540p EASU blur & Laplacian halos in `cbr_guided_present.comp` while preserving RAGE LUT/bloom |
 
 ### 3.4 Pascal performance
 
 - **Shared-memory tiling** for the 3×3 neighborhood: load an 18×18 tile for each 16×16 group once. That cuts ~9 fetches per pixel to ≈1.3 and is the real win on a GTX 1070 Ti, whose bandwidth is the bottleneck. Remember the MSAA `texelFetch` cannot be shared directly; tile the resolved `YCoCg` values, not the MSAA texture.
 - Pre-compute `1/targetResolution` (already done) and keep the early `isDisoccluded` exit before the clamp (already done).
-- Measure with GPU timestamp queries and feed `GetLastReconstructionDurationMs()` (never set today) so the overlay can show it.
+- **IMPLEMENTED:** `RecordDispatchWithGpuTimer()` now records Stage 1 (`0..1`) and Stage 2 (`2..3`) GPU timestamp queries into `m_vkQueryPools`, surfacing `S1`, `S2`, and total `Recon Duration` in `UIOverlay` & `cbr.log`.
+- **IMPLEMENTED:** Splitting `cbr_guided_present.comp` out of `cbr_reconstruct.comp` and dead-stripping `ICtCp` via `VkSpecializationInfo` (`kEnableICtCp`) trims Stage 1 LDS back to 10×10 tiles and slashes VGPR pressure.
 
 ---
 
@@ -20723,11 +24544,9 @@ The risk surface is small (no network, no untrusted binary parsing). The remaini
 
 ## Part 6: P2/P3, engineering hygiene & docs
 
-- **CI hardening:** add `-Werror`, an ASan/UBSan job (verified locally here), `clang-tidy`, and `clang-format --dry-run`.
-- **Warnings policy:** the portable code is already clean under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion`; enforce it so it stays that way.
-- **Docs:** add `docs/ARCHITECTURE.md` (frame flow with the corrected 2.1 timing diagram), `CHANGELOG.md`, and a **ban-risk and support** note in the README.
-- **README honesty:** keep the `[x]/[ ]` list truthful as hooks land; add a "Known limitations" section that states plainly that no in-game integration exists yet.
-- **Don't regress `CODEBASE.md`:** consider generating it from the tree in CI (the extraction script used for the round-trip check can be reversed) so it can never drift from the source again.
+- **CI hardening:** MinGW cross-syntax checks in `.github/workflows/build.yml` enforce `-Wall -Wextra -Wpedantic -Wshadow -Werror -Wno-error=cast-function-type`, MSVC builds with `/W4 /sdl /guard:cf`, and Lavapipe CI executes Stage 1 (`2x` & `1x`) + Stage 2 (`cbr_guided_present.spv`) tests. Next: ASan/UBSan & `clang-tidy`.
+- **Warnings policy:** C++ translation units are kept warning-free under `-Wall -Wextra -Wpedantic -Wshadow -Werror`.
+- **Docs & `CODEBASE.md`:** Keep `[x]/[ ]` status honest (Dear ImGui visual draw layer & DX12 live attachment capture remain Phase 3/open) and keep [`CODEBASE.md`](../CODEBASE.md) synchronized with every repo change.
 
 ---
 

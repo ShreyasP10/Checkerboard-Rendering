@@ -63,7 +63,14 @@ public:
 
     // Performance metrics
     float GetLastReconstructionDurationMs() const { return m_lastReconDurationMs.load(); }
+    float GetLastStage1DurationMs() const { return m_lastStage1DurationMs.load(std::memory_order_acquire); }
+    float GetLastStage2DurationMs() const { return m_lastStage2DurationMs.load(std::memory_order_acquire); }
     void  SetLastReconstructionDurationMs(float durationMs) { m_lastReconDurationMs.store(durationMs); }
+    void  SetLastStageDurationsMs(float stage1Ms, float stage2Ms) {
+        m_lastStage1DurationMs.store(stage1Ms, std::memory_order_release);
+        m_lastStage2DurationMs.store(stage2Ms, std::memory_order_release);
+        m_lastReconDurationMs.store(stage1Ms + stage2Ms, std::memory_order_release);
+    }
 
     CBRConfig GetCachedFrameConfig() const {
         std::lock_guard<std::mutex> lock(m_frameConfigMutex);
@@ -92,6 +99,8 @@ private:
     std::atomic<bool>          m_antiCheatBlocked{ false };
     std::atomic<void*>         m_activeCandidateCmdBuffer{ nullptr };
     std::atomic<float>         m_lastReconDurationMs{ 0.0f };
+    std::atomic<float>         m_lastStage1DurationMs{ 0.0f };
+    std::atomic<float>         m_lastStage2DurationMs{ 0.0f };
     std::atomic<GraphicsApi>   m_activeApi{ GraphicsApi::Vulkan };
     std::filesystem::path      m_moduleDirectory;
     mutable std::mutex         m_frameConfigMutex;

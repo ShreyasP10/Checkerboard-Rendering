@@ -57,13 +57,10 @@ The mod intercepts the Vulkan runtime via `vulkan-1.dll` (located at `0x00007FFE
    - `vkCreateSwapchainKHR` & `vkDestroySwapchainKHR`: Captures backbuffer resolution, format, and swapchain recreation events.
    - `vkAcquireNextImageKHR`: Tracks the active presentation backbuffer index.
    - `vkCmdSetViewport` & `vkCmdSetScissor`: Intercepts 4K geometry passes, downscaling them to 1080p 2× MSAA while keeping UI/HUD overlays at native 4K.
-   - `vkCmdBeginRenderPass` & `vkCmdEndRenderPass`: Detects scene geometry pass completion mid-frame to execute the SPIR-V reconstruction compute pass prior to post-processing and UI compositing.
+   - `vkCmdBeginRenderPass` / `2` & `vkCmdEndRenderPass` / `2`: Detects scene geometry pass completion mid-frame (`draws >= 8u || (hasIndirectCnt && draws >= 2u)`), and via `ShiftOnlyGeometryPasses` excludes single-target fullscreen quads (`maxDrawsSeen <= 2`) from Strategy A `+0.5 px` shift.
+   - `vkCreateGraphicsPipelines`: With `ScopeSampleRateShading = true`, scopes forced 2× per-sample shading (`minSampleShading = 1.0f`) to depth-writing / MRT / alpha-to-coverage geometry pipelines.
    - `vkCmdSetSampleLocationsEXT`: Toggles hardware subpixel sample locations on alternate frames when Strategy B is active.
-2. **Hook Table Interception:** Wraps the device dispatch table pointers:
-   - `vkCreateDevice`
-   - `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`
-   - `vkCmdDraw`, `vkCmdDrawIndexed`
-   - `vkCreateImage`, `vkCreateSampler`
+2. **Hook Table & Resource Tracking:** Wraps device dispatch table (`vkGetDeviceProcAddr`), `vkCreateDevice`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdDraw*`, `vkCmdResolveImage`, `vkCreateImage`/`View`, `vkCreateFramebuffer`, and `vkCreateSampler`.
 
 ```cpp
 // Hook prototype for vkQueuePresentKHR with safe fallback
@@ -116,13 +113,13 @@ On DX12, the mod hooks the VMT (Virtual Method Table) of:
 
 | Resource Identifier | Dimensions | Format | Usage / Flags | Memory Size |
 |---|---|---|---|---|
-| `QuarterColorMSAA` | 1920×1080 | `VK_FORMAT_R16G16B16A16_SFLOAT` (2× MSAA) | Color Attachment, Sampled | ~31.64 MB |
-| `QuarterDepthMSAA` | 1920×1080 | `VK_FORMAT_D32_SFLOAT` (2× MSAA) | Depth Attachment, Sampled | ~15.82 MB |
-| `HistoryColor_A` | 3840×2160 | `VK_FORMAT_R16G16B16A16_SFLOAT` | Storage Image, Sampled | ~63.28 MB |
-| `HistoryColor_B` | 3840×2160 | `VK_FORMAT_R16G16B16A16_SFLOAT` | Storage Image, Sampled | ~63.28 MB |
-| `HistoryDepth` | 3840×2160 | `VK_FORMAT_R32_SFLOAT` | Storage Image, Sampled | ~31.64 MB |
-| `ResolvedColorOut` | 3840×2160 | `VK_FORMAT_R16G16B16A16_SFLOAT` | Storage Image, Transfer Src | ~63.28 MB |
-| **Total Added VRAM** | | | | **~268.95 MB** |
+| `QuarterColorMSAA` | 1920×1080 | `VK_FORMAT_R16G16B16A16_SFLOAT` (2× MSAA) | Color Attachment, Transfer Dst, Sampled | ~31.64 MiB |
+| `QuarterDepthMSAA` | 1920×1080 | `VK_FORMAT_D32_SFLOAT_S8_UINT` / `D32_SFLOAT` (2× MSAA) | Depth Attachment, Transfer Dst, Sampled | ~15.82 MiB |
+| `HistoryColor_A` | 3840×2160 | `VK_FORMAT_R16G16B16A16_SFLOAT` | Storage Image, Sampled | ~63.28 MiB |
+| `HistoryColor_B` | 3840×2160 | `VK_FORMAT_R16G16B16A16_SFLOAT` | Storage Image, Sampled | ~63.28 MiB |
+| `HistoryDepth_A/B` | 3840×2160 | `VK_FORMAT_R32_SFLOAT` (ping-pong) | Storage Image, Sampled | ~63.28 MiB |
+| `OutputColor/Depth` | — | *(Omitted via Item M-06; writes directly to ping-pong history)* | — | 0.00 MiB |
+| **Total Core 4K CBR** | | | | **237.30 MiB (248.83 MB)** |
 
 *All memory is allocated via `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` using a dedicated sub-allocator.*
 
@@ -170,26 +167,27 @@ $$\mathbf{YCoCg}_{\text{clamped}} = \text{clamp}(\mathbf{YCoCg}_{\text{hist}}, \
 Converted back to RGB before history blending and output image storage.
 - Variance clipping is applied unconditionally (without `isMoving` guards) to maintain checkerboard stability on static frames.
 
-### 4.6 Debug Visualization Modes (Modes 0–5)
-Both the single-pixel and quad-based compute shaders implement 6 real-time visualization modes controlled via `u_DebugView`:
-- **Mode 0 (Normal):** Fully reconstructed high-fidelity CBR image.
+### 4.6 Debug Visualization Modes (Modes 0–6, Cycle via `F9`)
+All shaders implement diagnostic modes controlled via `u_DebugView` (cycled live via `VK_F9` with passthrough in `cbr_guided_present.comp`):
+- **Mode 0 (Normal):** Fully reconstructed high-fidelity CBR image (+ Stage 2 Guided Present when active).
 - **Mode 1 (Checkerboard Mask):** White ($1.0, 1.0, 1.0$) for natively shaded samples this frame; dark grey ($0.05, 0.05, 0.05$) for temporally reconstructed pixels.
 - **Mode 2 (Disocclusion Heatmap):** Green ($0.1, 0.9, 0.1$) for valid temporal history reprojection; Red ($1.0, 0.1, 0.1$) for disoccluded pixels resolving via spatial cross-bilateral filter.
-- **Mode 3 (Motion Vectors):** Normalized screen-space velocity vector field scaled by 50×.
+- **Mode 3 (Motion Vectors):** Directional color wheel (`velocity * 20.0`, RG = direction, B = speed).
 - **Mode 4 (Raw Quarter-Resolution):** Unfiltered quarter-resolution color showing raw native samples.
 - **Mode 5 (Spatial Baseline Resolve):** Pure spatial resolve (unweighted average of 4 cardinal native samples) enabling direct A/B image quality comparisons against temporal CBR.
+- **Mode 6 (Raw Stage 1 HDR):** Raw Stage 1 full-resolution HDR reconstruction with Filmic tonemapping only (bypasses Stage 2 swapchain guide).
 
 ---
 
 ## 5. GPU Architecture Optimizations & Compute Kernels
 
-### 5.1 Single-Pixel Compute Pipeline (`cbr_reconstruct.comp` / `cbr_reconstruct.hlsl`)
+### 5.1 Stage 1 (`cbr_reconstruct.comp` / `.hlsl`) & Stage 2 (`cbr_guided_present.comp`)
 1. **Warp Size & Thread Group Dimensions:**
-   - Workgroup size configured to $16 \times 16 = 256$ threads ($8$ warps per workgroup), providing 100% occupancy on Pascal Streaming Multiprocessors (SMs) and 4 full wavefronts on AMD GCN 5.0 (Vega Wave64).
-2. **Register Pressure Management:**
-   - Shaders limited to $\le 32$ VGPRs per thread to prevent local memory register spills.
-3. **Half-Precision (FP16) Considerations:**
-   - Pascal GP104 lacks hardware FP16 (1:64 rate); internal calculations use FP32 floats, packing final outputs into `R16G16B16A16_SFLOAT`.
+   - Workgroup size configured to $16 \times 16 = 256$ threads ($8$ warps per workgroup on Pascal Wave32, $4$ full wavefronts on AMD GCN 5.0 Wave64).
+2. **Specialization & Cache Optimizations:**
+   - Stage 1 declares `layout(constant_id = 0) const uint kEnableICtCp = 0u;` (`VkSpecializationInfo`), keeping `pow(..., 0.25)` stripped out of VGPRs unless `ColorSpace = ICtCp`.
+   - Step-5 spatial fallback reuses cached Step-1 `cardinalLinear[4]` depths (0 extra `LinearizeDepth` calls).
+   - Stage 2 lives standalone in `cbr_guided_present.comp` using a `12×12` `s_easuTile[144]` and seam-free **`18×18` `s_rcasTile[324]`**, computing bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma delta over `swapchainGuide` (with Stage 1 RCAS suppressed to protect temporal history).
 
 ### 5.2 Quad-Based Compute Pipeline (`cbr_reconstruct_quad.comp`)
 1. **1 Quad (2×2 Pixels) per Thread:**

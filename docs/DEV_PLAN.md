@@ -69,7 +69,7 @@ The development roadmap is structured into 8 distinct phases designed to de-risk
   - Unified all hardware, configuration, buffer, and variance clipping constants into `include/cbr/limits.h` (`kVarianceClipGamma = 1.25f`, `kMinSwapchainExtent = 320`, `kMaxSwapchainExtent = 16384`).
   - Standardized texture MIP LOD bias to `-1.0f` to compensate for quarter-resolution 2× MSAA.
   - Eliminated lock-order inversion between `JitterManager` and `ConfigManager` to guarantee deadlock-free frame updates.
-  - Formally proven 100% 4-quadrant geometric coverage across alternating frames (verified via `tests/check_shader_mapping.py` across 36,864 coordinate permutations).
+  - Formally proven 100% 4-quadrant geometric coverage across alternating frames (verified via `tests/check_shader_mapping.py` across 55,296 coordinate permutations + 196 Strategy B points + 272 velocity cases).
 - **Deliverables:**
   - Jitter subsystem, projection offsets, centralized limits header, and unit tests.
 
@@ -83,7 +83,7 @@ The development roadmap is structured into 8 distinct phases designed to de-risk
   - Implemented linearized depth disocclusion testing (`LinearizeDepth()`, `RelativeDepthDelta()`) supporting Reversed-Z with infinite far plane.
   - Implemented variance color clipping ($\mu \pm 1.25\sigma$) in YCoCg space to suppress ghosting while preserving sharp edges.
   - Removed problematic `&& isMoving` guard to eliminate static geometry ghosting and TAA checkerboard shimmer.
-  - Implemented all 6 debug visualization modes (0: Normal, 1: Mask, 2: Disocclusion, 3: Motion, 4: Raw, 5: Spatial Baseline Resolve) across all shaders.
+  - Implemented all 7 debug visualization modes (`0..6`: Normal, Mask, Disocclusion, Motion, Raw, Spatial Baseline Resolve, Raw Stage 1 HDR) across shaders and live `VK_F9` hotkey cycling.
   - Added NaN/Inf guards for depth averaging, history reprojection, and depth buffer outputs.
 - **Deliverables:**
   - Complete SPIR-V and HLSL compute reconstruction pipeline with unit and equivalence test suites.
@@ -97,27 +97,18 @@ The development roadmap is structured into 8 distinct phases designed to de-risk
   - Eliminated render-thread per-message disk I/O stalls by restricting logger `flush()` to Warning and Error levels.
   - Hardened config parser, logger string truncation, and plugin initialization gating.
 
-### Phase 5 & Phase 2.6: Post-Processing, In-Game Overlay & DirectX 12 Parity [🔄 ACTIVE FOCUS]
-- **Status:** **In Progress**
-- **Duration:** 3 Weeks
+### Phase 5 & Phase 2.6: Guided Present, Telemetry Hotkeys & DirectX 12 Parity [🔄 IN PROGRESS]
+- **Status:** **Vulkan Two-Stage Composite Complete; DX12 Live Capture & ImGui Draw Layer Open**
 - **Objectives:**
-  - Insert reconstruction pass output before tone mapping, bloom, depth-of-field, and UI composition in live game render graph.
-  - Complete interactive Dear ImGui overlay integration (F11/Insert toggle) for real-time telemetry, frame time metrics, and debug visualization modes.
-  - Complete DirectX 12 hooking parity via dummy device swapchain VMT method (`IDXGISwapChain3::Present` VMT index 8).
-  - Tune interaction between CBR reconstruction and RDR2's native TAA pass.
-  - Address edge artifacts around alpha-tested foliage, fur, and horse tails.
-- **Deliverables:**
-  - Clean image composition without flickering or halos around alpha assets.
+  - [x] Standalone Stage 2 Guided Present (`cbr_guided_present.comp`) with HDR-to-SDR luminance ratio + high-frequency chroma delta + `18×18` RCAS apron (`705c8e1`).
+  - [x] Telemetry OSD (`F11`/`Insert`) with Stage 1 + Stage 2 `VkQueryPool` GPU timings and live `F9` `DebugView` cycler (`0..6`).
+  - [x] Pipeline/pass scoping (`ScopeSampleRateShading`, `ShiftOnlyGeometryPasses`), MSAA `R16G16_SFLOAT` velocity resolve, and `<taa>`/`<msaa value="0/1/2/3"/>` `system.xml` diagnostics.
+  - [ ] Interactive visual Dear ImGui swapchain draw layer + DirectX 12 live RAGE attachment capture (`kDx12AttachmentCaptureReady`).
 
-### Phase 6: Pascal & GTX 1070 Ti Hardware Optimization
-- **Duration:** 2 Weeks
+### Phase 6: Pascal & Vega 7 Hardware Optimization [🔄 IN PROGRESS]
 - **Objectives:**
-  - Profile kernel execution using NVIDIA Nsight Graphics on GP104.
-  - Optimize shared memory tiling (18×18 tile with border apron).
-  - Minimize register pressure to ensure 100% occupancy (≤ 32 VGPRs).
-  - Verify 15%+ frame-time reduction vs native 4K.
-- **Deliverables:**
-  - High-occupancy, low-latency compute kernel achieving target KPIs.
+  - [x] Split Stage 2 (`s_easuTile[144]`, `18×18` `s_rcasTile[324]`) out of Stage 1, dead-strip `ICtCp` via `kEnableICtCp` `VkSpecializationInfo`, and eliminate redundant Step-5 `LinearizeDepth()` calls.
+  - [ ] Profile live `705c8e1` Vega 7 & GTX 1070 Ti frame times (`F11` `S1`/`S2` + RenderDoc) across Story Mode scenes.
 
 ### Phase 7: Polish, Packaging & Release
 - **Duration:** 2 Weeks
@@ -137,8 +128,8 @@ The development roadmap is structured into 8 distinct phases designed to de-risk
 | **M1: Hook & Lifecycle Framework** | **COMPLETED** | Verified in RDR2 build 1.0.1491.50 |
 | **M2: Quarter-Res Target Intercept & Redirection** | **COMPLETED** | MinHook detours on viewport & end render pass |
 | **M3: Jitter & LOD Bias (-1.0f) Verified** | **COMPLETED** | Tested via `test_core.cpp` & `check_shader_mapping.py` |
-| **M4: Compute Reconstruction Pass (Single & Quad)** | **COMPLETED** | GLSL / HLSL shaders with variance clipping & 6 debug modes |
-| **M4.5: Codebase Audit & System Hardening** | **COMPLETED** | 19 audit findings resolved (commit `80382d5`) |
-| **M5: Post-Processing & In-Engine TAA Interplay** | **IN PROGRESS** | Proper render graph insertion order |
-| **M6: Pascal & APU Hardware Optimization** | **IN PROGRESS** | Nsight profiling, quad shader evaluation, ASO mode |
+| **M4: Compute Reconstruction Pass (Single, Quad & Stage 2)** | **COMPLETED** | Stage 1 + `cbr_guided_present.comp` (`18×18` RCAS), `kEnableICtCp` spec constant & `7` debug modes (`0..6`) |
+| **M4.5: Codebase Audit & System Hardening** | **COMPLETED** | 19 audit findings + `c56621a`/`705c8e1` Vulkan hardening verified |
+| **M5: Native-Quarter Two-Stage Composite & DX12 Parity** | **IN PROGRESS** | Vulkan two-stage complete; DX12 live capture & ImGui draw pass open |
+| **M6: Pascal & APU Hardware Optimization** | **IN PROGRESS** | Shader split, `kEnableICtCp` & `ScopeSampleRateShading` done; live GPU profiling next |
 | **M7: Public Release v1.0** | Planned | Beta community testing |

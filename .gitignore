@@ -39,8 +39,11 @@ imgui.ini
 *.bak
 SYSTEM_AND_GAME_STATS.md
 
-# Temporary / OS
+# Temporary / OS / Local artifacts
 .DS_Store
 Thumbs.db
 temp/
 tmp/
+CODEBASE_CORE.md
+*.mp4
+vendor/minhook/build/

@@ -89,7 +89,7 @@ static void TestConfigHardening(const fs::path& dir) {
     CHECK(c.depthTolerance == 1.0f);
     CHECK(c.mipLodBias == -1.0f);
     CHECK(c.jitterPattern == JitterPattern::Checkerboard);
-    CHECK(c.debugView == 5);
+    CHECK(c.debugView == 6);
     CHECK(!c.enableMotionDilation);
     CHECK(c.jitterCompensation == -1.0f);
     CHECK(c.jitterDirection == -1);
@@ -187,6 +187,19 @@ static void TestConfigMissingFileAndRoundTrip(const fs::path& dir) {
     CHECK(after.forcedSceneRenderPassHandle == before.forcedSceneRenderPassHandle);
     CHECK(after.cameraMatrixVerified == before.cameraMatrixVerified);
     CHECK(after.enableProjectionJitterWrite == before.enableProjectionJitterWrite);
+    CHECK(after.scopeSampleRateShading == before.scopeSampleRateShading);
+    CHECK(after.shiftOnlyGeometryPasses == before.shiftOnlyGeometryPasses);
+
+    // Verify new DebugView = 6 & Strategy A/MSAA pipeline scoping flags parse cleanly
+    const fs::path scopingIni = dir / "scoping.ini";
+    WriteFile(scopingIni,
+        "[Jitter]\nScopeSampleRateShading = false\nShiftOnlyGeometryPasses = false\n"
+        "[Debug]\nDebugView = 6\n");
+    CHECK(ConfigManager::Get().Load(scopingIni));
+    CHECK(!ConfigManager::Get().GetConfig().scopeSampleRateShading);
+    CHECK(!ConfigManager::Get().GetConfig().shiftOnlyGeometryPasses);
+    CHECK(ConfigManager::Get().GetConfig().debugView == 6);
+    ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
 
     // Verify thread-safe Modify callback executes and commits successfully
     ConfigManager::Get().Modify([](CBRConfig& cfg) {

@@ -116,13 +116,14 @@ void LogRageSettingsDiagnostics(const CBRConfig& cfg) {
                      taa.c_str());
     }
 
+    // RDR2 system.xml <msaa value="N"/> mapping: 0=Off, 1=2x MSAA, 2=4x MSAA, 3=8x MSAA
     const std::string msaaStr = extractAttrVal("msaa");
     if (!msaaStr.empty()) {
         if (msaaStr == "0" && cfg.msaaSamples == 2u) {
             CBR_LOG_WARN("Config mismatch: cbr.ini has MsaaSamples=2, but RDR2 system.xml has msaa=0 (Off). Enable 2x MSAA in-game or set MsaaSamples=1.");
-        } else if (msaaStr == "2" && cfg.msaaSamples == 1u) {
-            CBR_LOG_WARN("Config mismatch: cbr.ini has MsaaSamples=1, but RDR2 system.xml has msaa=2 (2x MSAA). Set MsaaSamples=2 in cbr.ini for true Sony 2x CBR.");
-        } else if (msaaStr != "0" && msaaStr != "2") {
+        } else if (msaaStr == "1" && cfg.msaaSamples == 1u) {
+            CBR_LOG_WARN("Config mismatch: cbr.ini has MsaaSamples=1, but RDR2 system.xml has msaa=1 (2x MSAA). Set MsaaSamples=2 in cbr.ini for true Sony 2x CBR.");
+        } else if (msaaStr != "0" && msaaStr != "1") {
             CBR_LOG_WARN("RDR2 system.xml has msaa=%s (4x/8x MSAA), which exceeds CBR's 2x sample budget and bypasses quarter capture.",
                          msaaStr.c_str());
         }
@@ -368,10 +369,10 @@ void CBREngine::OnScenePassEnd(void* cmdBufferOrContext) {
 
     const float passDurationMs = ReconstructionPass::Get().GetLastDispatchDurationMs();
     if (passDurationMs > 0.0f) {
-        m_lastReconDurationMs.store(passDurationMs, std::memory_order_release);
+        SetLastStageDurationsMs(passDurationMs, 0.0f);
     } else {
         const float cpuElapsedMs = std::chrono::duration<float, std::milli>(dispatchEnd - dispatchStart).count();
-        m_lastReconDurationMs.store(cpuElapsedMs > 0.001f ? cpuElapsedMs : 0.001f, std::memory_order_release);
+        SetLastStageDurationsMs(cpuElapsedMs > 0.001f ? cpuElapsedMs : 0.001f, 0.0f);
     }
 
     // Swap history buffers only when reconstruction actually dispatched (M-NEW-06)
@@ -402,7 +403,7 @@ void CBREngine::OnPostPresent(void* presentTarget) {
     if (m_mainPresentTarget.load() == presentTarget) {
         const uint32_t currentFrame = m_frameIndex.fetch_add(1);
         if (m_lastDispatchedFrame.load(std::memory_order_acquire) != currentFrame) {
-            m_lastReconDurationMs.store(0.0f, std::memory_order_release);
+            SetLastStageDurationsMs(0.0f, 0.0f);
         }
 
         // Section 4: Periodic late-loaded anti-cheat & crash module cache check (every 300 frames, ~5s at 60 FPS)

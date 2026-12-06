@@ -1039,6 +1039,42 @@ int main() {
                 } else {
                     failed = true;
                 }
+
+                // Stage-2 Guided Present subtest (cbr_guided_present.spv) on 1x single-sample targets
+                if (!failed && std::filesystem::exists(spvDir / "cbr_guided_present.spv")) {
+                    pfnResetCmdBuf(cmdBuf, 0);
+                    pfnBeginCmdBuf(cmdBuf, &beginInfo);
+
+                    pass.DispatchVulkanTonemapPresent(cmdBuf, 0u, writtenIdx1x, false /* hasGuide */, true /* encodeSrgb */);
+                    cbr::ReconstructionPass::TransitionImageLayout(
+                        cmdBuf, res1x.presentOut.image, 1 /* GENERAL */, kVkImageLayoutTransferSrcOptimal,
+                        kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+                        0x40 /* SHADER_WRITE */, kVkAccessTransferReadBit, kVkImageAspectColorBit);
+                    pfnCmdCopyImageToBuffer(cmdBuf, res1x.presentOut.image, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyRegion1x);
+                    pfnEndCmdBuf(cmdBuf);
+
+                    pfnQueueSubmit(queue, 1, &submitInfo, nullptr);
+                    pfnQueueWaitIdle(queue);
+
+                    void* mappedS2 = nullptr;
+                    if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mappedS2) == 0 && mappedS2) {
+                        const auto* halfS2 = static_cast<const uint16_t*>(mappedS2);
+                        size_t finiteS2 = 0;
+                        for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
+                            const float r = HalfToFloat(halfS2[i * 4 + 0]);
+                            const float a = HalfToFloat(halfS2[i * 4 + 3]);
+                            if (std::isfinite(r) && std::isfinite(a) && std::fabs(a - 1.0f) < 1e-2f) ++finiteS2;
+                        }
+                        pfnUnmapMem(device, stagingMem);
+                        std::cout << "[INFO] Stage-2 Guided Present subtest (cbr_guided_present.spv): "
+                                  << finiteS2 << "/" << (kTargetW * kTargetH) << " valid pixels.\n";
+                        if (finiteS2 != static_cast<size_t>(kTargetW) * kTargetH) {
+                            failed = true;
+                        }
+                    } else {
+                        failed = true;
+                    }
+                }
             }
         }
         pfnDeviceWaitIdle(device);

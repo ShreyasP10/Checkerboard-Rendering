@@ -86,13 +86,15 @@ MH_EnableHook(pfn_vkQueuePresentKHR);
 1. **SPIR-V Shader Module Management:**
    - Ensure [shaders/cbr_reconstruct.comp](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/shaders/cbr_reconstruct.comp) is compiled to SPIR-V bytecode (`cbr_reconstruct.spv`) during build time via `glslangValidator -V`.
    - Embed or load the binary at runtime via `vkCreateShaderModule`.
-2. **Descriptor Set Layout:**
-   - Binding 0: `QuarterColorMSAA` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
-   - Binding 1: `QuarterDepthMSAA` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
-   - Binding 2: `HistoryColor` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
-   - Binding 3: `VelocityVectors` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
-   - Binding 4: `ReconstructedOutput` (`VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`)
-   - Binding 5: Push Constants (Dimensions, Parity, Jitter Offsets, Camera Near/Far).
+2. **Descriptor Set Layout (`m_descriptorSetLayout` / `m_pipelineLayout`):**
+   - Binding 0: `u_QuarterColorMSAA` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
+   - Binding 1: `u_QuarterDepthMSAA` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
+   - Binding 2: `u_HistoryColor` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
+   - Binding 3: `u_HistoryDepth` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`)
+   - Binding 4: `u_Velocity` (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`; bound to `swapchainGuide` in Stage 2)
+   - Binding 5: `u_OutputImage` (`VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`; `presentOut` in Stage 2)
+   - Binding 6: `u_OutputDepth` (`VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`)
+   - Binding 7: `CBRCameraData` (`VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER`, std140 matrices & sharpening/composite flags) + 80-byte Push Constants.
 3. **Dispatch Dimensions:**
    - Dispatch workgroups covering the 3840×2160 canvas:
      $$\text{Groups}_X = \lceil 3840 / 16 \rceil = 240, \quad \text{Groups}_Y = \lceil 2160 / 16 \rceil = 135$$
@@ -141,7 +143,7 @@ For checkerboard reconstruction to resolve clean geometry, alternating pixels mu
 | **Phase 2.3** | SPIR-V Loader & Compute Pipeline Dispatch | **COMPLETE** | Robust SPIR-V loader, `VkComputePipeline` creation, push constants (80B), and `vkCmdDispatch` |
 | **Phase 2.4** | Render Target Hooking & Resolution Redirection | **COMPLETE** | Intercept `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdEndRenderPass`, scale down to 1080p 2× MSAA |
 | **Phase 2.5** | Camera Jitter Injection / Sample Locations | **COMPLETE** | Strategy A (0.5px viewport jitter) & Strategy B (`VK_EXT_sample_locations`) + AOB camera pattern scanner |
-| **Phase 2.6** | Telemetry, UI Overlay & Performance Tuning | **IN PROGRESS** | Real-time FPS, frame-time graphs & interactive ImGui toggles |
+| **Phase 2.6** | Telemetry, Hotkeys, Stage-2 Split & Pipeline Scoping | **MOSTLY COMPLETE** | `F11`/`Insert` telemetry OSD (`S1`+`S2` `VkQueryPool` timers), `F9` `DebugView` (`0..6`), standalone `cbr_guided_present.comp`, `ScopeSampleRateShading`, and `ShiftOnlyGeometryPasses` complete; visual ImGui swapchain draw layer + DX12 live attachment capture remain Phase 3 |
 
 ---
 
@@ -156,21 +158,23 @@ For checkerboard reconstruction to resolve clean geometry, alternating pixels mu
 ## 5. RAGE Engine (RDR2) Runtime Rendering Gotchas & Engineering Countermeasures
 
 ### 5.1 Dithered Effects & Temporal Accumulation (TAA Interplay)
-* **The Gotcha:** RDR2 uses stippled, dithered subpixel patterns for Screen-Space Ambient Occlusion (SSAO), soft contact shadows, character hair/beard alpha cards, and foliage. If in-game TAA is turned Off, the RAGE engine ceases generating its primary velocity buffer and exposes raw dither dots. Conversely, if both in-game TAA and CBR's `HistoryWeight = 0.90` run back-to-back, temporal history becomes double-damped, resulting in excessive blurring and ghost trails on foliage and horse manes.
+* **The Gotcha:** RDR2 uses stippled, dithered subpixel patterns for Screen-Space Ambient Occlusion (SSAO), soft contact shadows, character hair/beard alpha cards, and foliage. Meanwhile, running RAGE TAA *before* or on top of Sony 2× MSAA checkerboard frames pre-blurs sub-pixel geometric contrast and adds ghosting/halos, whereas turning TAA Off preserves clean MSAA coverage as long as MSAA velocity (`#018`, `VK_FORMAT_R16G16_SFLOAT`, `samples=2/4`) is captured and resolved (`CanResolveToVelocity`).
 * **Countermeasure:**
-  1. Default `HistoryWeight` is adjusted to **`0.85`** in [cbr.ini](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/cbr.ini) (with a recommended range of `0.75`–`0.85` when in-game TAA is active).
-  2. Subpixel camera projection jitter is decoupled from the game's Halton sequence (see Section 5.5), ensuring that RDR2's native TAA and CBR operate on aligned phase offsets.
+  1. Default `HistoryWeight` remains **`0.90`** in [cbr.ini](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/cbr.ini) (`LogRageSettingsDiagnostics` warns when `<taa>` is enabled alongside 2× CBR and recommends **TAA = Off** + **MSAA = 2×** for sharpest checkerboard reconstruction).
+  2. MSAA velocity targets (`fmt=83, samples=2/4`) are resolved via `vkCmdResolveImage` into `res.velocity` (`1x`), keeping motion reprojection active even with TAA Off.
+  3. Subpixel camera projection jitter is decoupled from the game's Halton sequence (see Section 5.5) when `EnableProjectionJitterWrite = true`.
 
-### 5.2 Opaque Deferred vs. Forward Translucent Render Passes
+### 5.2 Opaque Deferred vs. Forward Translucent & Fullscreen Render Passes
 * **The Gotcha:** RDR2 separates its rendering pipeline into:
-  1. Deferred G-buffer pass (opaque geometry, terrain, structures)
-  2. Async compute passes (volumetric clouds, fog, atmospheric scattering)
-  3. Clustered deferred lighting passes
-  4. Forward translucent pass (glass, water surfaces, alpha-blended particles)
-  5. Post-processing (bloom, tonemapping, depth of field) and UI compositing.
-  If CBR downscales the early G-buffer pass and immediately resolves/blits mid-frame on `vkCmdEndRenderPass`, downstream forward lighting or translucent passes may receive mismatched resolutions or operate without reconstruction.
+  1. Early Depth Pre-Pass (`colorCount == 0`, `draws ~248`) and multi-pass G-Buffer geometry (`LOAD` / `CLEAR` across `#006..#023`, `draws = 12..116`)
+  2. Async compute passes (when `<asyncComputeEnabled value="true" />` — disabled recommended)
+  3. Single-target fullscreen deferred lighting / post-FX passes (`colorCount == 1`, `draws <= 2`)
+  4. Forward translucent pass and Post-processing / UI compositing.
+  Applying Strategy A `+0.5 px` viewport shift or `minSampleShading = 1.0f` globally to single-target deferred fullscreen passes adds horizontal 1 px seam clipping, UV drift, and 2× fragment shader cost on Vega APUs.
 * **Countermeasure:**
-  In [src/hooks_vulkan.cpp](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/src/hooks_vulkan.cpp), render pass tracking filters for HDR color + depth attachment candidates (`rpCandidateGeometryPass`) and enforces a threshold of $\ge 250$ draw calls. All sub-passes sharing G-buffer attachments are downscaled consistently, and `OnScenePassEnd` executes exactly once per frame (`m_lastDispatchedFrame.exchange(currentFrame)`) right before post-processing and UI passes begin.
+  1. In [src/hooks_vulkan.cpp](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/src/hooks_vulkan.cpp), `HandleEndRenderPassCommon` gates full-res capture on `rpCandidate && drawThresholdMet` (`draws >= 8u || (hasIndirectCnt && draws >= 2u)`), and `OnScenePassEnd` / `TryClaimFrameDispatch` executes at most once per frame.
+  2. `ScopeSampleRateShading = true` limits forced `sampleShadingEnable = VK_TRUE, minSampleShading = 1.0f` in `Hooked_vkCreateGraphicsPipelines` to depth-writing / MRT / alpha-to-coverage 2× MSAA geometry pipelines.
+  3. `ShiftOnlyGeometryPasses = true` tracks per-`VkRenderPass` `maxDrawsSeen` and excludes single-target (`rpColorCount == 1`) fullscreen quads (`maxDrawsSeen <= 2`) from Strategy A viewport shift while keeping all G-buffer and depth geometry passes shifted identically.
 
 ### 5.3 Camera Cutscenes, Scope Zooms, and Lighting Transitions
 * **The Gotcha:** During camera angle transitions in cutscenes, rapid sniper scope zooming, or transitions between interior and exterior spaces, $100\%$ of the temporal history buffer becomes invalid in a single frame. Previously, `ResetHistory()` merely flipped the ping-pong index to `0u` without forcing `u_FrameIndex = 0` in push constants, causing the shader to blend up to $90\%$ of the stale camera frame for 1 to 2 frames.
@@ -269,4 +273,13 @@ For checkerboard reconstruction to resolve clean geometry, alternating pixels mu
   2. `RunGuidedTonemapPresent()` in [shaders/cbr_reconstruct.comp](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/shaders/cbr_reconstruct.comp) combines a `12×12` LDS preload (`s_easuFilmic[144]`, `s_easuBias[144]`), `pow()`-free sRGB/ACES approximation, 12-tap directional EASU (`EasuFilter12` Lanczos2 with anti-ringing), bounded `[-0.25, +0.25]` filmic bloom/LUT preservation, and `16×16` LDS (`s_rcasTile[256]`) 5-tap display-space RCAS (`0` global RCAS reads).
   3. Tuned `cbr.ini` (`MipLodBias = -1.0`, `SharpeningStrength = 0.55`) and `system.xml` (`anisotropicFiltering = 16`, `POMQuality = Medium`, `decalQuality = High`).
 
-For the full chronological **Problem → Root Cause → Resolution → CI/Live Verification** record of all commits and build fixes on `2026-12-01`, see [docs/DEVLOG_2026-12-01.md](docs/DEVLOG_2026-12-01.md).
+For the full chronological **Problem → Root Cause → Resolution → CI/Live Verification** record of initial CI/build milestones on `2026-12-01`, see [docs/DEVLOG_2026-12-01.md](docs/DEVLOG_2026-12-01.md).
+
+### 5.18 Two-Stage Native-Quarter 2× MSAA Sony CBR (`cbr_guided_present.comp` & `705c8e1`)
+* **Problem Evolution (Observed in Live 2× MSAA Test `c56621a` on Vega 7):**
+  1. Native-quarter 2× MSAA (`960×540 -> 1920×1080`) captured `hdrColor` (`fmt=97, s=2`), `depth` (`fmt=130, s=2`), and MSAA-resolved velocity (`fmt=83, s=2, resolve=1`), but Stage 2 (`RunGuidedTonemapPresent` embedded inside `cbr_reconstruct.comp`) discarded Stage 1's 1080p color in favor of 540p EASU + clamped Laplacian (`±0.20`), overwrote `DebugView = 1..5`, caused 16×16 RCAS grid seams, inflated `cbr_reconstruct_1x.spv` to 5 shared arrays, left `ICtCp` `pow(..., 0.25)` live in VGPRs, and shifted fullscreen deferred quads while forcing `minSampleShading = 1.0f` globally.
+  2. `LogRageSettingsDiagnostics` also misread RDR2's `system.xml` `<msaa value="1" />` (which encodes `0=Off, 1=2x, 2=4x, 3=8x`).
+* **Countermeasure (`705c8e1`):**
+  1. Split Stage 2 into standalone [`shaders/cbr_guided_present.comp`](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/shaders/cbr_guided_present.comp) with a seam-free `18×18` RCAS shared tile (`s_rcasTile[324]`), bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma delta fusion over `swapchainGuide`, `DebugView = 1..5` passthrough, and new **`DebugView = 6` (`RawStage1Hdr`)**.
+  2. Optimized Stage 1 ([`shaders/cbr_reconstruct.comp`](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/shaders/cbr_reconstruct.comp), [`shaders/cbr_reconstruct_quad.comp`](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/shaders/cbr_reconstruct_quad.comp), [`shaders/cbr_reconstruct.hlsl`](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/shaders/cbr_reconstruct.hlsl)): added `kEnableICtCp` specialization-constant dead-stripping via `VkSpecializationInfo`, suppressed recursive Stage 1 RCAS when Stage 2 runs, and reused Step-1 `cardinalLinear` depths in Step 5.
+  3. Added 4-timestamp `VkQueryPool` tracking (`S1` + `S2`), fixed `<msaa value="0/1/2/3"/>` diagnostics, added `VK_F9` `DebugView` cycler (`0..6`), and gated `ScopeSampleRateShading` + `ShiftOnlyGeometryPasses`.

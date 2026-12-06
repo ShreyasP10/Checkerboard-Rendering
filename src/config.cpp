@@ -332,6 +332,10 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                 parsed.enableProjectionJitterWrite = ParseBool(val, parsed.enableProjectionJitterWrite);
             } else if (key == "ForcedSceneRenderPassHandle") {
                 parsed.forcedSceneRenderPassHandle = ParseUInt64(val, parsed.forcedSceneRenderPassHandle);
+            } else if (key == "ScopeSampleRateShading") {
+                parsed.scopeSampleRateShading = ParseBool(val, parsed.scopeSampleRateShading);
+            } else if (key == "ShiftOnlyGeometryPasses") {
+                parsed.shiftOnlyGeometryPasses = ParseBool(val, parsed.shiftOnlyGeometryPasses);
             } else if (key == "SamplingStrategy") {
                 const std::string s = ToUpper(Trim(val));
                 if (s == "STRATEGYA" || s == "VIEWPORTSHIFT" || s == "STRATEGY_A") {
@@ -342,7 +346,7 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                     warnings.emplace_back("Invalid SamplingStrategy '" + val + "'; keeping previous.");
                 }
             } else if (key == "DebugView") {
-                parsed.debugView = parseClampedUInt(key, val, parsed.debugView, 0, 5);
+                parsed.debugView = parseClampedUInt(key, val, parsed.debugView, 0, 6);
             } else if (key == "ShowOverlay") {
                 parsed.showOverlay = ParseBool(val, parsed.showOverlay);
             } else if (key == "LogToFile") {
@@ -417,6 +421,8 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
     file << "CameraMatrixVerified = " << (snapshot.cameraMatrixVerified ? "true" : "false") << "\n";
     file << "EnableProjectionJitterWrite = " << (snapshot.enableProjectionJitterWrite ? "true" : "false") << "\n";
     file << "ForcedSceneRenderPassHandle = " << snapshot.forcedSceneRenderPassHandle << "\n";
+    file << "ScopeSampleRateShading = " << (snapshot.scopeSampleRateShading ? "true" : "false") << "\n";
+    file << "ShiftOnlyGeometryPasses = " << (snapshot.shiftOnlyGeometryPasses ? "true" : "false") << "\n";
     file << "SamplingStrategy = "
          << (snapshot.samplingStrategy == SamplingStrategy::StrategyB ? "StrategyB" : "StrategyA") << "\n\n";
 

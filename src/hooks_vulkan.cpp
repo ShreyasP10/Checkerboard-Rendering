@@ -375,12 +375,55 @@ struct MinimalVkGraphicsPipelineCreateInfo {
     int32_t                                          basePipelineIndex;
 };
 
+struct MinimalVkStencilOpState {
+    int32_t  failOp;
+    int32_t  passOp;
+    int32_t  depthFailOp;
+    int32_t  compareOp;
+    uint32_t compareMask;
+    uint32_t writeMask;
+    uint32_t reference;
+};
+
+struct MinimalVkPipelineDepthStencilStateCreateInfo {
+    uint32_t                sType; // 25
+    const void*             pNext;
+    uint32_t                flags;
+    uint32_t                depthTestEnable;
+    uint32_t                depthWriteEnable;
+    int32_t                 depthCompareOp;
+    uint32_t                depthBoundsTestEnable;
+    uint32_t                stencilTestEnable;
+    MinimalVkStencilOpState front;
+    MinimalVkStencilOpState back;
+    float                   minDepthBounds;
+    float                   maxDepthBounds;
+};
+
+struct MinimalVkPipelineColorBlendStateCreateInfo {
+    uint32_t    sType; // 26
+    const void* pNext;
+    uint32_t    flags;
+    uint32_t    logicOpEnable;
+    int32_t     logicOp;
+    uint32_t    attachmentCount;
+    const void* pAttachments;
+    float       blendConstants[4];
+};
+
 #if defined(_WIN64) || defined(__x86_64__) || defined(_M_X64)
 static_assert(sizeof(MinimalVkPipelineMultisampleStateCreateInfo) == 48, "VkPipelineMultisampleStateCreateInfo ABI size mismatch");
 static_assert(sizeof(MinimalVkPhysicalDeviceFeatures2) == 240, "VkPhysicalDeviceFeatures2 ABI size mismatch");
 static_assert(sizeof(MinimalVkDeviceCreateInfo) == 72, "VkDeviceCreateInfo ABI size mismatch");
 static_assert(sizeof(MinimalVkGraphicsPipelineCreateInfo) == 144, "VkGraphicsPipelineCreateInfo ABI size mismatch");
+static_assert(sizeof(MinimalVkStencilOpState) == 28, "VkStencilOpState ABI size mismatch");
+static_assert(sizeof(MinimalVkPipelineDepthStencilStateCreateInfo) == 104, "VkPipelineDepthStencilStateCreateInfo ABI size mismatch");
+static_assert(sizeof(MinimalVkPipelineColorBlendStateCreateInfo) == 56, "VkPipelineColorBlendStateCreateInfo ABI size mismatch");
 static_assert(offsetof(MinimalVkGraphicsPipelineCreateInfo, pMultisampleState) == 72, "ABI drift: pMultisampleState");
+static_assert(offsetof(MinimalVkGraphicsPipelineCreateInfo, pDepthStencilState) == 80, "ABI drift: pDepthStencilState");
+static_assert(offsetof(MinimalVkGraphicsPipelineCreateInfo, pColorBlendState) == 88, "ABI drift: pColorBlendState");
+static_assert(offsetof(MinimalVkPipelineDepthStencilStateCreateInfo, depthWriteEnable) == 24, "ABI drift: depthWriteEnable");
+static_assert(offsetof(MinimalVkPipelineColorBlendStateCreateInfo, attachmentCount) == 28, "ABI drift: attachmentCount");
 #endif
 
 struct MinimalVkSamplerCreateInfo {
@@ -732,6 +775,12 @@ struct TrackedRenderPassAttachment {
 
 struct TrackedRenderPass {
     bool                                     isCandidateGeometryPass{ false };
+    uint32_t                                 colorCount{ 0 };
+    bool                                     hasHdrColor{ false };
+    bool                                     hasDepth{ false };
+    bool                                     hasMsaa2x{ false };
+    uint32_t                                 maxDrawsSeen{ 0 };
+    bool                                     seenIndirectCount{ false };
     std::vector<TrackedRenderPassAttachment> attachments;
 };
 
@@ -800,6 +849,9 @@ struct ResolvedSceneAttachments {
     bool                rpTracked{ false };
     bool                rpCandidateGeometryPass{ true };
     bool                rpRegistryNonEmpty{ false };
+    uint32_t            rpColorCount{ 0 };
+    uint32_t            rpMaxDrawsSeen{ 0 };
+    bool                rpSeenIndirectCount{ false };
 };
 
 inline bool IsVelocityCandidateFormat(int32_t fmt) {
@@ -840,6 +892,9 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
                 rpPtr = &rpit->second;
                 resolved.rpTracked = true;
                 resolved.rpCandidateGeometryPass = rpPtr->isCandidateGeometryPass;
+                resolved.rpColorCount = rpPtr->colorCount;
+                resolved.rpMaxDrawsSeen = rpPtr->maxDrawsSeen;
+                resolved.rpSeenIndirectCount = rpPtr->seenIndirectCount;
             }
         }
 
@@ -1809,6 +1864,10 @@ inline void RecordTrackedRenderPass(void* rpHandle, const std::vector<TrackedRen
             }
         }
     }
+    rp.colorCount = colorCount;
+    rp.hasHdrColor = hasHdrColor;
+    rp.hasDepth = hasDepth;
+    rp.hasMsaa2x = hasMsaa2x;
     const uint32_t targetSamples = RenderTargetManager::Get().GetDimensions().msaaSamples;
     const auto& config = ConfigManager::Get().GetConfig();
     if (config.forcedSceneRenderPassHandle != 0) {
@@ -2498,8 +2557,9 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                     velBlit)) {
                 return;
             }
-            CBREngine::Get().SetLastReconstructionDurationMs(
-                ReconstructionPass::Get().GetLastDispatchDurationMs());
+            CBREngine::Get().SetLastStageDurationsMs(
+                ReconstructionPass::Get().GetLastDispatchDurationMs(),
+                ReconstructionPass::Get().GetLastPresentDurationMs());
 
             static std::atomic<bool> s_loggedNative2xCbr{ false };
             if (!s_loggedNative2xCbr.exchange(true, std::memory_order_relaxed)) {
@@ -2533,8 +2593,9 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
             return;
         }
 
-        CBREngine::Get().SetLastReconstructionDurationMs(
-            ReconstructionPass::Get().GetLastDispatchDurationMs());
+        CBREngine::Get().SetLastStageDurationsMs(
+            0.0f,
+            ReconstructionPass::Get().GetLastPresentDurationMs());
 
         static std::atomic<bool> s_loggedNativeComposite{ false };
         if (!s_loggedNativeComposite.exchange(true, std::memory_order_relaxed)) {
@@ -2589,13 +2650,31 @@ inline BeginPassQualifyResult PrepareCandidatePassBegin(void* commandBuffer,
                                !resolved.colorIsSwapchain &&
                                !CBREngine::Get().HasDispatchedThisFrame() &&
                                (!verifiedRp || !renderPass || renderPass == verifiedRp);
+    const bool isFullscreenSingleTargetQuad =
+        CBREngine::Get().GetCachedFrameConfig().shiftOnlyGeometryPasses &&
+        resolved.rpTracked &&
+        !resolved.rpSeenIndirectCount &&
+        resolved.rpMaxDrawsSeen > 0u &&
+        resolved.rpMaxDrawsSeen <= 2u &&
+        resolved.rpColorCount == 1u &&
+        (resolved.colorImage != nullptr);
+
     const bool nativeQuarter2xShift = isNativeQuarter &&
                                       (dims.msaaSamples == 2u) &&
                                       !resolved.colorIsSwapchain &&
+                                      !isFullscreenSingleTargetQuad &&
                                       (resolved.depthImage != nullptr) &&
                                       !IsVelocityCandidateFormat(static_cast<int32_t>(resolved.colorMeta.format)) &&
                                       (resolved.colorMeta.samples == 2u || resolved.depthMeta.samples == 2u) &&
                                       !CBREngine::Get().HasDispatchedThisFrame();
+
+    if (isNativeQuarter && (dims.msaaSamples == 2u) && isFullscreenSingleTargetQuad) {
+        static std::atomic<uint32_t> s_skippedQuadLogs{ 0 };
+        if (s_skippedQuadLogs.fetch_add(1, std::memory_order_relaxed) < 8u) {
+            CBR_LOG_INFO("Strategy A: Excluding non-geometry fullscreen pass rp=%p (%ux%u, maxDraws=%u, colors=%u) from +0.5px viewport shift.",
+                         renderPass, w, h, resolved.rpMaxDrawsSeen, resolved.rpColorCount);
+        }
+    }
 
     if (wasProvisionallyDownscaled && !passCandidate && !nativeQuarter2xShift) {
         slot->viewportDownscaled.store(false, std::memory_order_release);
@@ -3078,6 +3157,20 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                 ApplyAnySetScissor(commandBuffer, 0u, 1u, &scToRestore);
             }
 
+            // Record observed draw high-water mark per VkRenderPass for ShiftOnlyGeometryPasses scoping
+            if (activeRp && rw >= 640u && rh >= 360u && (draws > 0u || hasIndirectCnt)) {
+                std::lock_guard<std::mutex> rpDrawLock(g_attachmentMutex);
+                auto rpIt = g_renderPasses.find(activeRp);
+                if (rpIt != g_renderPasses.end()) {
+                    if (draws > rpIt->second.maxDrawsSeen) {
+                        rpIt->second.maxDrawsSeen = draws;
+                    }
+                    if (hasIndirectCnt) {
+                        rpIt->second.seenIndirectCount = true;
+                    }
+                }
+            }
+
             // Always consume any candidate pass marker for this commandBuffer, while requiring >= 250 draws before dispatch (Item H-03)
             CBREngine::Get().ConsumeCandidatePassActive(commandBuffer);
 
@@ -3486,13 +3579,18 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
         return kVkErrorInitializationFailed;
     }
 
+    const auto psoConfig = ConfigManager::Get().GetConfig();
     if (CBREngine::Get().IsEnabled() &&
         g_sampleRateShadingActive.load(std::memory_order_acquire) &&
-        ConfigManager::Get().GetConfig().msaaSamples == 2u &&
+        psoConfig.msaaSamples == 2u &&
         pCreateInfos && createInfoCount > 0u && createInfoCount <= 4096u) {
         constexpr uint32_t kVkStructureTypeGraphicsPipelineCreateInfo = 28u;
         constexpr uint32_t kVkStructureTypePipelineMultisampleStateCreateInfo = 24u;
+        constexpr uint32_t kVkStructureTypePipelineDepthStencilStateCreateInfo = 25u;
+        constexpr uint32_t kVkStructureTypePipelineColorBlendStateCreateInfo = 26u;
         bool anyModified = false;
+        uint32_t modCountBatch = 0u;
+        uint32_t scopedOutBatch = 0u;
         std::vector<MinimalVkGraphicsPipelineCreateInfo> modInfos(createInfoCount);
         std::vector<MinimalVkPipelineMultisampleStateCreateInfo> modMs(createInfoCount);
 
@@ -3504,11 +3602,58 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
                 if (modMs[i].sType == kVkStructureTypePipelineMultisampleStateCreateInfo &&
                     modMs[i].rasterizationSamples == kVkSampleCount2Bit &&
                     (modMs[i].sampleShadingEnable == 0u || modMs[i].minSampleShading < 0.99f)) {
-                    modMs[i].sampleShadingEnable = 1u;
-                    modMs[i].minSampleShading = 1.0f;
-                    modInfos[i].pMultisampleState = &modMs[i];
-                    anyModified = true;
+                    bool applySampleShading = true;
+                    if (psoConfig.scopeSampleRateShading) {
+                        bool depthWrites = false;
+                        if (modInfos[i].pDepthStencilState != nullptr) {
+                            MinimalVkPipelineDepthStencilStateCreateInfo ds{};
+                            std::memcpy(&ds, modInfos[i].pDepthStencilState, sizeof(ds));
+                            if (ds.sType == kVkStructureTypePipelineDepthStencilStateCreateInfo && ds.depthWriteEnable != 0u) {
+                                depthWrites = true;
+                            }
+                        }
+                        bool mrtColors = false;
+                        if (modInfos[i].pColorBlendState != nullptr) {
+                            MinimalVkPipelineColorBlendStateCreateInfo cb{};
+                            std::memcpy(&cb, modInfos[i].pColorBlendState, sizeof(cb));
+                            if (cb.sType == kVkStructureTypePipelineColorBlendStateCreateInfo && cb.attachmentCount >= 2u) {
+                                mrtColors = true;
+                            }
+                        }
+                        if (!mrtColors && modInfos[i].renderPass != nullptr) {
+                            std::lock_guard<std::mutex> rpLock(g_attachmentMutex);
+                            auto rpIt = g_renderPasses.find(modInfos[i].renderPass);
+                            if (rpIt != g_renderPasses.end() && rpIt->second.colorCount >= 2u) {
+                                mrtColors = true;
+                            }
+                        }
+                        const bool alphaToCoverage = (modMs[i].alphaToCoverageEnable != 0u);
+                        const bool hasInspectableState = (modInfos[i].pDepthStencilState != nullptr) ||
+                                                         (modInfos[i].pColorBlendState != nullptr) ||
+                                                         (modInfos[i].renderPass != nullptr);
+                        if (hasInspectableState && !depthWrites && !mrtColors && !alphaToCoverage) {
+                            applySampleShading = false;
+                            ++scopedOutBatch;
+                        }
+                    }
+
+                    if (applySampleShading) {
+                        modMs[i].sampleShadingEnable = 1u;
+                        modMs[i].minSampleShading = 1.0f;
+                        modInfos[i].pMultisampleState = &modMs[i];
+                        anyModified = true;
+                        ++modCountBatch;
+                    }
                 }
+            }
+        }
+
+        if (scopedOutBatch > 0u) {
+            static std::atomic<uint32_t> s_scopedOutTotal{ 0u };
+            const uint32_t prev = s_scopedOutTotal.fetch_add(scopedOutBatch, std::memory_order_relaxed);
+            if (prev == 0u) {
+                CBR_LOG_INFO("Sony CBR: ScopeSampleRateShading excluded %u non-geometry 2x MSAA pipeline(s) (depthWrite=0, colorCount<=1).",
+                             scopedOutBatch);
             }
         }
 
@@ -3518,7 +3663,8 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
             if (res == 0) {
                 static std::atomic<bool> s_loggedSampleShading{ false };
                 if (!s_loggedSampleShading.exchange(true, std::memory_order_relaxed)) {
-                    CBR_LOG_INFO("Sony CBR: Enabled per-sample shading (sampleShadingEnable=VK_TRUE, minSampleShading=1.0) on 2x MSAA graphics pipeline(s).");
+                    CBR_LOG_INFO("Sony CBR: Enabled per-sample shading (sampleShadingEnable=VK_TRUE, minSampleShading=1.0) on %u 2x MSAA geometry pipeline(s) (scoped=%d).",
+                                 modCountBatch, psoConfig.scopeSampleRateShading ? 1 : 0);
                 }
                 return res;
             }

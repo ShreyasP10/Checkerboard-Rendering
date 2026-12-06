@@ -46,15 +46,22 @@ void DefaultTelemetryHudCallback(const OverlayMetrics& metrics) {
         const double fps = (frameMs > 0.01) ? (1000.0 / frameMs) : 0.0;
         const std::string text = UIOverlay::Get().GetFormattedTelemetry();
 #if defined(_WIN32)
-        char perfLine[160];
+        char perfLine[192];
         std::snprintf(perfLine, sizeof(perfLine),
-                      "FrameTime: %.2f ms (%.1f FPS) | Recon: %.3f ms | JitterPhase: %u\n",
-                      frameMs, fps, static_cast<double>(metrics.lastReconDurationMs), metrics.jitterPhase);
+                      "FrameTime: %.2f ms (%.1f FPS) | Recon: %.3f ms (S1: %.3f + S2: %.3f) | JitterPhase: %u\n",
+                      frameMs, fps,
+                      static_cast<double>(metrics.lastReconDurationMs),
+                      static_cast<double>(metrics.lastStage1DurationMs),
+                      static_cast<double>(metrics.lastStage2DurationMs),
+                      metrics.jitterPhase);
         OutputDebugStringA(perfLine);
         OutputDebugStringA(text.c_str());
 #endif
-        CBR_LOG_INFO("HUD OSD (%.1f FPS / %.2f ms, Recon %.3f ms, Phase %u):\n%s",
-                     fps, frameMs, static_cast<double>(metrics.lastReconDurationMs),
+        CBR_LOG_INFO("HUD OSD (%.1f FPS / %.2f ms, Recon %.3f ms [S1=%.3f S2=%.3f], Phase %u):\n%s",
+                     fps, frameMs,
+                     static_cast<double>(metrics.lastReconDurationMs),
+                     static_cast<double>(metrics.lastStage1DurationMs),
+                     static_cast<double>(metrics.lastStage2DurationMs),
                      metrics.jitterPhase, text.c_str());
     }
 }
@@ -117,6 +124,20 @@ void UIOverlay::CheckHotkeys() {
         CBR_LOG_INFO("UIOverlay hotkey pressed. Visibility is now %s", IsVisible() ? "ON" : "OFF");
     }
     m_lastHotkeyDown.store(isDown, std::memory_order_relaxed);
+
+    // Cycle DebugView (0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 0) on F9 keypress
+    const bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+    const bool wasF9Down = m_lastDebugHotkeyDown.load(std::memory_order_relaxed);
+    if (f9Down && !wasF9Down) {
+        const uint32_t nextMode = (ConfigManager::Get().GetConfig().debugView + 1u) % 7u;
+        SetDebugView(static_cast<DebugViewMode>(nextMode));
+        static constexpr const char* kModeNames[7] = {
+            "Normal", "CheckerboardMask", "DisocclusionHeatmap",
+            "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr"
+        };
+        CBR_LOG_INFO("DebugView hotkey (F9) pressed -> %u (%s)", nextMode, kModeNames[nextMode]);
+    }
+    m_lastDebugHotkeyDown.store(f9Down, std::memory_order_relaxed);
 #endif
 }
 
@@ -142,6 +163,8 @@ OverlayMetrics UIOverlay::GetCurrentMetrics() const {
         ? HookManager::Get().IsVulkanHooked()
         : HookManager::Get().IsDX12Hooked();
     metrics.lastReconDurationMs = CBREngine::Get().GetLastReconstructionDurationMs();
+    metrics.lastStage1DurationMs = CBREngine::Get().GetLastStage1DurationMs();
+    metrics.lastStage2DurationMs = CBREngine::Get().GetLastStage2DurationMs();
     metrics.jitterPhase = metrics.currentFrame & 1u;
 
     return metrics;
@@ -211,16 +234,21 @@ std::string UIOverlay::GetFormattedTelemetry() const {
     const auto& config = ConfigManager::Get().GetConfig();
     const uint32_t msaa = RenderTargetManager::Get().GetDimensions().msaaSamples;
     const char* activeLabel = (msaa == 1u) ? "ACTIVE (1x Spatial EASU+RCAS; No CBR)" : "ACTIVE (Checkerboard 2x MSAA)";
-    char buf[576];
+    static constexpr const char* kModeNames[7] = {
+        "Normal", "CheckerboardMask", "DisocclusionHeatmap",
+        "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr"
+    };
+    const char* modeName = (m.debugView < 7u) ? kModeNames[m.debugView] : "Unknown";
+    char buf[640];
     std::snprintf(buf, sizeof(buf),
                   "=== RDR2 CBR Telemetry Overlay ===\n"
                   "Status:          %s\n"
                   "Frame:           %u (Jitter Phase: %u)\n"
-                  "Recon Duration:  %.3f ms\n"
+                  "Recon Duration:  %.3f ms (Stage1: %.3f ms, Stage2: %.3f ms)\n"
                   "Resolution:      %ux%u (Quarter: %ux%u)\n"
                   "VRAM Allocated:  %.2f MiB\n"
                   "API Hooked:      %s\n"
-                  "Debug View:      %u\n"
+                  "Debug View:      %u (%s)\n"
                   "History Weight:  %.2f\n"
                   "Depth Tolerance: %.4f\n"
                   "Mip LOD Bias:    %.2f\n"
@@ -228,10 +256,12 @@ std::string UIOverlay::GetFormattedTelemetry() const {
                   m.cbrEnabled ? activeLabel : "BYPASS",
                   m.currentFrame, m.jitterPhase,
                   static_cast<double>(m.lastReconDurationMs),
+                  static_cast<double>(m.lastStage1DurationMs),
+                  static_cast<double>(m.lastStage2DurationMs),
                   m.targetWidth, m.targetHeight, m.quarterWidth, m.quarterHeight,
                   m.vramFootprintMiB,
                   m.isHooked ? "YES" : "NO",
-                  m.debugView,
+                  m.debugView, modeName,
                   config.historyWeight,
                   config.depthTolerance,
                   config.mipLodBias,

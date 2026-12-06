@@ -63,7 +63,7 @@ public:
     }
 
     // Dispatch compute shader (returns true only when work was actually submitted)
-    bool DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex);
+    bool DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex, bool suppressRcas = false);
     void DispatchVulkanTonemapPresent(void* vkCommandBuffer, uint32_t frameIndex,
                                       uint32_t justWrittenHistoryIdx,
                                       bool hasGuide, bool encodeSrgb);
@@ -173,6 +173,7 @@ public:
 
     bool IsInitialized() const { return m_initialized.load(); }
     [[nodiscard]] float GetLastDispatchDurationMs() const { return m_lastDispatchDurationMs.load(std::memory_order_acquire); }
+    [[nodiscard]] float GetLastPresentDurationMs() const { return m_lastPresentDurationMs.load(std::memory_order_acquire); }
     void* GetPipeline() const { return m_pipeline; }
     void* GetPipelineLayout() const { return m_pipelineLayout; }
     void* GetDescriptorSetLayout() const { return m_descriptorSetLayout; }
@@ -194,7 +195,8 @@ private:
     bool CreateVulkanPipeline();
     void DestroyVulkanPipeline();
     void RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint32_t frameIndex,
-                                    uint32_t groupCountX, uint32_t groupCountY);
+                                    uint32_t groupCountX, uint32_t groupCountY,
+                                    uint32_t stageIndex = 0u);
     bool CreateDX12Pipeline();
     void DestroyDX12Pipeline();
 
@@ -271,9 +273,10 @@ private:
     // Vulkan & CPU reconstruction duration telemetry (Item M-05)
     void*                     m_vkPhysicalDevice{ nullptr };
     void*                     m_vkQueryPools[2]{ nullptr, nullptr };
-    bool                      m_vkQueryRecorded[2]{ false, false };
+    bool                      m_vkQueryRecorded[2][2]{ { false, false }, { false, false } };
     float                     m_vkTimestampPeriodNs{ 0.0f };
     std::atomic<float>        m_lastDispatchDurationMs{ 0.0f };
+    std::atomic<float>        m_lastPresentDurationMs{ 0.0f };
 };
 
 } // namespace cbr
