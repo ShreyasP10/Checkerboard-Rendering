@@ -144,6 +144,8 @@ public:
 
     // Helper function to resolve an MSAA color image into a 1x destination image (e.g. 2x/4x MSAA velocity -> 1x R16G16_SFLOAT)
     static void ResolveImageRegion(void* vkCommandBuffer, void* srcImage, void* dstImage,
+                                   uint32_t srcX, uint32_t srcY,
+                                   uint32_t dstX, uint32_t dstY,
                                    uint32_t width, uint32_t height,
                                    uint32_t aspectMask = 1,
                                    uint32_t srcOldLayout = 2 /* VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL */,
