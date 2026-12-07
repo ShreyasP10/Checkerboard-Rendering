@@ -1666,7 +1666,8 @@ void Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAl
         // them across Alt+Tab / fullscreen toggles. Individual vkDestroy* hooks and vkCreateDevice clear stale handles.
         // Item M-08: Reset pass slot tracking metadata on swapchain destruction
         ResetAllPassSlots();
-        ResetDiagF1Capture();
+        g_diagF1Cap.Reset();
+        g_diag2xCap.Reset();
         ResetNativeQuarterFrameState();
         CBR_LOG_INFO("Vulkan swapchain %p destroyed; resources purged from tracking map.", swapchain);
     }
