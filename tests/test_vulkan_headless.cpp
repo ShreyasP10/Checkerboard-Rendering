@@ -4,11 +4,13 @@
 #include "cbr/reconstruction_pass.h"
 #include "cbr/render_target_manager.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 #if defined(_WIN32)
@@ -65,6 +67,7 @@ constexpr uint32_t kVkImageLayoutShaderReadOnlyOptimal = 5;
 constexpr uint32_t kVkImageLayoutTransferSrcOptimal = 6;
 constexpr uint32_t kVkImageLayoutTransferDstOptimal = 7;
 constexpr uint32_t kVkImageAspectColorBit = 0x00000001;
+constexpr uint32_t kVkImageAspectDepthBit = 0x00000002;
 constexpr uint32_t kVkPipelineStageTopOfPipeBit = 0x00000001;
 constexpr uint32_t kVkPipelineStageComputeShaderBit = 0x00000800;
 constexpr uint32_t kVkPipelineStageTransferBit = 0x00001000;
@@ -72,6 +75,17 @@ constexpr uint32_t kVkAccessShaderReadBit = 0x00000020;
 constexpr uint32_t kVkAccessTransferReadBit = 0x00000800;
 constexpr uint32_t kVkAccessTransferWriteBit = 0x00001000;
 constexpr uint32_t kVkSubpassContentsInline = 0;
+
+constexpr uint32_t kVkStructureTypeDebugUtilsMessengerCreateInfoEXT = 1000128004u;
+constexpr uint32_t kVkDebugUtilsMessageSeverityErrorBitEXT = 0x00001000u;
+constexpr uint32_t kVkDebugUtilsMessageTypeGeneralBitEXT = 0x00000001u;
+constexpr uint32_t kVkDebugUtilsMessageTypeValidationBitEXT = 0x00000002u;
+
+#if defined(_WIN32)
+#define CBR_VK_CALL __stdcall
+#else
+#define CBR_VK_CALL
+#endif
 
 struct VkAppInfo {
     uint32_t    sType;
@@ -333,6 +347,57 @@ struct VkImageSubresourceRangeMin {
     uint32_t layerCount;
 };
 
+struct VkClearDepthStencilValueMin {
+    float    depth;
+    uint32_t stencil;
+};
+
+struct VkExtensionPropsMin {
+    char     extensionName[256];
+    uint32_t specVersion;
+};
+
+struct VkDebugUtilsMessengerCallbackDataEXTMin {
+    uint32_t    sType;
+    const void* pNext;
+    uint32_t    flags;
+    const char* pMessageIdName;
+    int32_t     messageIdNumber;
+    const char* pMessage;
+};
+
+using PFN_DebugUtilsMessengerCallbackEXT = uint32_t (CBR_VK_CALL *)(
+    uint32_t messageSeverity,
+    uint32_t messageTypes,
+    const VkDebugUtilsMessengerCallbackDataEXTMin* pCallbackData,
+    void* pUserData);
+
+struct VkDebugUtilsMessengerCreateInfoEXTMin {
+    uint32_t                           sType;
+    const void*                        pNext;
+    uint32_t                           flags;
+    uint32_t                           messageSeverity;
+    uint32_t                           messageType;
+    PFN_DebugUtilsMessengerCallbackEXT pfnUserCallback;
+    void*                              pUserData;
+};
+
+static uint32_t CBR_VK_CALL HeadlessDebugUtilsCallback(
+    uint32_t messageSeverity,
+    uint32_t /*messageTypes*/,
+    const VkDebugUtilsMessengerCallbackDataEXTMin* pCallbackData,
+    void* pUserData) {
+    if ((messageSeverity & kVkDebugUtilsMessageSeverityErrorBitEXT) != 0u) {
+        if (pUserData) {
+            reinterpret_cast<std::atomic<uint32_t>*>(pUserData)->fetch_add(1u, std::memory_order_relaxed);
+        }
+        const char* id = (pCallbackData && pCallbackData->pMessageIdName) ? pCallbackData->pMessageIdName : "UNKNOWN";
+        const char* msg = (pCallbackData && pCallbackData->pMessage) ? pCallbackData->pMessage : "";
+        std::cerr << "[VULKAN VALIDATION ERROR] " << id << ": " << msg << "\n";
+    }
+    return 0u;
+}
+
 // Decode IEEE-754 binary16 (VK_FORMAT_R16G16B16A16_SFLOAT) to float32
 float HalfToFloat(uint16_t h) {
     const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
@@ -429,6 +494,7 @@ int main() {
     using PFN_vkCmdEndRenderPass = void (*)(void*);
     using PFN_vkCmdClearAttachments = void (*)(void*, uint32_t, const VkClearAttachmentMin*, uint32_t, const VkClearRectMin*);
     using PFN_vkCmdClearColorImage = void (*)(void*, void*, uint32_t, const VkClearColorValueMin*, uint32_t, const VkImageSubresourceRangeMin*);
+    using PFN_vkCmdClearDepthStencilImage = void (*)(void*, void*, uint32_t, const VkClearDepthStencilValueMin*, uint32_t, const VkImageSubresourceRangeMin*);
     using PFN_vkCmdCopyImageToBuffer = void (*)(void*, void*, uint32_t, void*, uint32_t, const VkBufferImageCopyMin*);
     using PFN_vkCreateBuffer = int (*)(void*, const VkBufferCreateInfoMin*, const void*, void**);
     using PFN_vkDestroyBuffer = void (*)(void*, void*, const void*);
@@ -466,6 +532,10 @@ int main() {
         uint32_t implementationVersion;
         char     description[256];
     };
+    using PFN_vkEnumerateInstanceExtensionProperties = int (*)(const char*, uint32_t*, VkExtensionPropsMin*);
+    using PFN_vkCreateDebugUtilsMessengerEXT = int (*)(void*, const VkDebugUtilsMessengerCreateInfoEXTMin*, const void*, void**);
+    using PFN_vkDestroyDebugUtilsMessengerEXT = void (*)(void*, void*, const void*);
+
     std::vector<const char*> enabledLayers;
     auto pfnEnumLayers = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
         pfnGetInstanceProcAddr(nullptr, "vkEnumerateInstanceLayerProperties"));
@@ -485,11 +555,34 @@ int main() {
         }
     }
 
+    std::vector<const char*> enabledExtensions;
+    bool hasDebugUtilsExt = false;
+    auto pfnEnumExts = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+        pfnGetInstanceProcAddr(nullptr, "vkEnumerateInstanceExtensionProperties"));
+    if (pfnEnumExts) {
+        auto hasExtFromLayer = [&](const char* layerName) -> bool {
+            uint32_t extCount = 0;
+            if (pfnEnumExts(layerName, &extCount, nullptr) != 0 || extCount == 0) return false;
+            std::vector<VkExtensionPropsMin> exts(extCount);
+            if (pfnEnumExts(layerName, &extCount, exts.data()) != 0) return false;
+            for (const auto& ext : exts) {
+                if (std::strcmp(ext.extensionName, "VK_EXT_debug_utils") == 0) return true;
+            }
+            return false;
+        };
+        hasDebugUtilsExt = hasExtFromLayer(nullptr) || (!enabledLayers.empty() && hasExtFromLayer("VK_LAYER_KHRONOS_validation"));
+        if (hasDebugUtilsExt) {
+            enabledExtensions.push_back("VK_EXT_debug_utils");
+        }
+    }
+
     VkInstanceCreateInfoMin instInfo{};
     instInfo.sType = kVkStructureTypeInstanceCreateInfo;
     instInfo.pApplicationInfo = &appInfo;
     instInfo.enabledLayerCount = static_cast<uint32_t>(enabledLayers.size());
     instInfo.ppEnabledLayerNames = enabledLayers.empty() ? nullptr : enabledLayers.data();
+    instInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExtensions.size());
+    instInfo.ppEnabledExtensionNames = enabledExtensions.empty() ? nullptr : enabledExtensions.data();
 
     void* instance = nullptr;
     if (pfnCreateInstance(&instInfo, nullptr, &instance) != 0 || !instance) {
@@ -501,6 +594,24 @@ int main() {
         void* p = pfnGetInstanceProcAddr(instance, name);
         return p ? p : vk.GetSym(name);
     };
+
+    std::atomic<uint32_t> validationErrorCount{ 0 };
+    void* debugMessenger = nullptr;
+    auto pfnCreateDbgMsg = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+        hasDebugUtilsExt ? instSym("vkCreateDebugUtilsMessengerEXT") : nullptr);
+    auto pfnDestroyDbgMsg = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+        hasDebugUtilsExt ? instSym("vkDestroyDebugUtilsMessengerEXT") : nullptr);
+    if (pfnCreateDbgMsg) {
+        VkDebugUtilsMessengerCreateInfoEXTMin dbgCreate{};
+        dbgCreate.sType = kVkStructureTypeDebugUtilsMessengerCreateInfoEXT;
+        dbgCreate.messageSeverity = kVkDebugUtilsMessageSeverityErrorBitEXT;
+        dbgCreate.messageType = kVkDebugUtilsMessageTypeGeneralBitEXT | kVkDebugUtilsMessageTypeValidationBitEXT;
+        dbgCreate.pfnUserCallback = &HeadlessDebugUtilsCallback;
+        dbgCreate.pUserData = &validationErrorCount;
+        if (pfnCreateDbgMsg(instance, &dbgCreate, nullptr, &debugMessenger) == 0 && debugMessenger) {
+            std::cout << "[INFO] VK_EXT_debug_utils validation messenger attached.\n";
+        }
+    }
 
     auto pfnDestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(instSym("vkDestroyInstance"));
     auto pfnEnumPhys = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(instSym("vkEnumeratePhysicalDevices"));
@@ -588,6 +699,7 @@ int main() {
     auto pfnCmdEndRenderPass = reinterpret_cast<PFN_vkCmdEndRenderPass>(vk.GetSym("vkCmdEndRenderPass"));
     auto pfnCmdClearAttachments = reinterpret_cast<PFN_vkCmdClearAttachments>(vk.GetSym("vkCmdClearAttachments"));
     auto pfnCmdClearColorImage = reinterpret_cast<PFN_vkCmdClearColorImage>(vk.GetSym("vkCmdClearColorImage"));
+    auto pfnCmdClearDepthStencilImage = reinterpret_cast<PFN_vkCmdClearDepthStencilImage>(vk.GetSym("vkCmdClearDepthStencilImage"));
     auto pfnCmdCopyImageToBuffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(vk.GetSym("vkCmdCopyImageToBuffer"));
     auto pfnCreateBuffer = reinterpret_cast<PFN_vkCreateBuffer>(vk.GetSym("vkCreateBuffer"));
     auto pfnDestroyBuffer = reinterpret_cast<PFN_vkDestroyBuffer>(vk.GetSym("vkDestroyBuffer"));
@@ -963,6 +1075,242 @@ int main() {
         }
     }
 
+    // Subtest 2x Stage 1 + Stage 2 (cbr_guided_present.spv with hasCbrHistory = true / bit 8u)
+    if (!failed && std::filesystem::exists(spvDir / "cbr_guided_present.spv")) {
+        const uint32_t justWritten2x = rtm.GetCurrentHistoryIndex() & 1u;
+        pfnResetCmdBuf(cmdBuf, 0);
+        VkCommandBufferBeginInfoMin beginInfoS2{};
+        beginInfoS2.sType = kVkStructureTypeCommandBufferBeginInfo;
+        beginInfoS2.flags = kVkCommandBufferUsageOneTimeSubmitBit;
+        pfnBeginCmdBuf(cmdBuf, &beginInfoS2);
+
+        pass.DispatchVulkanTonemapPresent(cmdBuf, 2u, justWritten2x, false /* hasGuide */, true /* encodeSrgb */);
+        cbr::ReconstructionPass::TransitionImageLayout(
+            cmdBuf, res.presentOut.image, 1 /* GENERAL */, kVkImageLayoutTransferSrcOptimal,
+            kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+            0x40 /* SHADER_WRITE */, kVkAccessTransferReadBit, res.presentOut.aspectMask);
+        VkBufferImageCopyMin copyS2{};
+        copyS2.imageSubresource = { kVkImageAspectColorBit, 0, 0, 1 };
+        copyS2.imageExtent = { kTargetW, kTargetH, 1 };
+        pfnCmdCopyImageToBuffer(cmdBuf, res.presentOut.image, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyS2);
+        cbr::ReconstructionPass::TransitionImageLayout(
+            cmdBuf, res.presentOut.image, kVkImageLayoutTransferSrcOptimal, 1 /* GENERAL */,
+            kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+            kVkAccessTransferReadBit, 0x40 /* SHADER_WRITE */, res.presentOut.aspectMask);
+        pfnEndCmdBuf(cmdBuf);
+
+        VkSubmitInfoMin submitS2{};
+        submitS2.sType = kVkStructureTypeSubmitInfo;
+        submitS2.commandBufferCount = 1;
+        submitS2.pCommandBuffers = &cmdBuf;
+        pfnQueueSubmit(queue, 1, &submitS2, nullptr);
+        pfnQueueWaitIdle(queue);
+
+        void* mapped2xS2 = nullptr;
+        if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mapped2xS2) == 0 && mapped2xS2) {
+            const auto* half2x = static_cast<const uint16_t*>(mapped2xS2);
+            size_t valid2xS2 = 0;
+            for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
+                const float r = HalfToFloat(half2x[i * 4 + 0]);
+                const float g = HalfToFloat(half2x[i * 4 + 1]);
+                const float b = HalfToFloat(half2x[i * 4 + 2]);
+                const float a = HalfToFloat(half2x[i * 4 + 3]);
+                if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
+                    (r > 0.05f || g > 0.05f || b > 0.05f) && std::fabs(a - 1.0f) < 1e-2f) {
+                    ++valid2xS2;
+                }
+            }
+            pfnUnmapMem(device, stagingMem);
+            std::cout << "[INFO] 2x MSAA Stage 1 + Stage 2 subtest (cbr_guided_present.spv): "
+                      << valid2xS2 << "/" << (kTargetW * kTargetH) << " valid non-zero pixels.\n";
+            if (valid2xS2 != static_cast<size_t>(kTargetW) * kTargetH) {
+                failed = true;
+            }
+        } else {
+            failed = true;
+        }
+    }
+
+    // Subtest: Reversed-Z Skybox (d=0.0) & +Inf/NaN Velocity Disocclusion + Odd-Frame Parity-Preserving Edge
+    if (!failed) {
+        auto run2xFrame = [&](uint32_t frameIdx, bool splitHalfSky, bool splitEdge,
+                              float velX, float velY, uint32_t dbgMode,
+                              std::vector<float>& outRgba) -> bool {
+            cbr::ConfigManager::Get().Modify([&](cbr::CBRConfig& c) {
+                c.debugView = dbgMode;
+                c.depthTolerance = 0.01f;
+                c.historyWeight = 0.90f;
+            });
+            jitter.Update(frameIdx);
+            pfnResetCmdBuf(cmdBuf, 0);
+            VkCommandBufferBeginInfoMin bInfo{};
+            bInfo.sType = kVkStructureTypeCommandBufferBeginInfo;
+            bInfo.flags = kVkCommandBufferUsageOneTimeSubmitBit;
+            pfnBeginCmdBuf(cmdBuf, &bInfo);
+
+            VkClearValueMin clears[2]{};
+            if (splitEdge) {
+                clears[0].color = { { 0.10f, 0.10f, 0.10f, 1.0f } };
+            } else {
+                clears[0].color = { { 0.80f, 0.10f, 0.10f, 1.0f } };
+            }
+            clears[1].depthStencil = { 0.50f, 0u };
+
+            VkRenderPassBeginInfoMin rpB{};
+            rpB.sType = kVkStructureTypeRenderPassBeginInfo;
+            rpB.renderPass = renderPass;
+            rpB.framebuffer = framebuffer;
+            rpB.renderArea = { 0, 0, kQuarterW, kQuarterH };
+            rpB.clearValueCount = 2;
+            rpB.pClearValues = clears;
+            pfnCmdBeginRenderPass(cmdBuf, &rpB, kVkSubpassContentsInline);
+
+            if (splitHalfSky) {
+                VkClearAttachmentMin skyClears[2]{};
+                skyClears[0].aspectMask = kVkImageAspectColorBit;
+                skyClears[0].colorAttachment = 0;
+                skyClears[0].clearValue.color = { { 0.10f, 0.40f, 0.90f, 1.0f } };
+                skyClears[1].aspectMask = kVkImageAspectDepthBit;
+                skyClears[1].clearValue.depthStencil = { 0.0f, 0u };
+                VkClearRectMin skyRect{};
+                skyRect.rect = { static_cast<int32_t>(kQuarterW / 2u), 0, kQuarterW / 2u, kQuarterH };
+                skyRect.layerCount = 1;
+                pfnCmdClearAttachments(cmdBuf, 2, skyClears, 1, &skyRect);
+            } else if (splitEdge) {
+                VkClearAttachmentMin fgClear{};
+                fgClear.aspectMask = kVkImageAspectColorBit;
+                fgClear.colorAttachment = 0;
+                fgClear.clearValue.color = { { 0.90f, 0.90f, 0.90f, 1.0f } };
+                VkClearRectMin fgRect{};
+                fgRect.rect = { static_cast<int32_t>(kQuarterW / 2u), 0, kQuarterW / 2u, kQuarterH };
+                fgRect.layerCount = 1;
+                pfnCmdClearAttachments(cmdBuf, 1, &fgClear, 1, &fgRect);
+            }
+            pfnCmdEndRenderPass(cmdBuf);
+
+            rtm.SetVulkanImageLayout(res.quarterColor.image, kVkImageLayoutShaderReadOnlyOptimal);
+            rtm.SetVulkanImageLayout(res.quarterDepth.image, kVkImageLayoutShaderReadOnlyOptimal);
+
+            cbr::ReconstructionPass::TransitionImageLayout(
+                cmdBuf, res.velocity.image,
+                rtm.GetVulkanImageLayout(res.velocity.image), kVkImageLayoutTransferDstOptimal,
+                kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+                kVkAccessShaderReadBit, kVkAccessTransferWriteBit, res.velocity.aspectMask);
+            const VkClearColorValueMin vClear{ { velX, velY, 0.0f, 0.0f } };
+            const VkImageSubresourceRangeMin vRange{ kVkImageAspectColorBit, 0, 1, 0, 1 };
+            pfnCmdClearColorImage(cmdBuf, res.velocity.image, kVkImageLayoutTransferDstOptimal, &vClear, 1, &vRange);
+            cbr::ReconstructionPass::TransitionImageLayout(
+                cmdBuf, res.velocity.image,
+                kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+                kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.velocity.aspectMask);
+
+            const uint32_t wIdx = 1u - (rtm.GetCurrentHistoryIndex() & 1u);
+            if (!pass.DispatchVulkan(cmdBuf, frameIdx)) return false;
+            rtm.SwapHistoryBuffers();
+
+            cbr::ReconstructionPass::TransitionImageLayout(
+                cmdBuf, res.historyColor[wIdx].image,
+                kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutTransferSrcOptimal,
+                kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+                kVkAccessShaderReadBit, kVkAccessTransferReadBit, res.historyColor[wIdx].aspectMask);
+            VkBufferImageCopyMin copyRg{};
+            copyRg.imageSubresource = { kVkImageAspectColorBit, 0, 0, 1 };
+            copyRg.imageExtent = { kTargetW, kTargetH, 1 };
+            pfnCmdCopyImageToBuffer(cmdBuf, res.historyColor[wIdx].image,
+                                    kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyRg);
+            cbr::ReconstructionPass::TransitionImageLayout(
+                cmdBuf, res.historyColor[wIdx].image,
+                kVkImageLayoutTransferSrcOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+                kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                kVkAccessTransferReadBit, kVkAccessShaderReadBit, res.historyColor[wIdx].aspectMask);
+            pfnEndCmdBuf(cmdBuf);
+
+            VkSubmitInfoMin sInfo{};
+            sInfo.sType = kVkStructureTypeSubmitInfo;
+            sInfo.commandBufferCount = 1;
+            sInfo.pCommandBuffers = &cmdBuf;
+            if (pfnQueueSubmit(queue, 1, &sInfo, nullptr) != 0) return false;
+            pfnQueueWaitIdle(queue);
+
+            void* mPtr = nullptr;
+            if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mPtr) != 0 || !mPtr) return false;
+            const auto* hp = static_cast<const uint16_t*>(mPtr);
+            outRgba.resize(static_cast<size_t>(kTargetW) * kTargetH * 4u);
+            for (size_t i = 0; i < outRgba.size(); ++i) {
+                outRgba[i] = HalfToFloat(hp[i]);
+            }
+            pfnUnmapMem(device, stagingMem);
+            return true;
+        };
+
+        std::vector<float> rgba;
+        // 1) Skybox disocclusion (fg 0.50 -> right half sky 0.0 in DebugView=2 must mark right half RED, left half GREEN)
+        rtm.ResetHistory();
+        if (!run2xFrame(0u, false, false, 0.0f, 0.0f, 0u, rgba)) failed = true;
+        if (!failed && !run2xFrame(1u, true, false, 0.0f, 0.0f, 2u, rgba)) failed = true;
+        if (!failed) {
+            size_t fgGreen = 0, skyRed = 0;
+            for (uint32_t y = 2; y < kTargetH - 2; ++y) {
+                const size_t fgIdx = (static_cast<size_t>(y) * kTargetW + 8u) * 4u;
+                const size_t skyIdx = (static_cast<size_t>(y) * kTargetW + 48u) * 4u;
+                if (rgba[fgIdx + 1] > 0.9f && rgba[fgIdx + 0] < 0.1f) ++fgGreen;
+                if (rgba[skyIdx + 0] > 0.9f && rgba[skyIdx + 1] < 0.1f) ++skyRed;
+            }
+            std::cout << "[INFO] Skybox DebugView=2 subtest: fgGreen=" << fgGreen
+                      << "/28, skyRed=" << skyRed << "/28.\n";
+            if (fgGreen != 28u || skyRed != 28u) failed = true;
+        }
+
+        // 2) +Inf / NaN velocity must force disocclusion without writing NaN/Inf pixels
+        if (!failed) {
+            rtm.ResetHistory();
+            if (!run2xFrame(0u, true, false, 0.0f, 0.0f, 0u, rgba)) failed = true;
+            const float infVal = std::numeric_limits<float>::infinity();
+            const float nanVal = std::numeric_limits<float>::quiet_NaN();
+            if (!failed && !run2xFrame(1u, false, false, infVal, nanVal, 0u, rgba)) failed = true;
+            if (!failed) {
+                size_t cleanRed = 0;
+                for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
+                    const float r = rgba[i * 4 + 0];
+                    const float g = rgba[i * 4 + 1];
+                    const float b = rgba[i * 4 + 2];
+                    const float a = rgba[i * 4 + 3];
+                    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a)) {
+                        failed = true;
+                        break;
+                    }
+                    if (r > 0.70f && g < 0.20f && b < 0.20f) ++cleanRed;
+                }
+                std::cout << "[INFO] +Inf/NaN velocity disocclusion subtest: cleanRed="
+                          << cleanRed << "/" << (kTargetW * kTargetH) << ".\n";
+                if (cleanRed != static_cast<size_t>(kTargetW) * kTargetH) failed = true;
+            }
+        }
+
+        // 3) Odd-frame shifted edge with ResetHistory parity preservation (Frame 1 stays parity 1, clean monotonic edge)
+        if (!failed) {
+            rtm.ResetHistory();
+            if (!run2xFrame(0u, false, true, 0.0f, 0.0f, 0u, rgba)) failed = true;
+            rtm.ResetHistory();
+            if (!failed && !run2xFrame(1u, false, true, 0.0f, 0.0f, 0u, rgba)) failed = true;
+            if (!failed) {
+                const size_t row = 16u * kTargetW;
+                const float leftVal  = rgba[(row + 28u) * 4u];
+                const float rightVal = rgba[(row + 36u) * 4u];
+                const float c31      = rgba[(row + 31u) * 4u];
+                const float c33      = rgba[(row + 33u) * 4u];
+                const bool cleanStep = std::isfinite(leftVal) && std::isfinite(rightVal) &&
+                                       (leftVal < 0.20f) && (rightVal > 0.80f) &&
+                                       (c31 < 0.20f) && (c33 > 0.80f) && (c31 <= c33 + 1e-4f);
+                std::cout << "[INFO] Odd-frame edge alignment subtest: x=28(" << leftVal
+                          << ") -> x=31(" << c31 << ") -> x=33(" << c33
+                          << ") -> x=36(" << rightVal << ").\n";
+                if (!cleanStep) failed = true;
+            }
+        }
+    }
+
     pfnDeviceWaitIdle(device);
     pass.Shutdown();
     rtm.DestroyVulkanResources();
@@ -996,6 +1344,48 @@ int main() {
                 beginInfo.flags = kVkCommandBufferUsageOneTimeSubmitBit;
                 pfnBeginCmdBuf(cmdBuf, &beginInfo);
 
+                // Initialize 1x quarterColor, quarterDepth, and velocity cleanly before 1x dispatch
+                const uint32_t qcOld1x = rtm.GetVulkanImageLayout(res1x.quarterColor.image);
+                cbr::ReconstructionPass::TransitionImageLayout(
+                    cmdBuf, res1x.quarterColor.image, qcOld1x, kVkImageLayoutTransferDstOptimal,
+                    kVkPipelineStageTopOfPipeBit, kVkPipelineStageTransferBit,
+                    0u, kVkAccessTransferWriteBit, res1x.quarterColor.aspectMask);
+                const VkClearColorValueMin color1x{ { 0.40f, 0.60f, 0.80f, 1.0f } };
+                const VkImageSubresourceRangeMin colorRange1x{ kVkImageAspectColorBit, 0, 1, 0, 1 };
+                pfnCmdClearColorImage(cmdBuf, res1x.quarterColor.image, kVkImageLayoutTransferDstOptimal, &color1x, 1, &colorRange1x);
+                cbr::ReconstructionPass::TransitionImageLayout(
+                    cmdBuf, res1x.quarterColor.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+                    kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                    kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res1x.quarterColor.aspectMask);
+
+                const uint32_t qdOld1x = rtm.GetVulkanImageLayout(res1x.quarterDepth.image);
+                const uint32_t qdAspect1x = (res1x.quarterDepth.barrierAspectMask != 0u) ? res1x.quarterDepth.barrierAspectMask : res1x.quarterDepth.aspectMask;
+                cbr::ReconstructionPass::TransitionImageLayout(
+                    cmdBuf, res1x.quarterDepth.image, qdOld1x, kVkImageLayoutTransferDstOptimal,
+                    kVkPipelineStageTopOfPipeBit, kVkPipelineStageTransferBit,
+                    0u, kVkAccessTransferWriteBit, qdAspect1x);
+                if (pfnCmdClearDepthStencilImage) {
+                    const VkClearDepthStencilValueMin depth1x{ 0.50f, 0u };
+                    const VkImageSubresourceRangeMin depthRange1x{ qdAspect1x, 0, 1, 0, 1 };
+                    pfnCmdClearDepthStencilImage(cmdBuf, res1x.quarterDepth.image, kVkImageLayoutTransferDstOptimal, &depth1x, 1, &depthRange1x);
+                }
+                cbr::ReconstructionPass::TransitionImageLayout(
+                    cmdBuf, res1x.quarterDepth.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+                    kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                    kVkAccessTransferWriteBit, kVkAccessShaderReadBit, qdAspect1x);
+
+                const uint32_t velOld1x = rtm.GetVulkanImageLayout(res1x.velocity.image);
+                cbr::ReconstructionPass::TransitionImageLayout(
+                    cmdBuf, res1x.velocity.image, velOld1x, kVkImageLayoutTransferDstOptimal,
+                    kVkPipelineStageTopOfPipeBit, kVkPipelineStageTransferBit,
+                    0u, kVkAccessTransferWriteBit, res1x.velocity.aspectMask);
+                const VkClearColorValueMin zeroVel1x{ { 0.0f, 0.0f, 0.0f, 0.0f } };
+                pfnCmdClearColorImage(cmdBuf, res1x.velocity.image, kVkImageLayoutTransferDstOptimal, &zeroVel1x, 1, &colorRange1x);
+                cbr::ReconstructionPass::TransitionImageLayout(
+                    cmdBuf, res1x.velocity.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+                    kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                    kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res1x.velocity.aspectMask);
+
                 if (!pass.DispatchVulkan(cmdBuf, 0u)) {
                     std::cerr << "[FAIL] 1x APU DispatchVulkan returned false.\n";
                     failed = true;
@@ -1003,15 +1393,19 @@ int main() {
                 const uint32_t writtenIdx1x = rtm.GetPreviousHistoryIndex();
                 void* readImg1x = res1x.historyColor[writtenIdx1x].image;
                 cbr::ReconstructionPass::TransitionImageLayout(
-                    cmdBuf, readImg1x, 1 /* GENERAL */, kVkImageLayoutTransferSrcOptimal,
+                    cmdBuf, readImg1x, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutTransferSrcOptimal,
                     kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
-                    0x40 /* SHADER_WRITE */, kVkAccessTransferReadBit, kVkImageAspectColorBit);
+                    kVkAccessShaderReadBit, kVkAccessTransferReadBit, kVkImageAspectColorBit);
 
                 VkBufferImageCopyMin copyRegion1x{};
                 copyRegion1x.imageSubresource.aspectMask = kVkImageAspectColorBit;
                 copyRegion1x.imageSubresource.layerCount = 1;
                 copyRegion1x.imageExtent = { kTargetW, kTargetH, 1 };
                 pfnCmdCopyImageToBuffer(cmdBuf, readImg1x, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyRegion1x);
+                cbr::ReconstructionPass::TransitionImageLayout(
+                    cmdBuf, readImg1x, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+                    kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                    kVkAccessTransferReadBit, kVkAccessShaderReadBit, kVkImageAspectColorBit);
                 pfnEndCmdBuf(cmdBuf);
 
                 VkSubmitInfoMin submitInfo{};
@@ -1088,10 +1482,17 @@ int main() {
     pfnDestroyRenderPass(device, renderPass, nullptr);
     pfnDestroyCommandPool(device, cmdPool, nullptr);
     pfnDestroyDevice(device, nullptr);
+    if (debugMessenger && pfnDestroyDbgMsg) {
+        pfnDestroyDbgMsg(instance, debugMessenger, nullptr);
+    }
     if (pfnDestroyInstance) pfnDestroyInstance(instance, nullptr);
 
+    if (validationErrorCount.load(std::memory_order_relaxed) > 0u) {
+        std::cerr << "[FAIL] Headless Vulkan test hit " << validationErrorCount.load() << " validation error(s).\n";
+        return 1;
+    }
     if (failed) return 1;
-    std::cout << "Headless Vulkan compute reconstruction test passed (Frames 0, 1 & 2).\n";
+    std::cout << "Headless Vulkan compute reconstruction test passed (Frames 0, 1, 2, Stage 2, Skybox, NaN/Inf velocity, 1x APU).\n";
     return 0;
 }
 

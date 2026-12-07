@@ -206,6 +206,8 @@ def test_source_code_consistency():
         simple_src = f.read()
     assert "FetchMapped" in simple_src, "FetchMapped missing from cbr_resolve_simple.comp"
     assert qx_branch_re.search(simple_src) is not None, "FetchMapped qx branch drifted in cbr_resolve_simple.comp"
+    assert "sampler2DMS u_QuarterColorMSAA" in simple_src, "u_QuarterColorMSAA binding missing in cbr_resolve_simple.comp"
+    assert "u_ShiftDirection" in simple_src and "u_FrameIndex" in simple_src, "push constants missing in cbr_resolve_simple.comp"
 
     # Check parity check formula ((x ^ y) & 1) == frameParity in all
     assert "(p.x) ^ uint(p.y)) & 1u) == frameParity" in comp_src
@@ -255,6 +257,13 @@ def test_source_code_consistency():
     assert "u_DebugView == 7u" in comp_src and "u_DebugView == 7u" in quad_src and "g_DebugView == 7u" in hlsl_src, (
         "DebugView == 7 (SampleDiff) missing across Stage-1 shaders"
     )
+    for label, src in (("cbr_reconstruct.comp", comp_src), ("cbr_reconstruct_quad.comp", quad_src), ("cbr_reconstruct.hlsl", hlsl_src)):
+        assert "999.0" not in src, f"Stale 999.0 depth sentinel present in {label}"
+        assert "currIsSky != prevIsSky" in src, f"Skybox transition disocclusion guard missing in {label}"
+        assert "velFinite" in src and src.index("velFinite") < src.index("clamp(rawVel,"), (
+            f"Pre-clamp NaN/Inf velocity validation missing in {label}"
+        )
+        assert "cardinalValid" in src and "!forceHistoryReset" in src, f"Cardinal valid mask or bit-4 reset guard missing in {label}"
 
     # Verify Stage 2 is cleanly split into cbr_guided_present.comp with 18x18 RCAS tile, LDS HDR blur, & DebugView passthrough
     assert "RunGuidedTonemapPresent" not in comp_src and "s_rcasTile" not in comp_src, (
@@ -268,7 +277,9 @@ def test_source_code_consistency():
     assert "shared vec4 s_rcasTile[324];" in guided_src, "18x18 seam-free s_rcasTile[324] missing in cbr_guided_present.comp"
     assert "(ly - 1) * 18 + lx" in guided_src, "18x18 apron RCAS indexing missing in cbr_guided_present.comp"
     assert "pc.u_DebugView != 0u && hasCbrHistory" in guided_src, "DebugView passthrough missing in cbr_guided_present.comp"
+    assert "pc.u_DebugView == 5u" in guided_src, "DebugView == 5 Filmic tonemap missing in cbr_guided_present.comp"
     assert "rawRatio" in guided_src and "chromaDelta" in guided_src, "Guided HDR-to-SDR ratio + chroma transfer missing"
+    assert "-0.5f" in header_src, "Strategy A -0.5f viewport shift sign missing from checkerboard_mapping.h"
 
     print("[PASS] Verified source code consistency across GLSL, HLSL, and C++ header.")
 
@@ -357,8 +368,36 @@ def test_strategy_b_hardware_mapping():
 
     print(f"[PASS] Verified Strategy B hardware sample locations (H-01) across {tested_points} test points.")
 
+def test_strategy_a_viewport_sign():
+    """Verify Strategy A viewport transform u_target = 2.0 * (qx + sx - vp_shift_x) with vp_shift_x = -0.5 * shift_dir matches MapPixelToSample."""
+    import math
+    samples = [(0.75, 0.75), (0.25, 0.25)]
+    target_w, target_h = 64, 36
+    for shift_dir in (1, -1):
+        coverage = [[0] * target_w for _ in range(target_h)]
+        for parity in (0, 1):
+            vp_shift_x = (-0.5 * shift_dir) if parity == 1 else 0.0
+            for qy in range(target_h // 2):
+                for qx in range(target_w // 2):
+                    for s_idx, (sx, sy) in enumerate(samples):
+                        u_target = 2.0 * (qx + sx - vp_shift_x)
+                        v_target = 2.0 * (qy + sy)
+                        tx = math.floor(u_target)
+                        ty = math.floor(v_target)
+                        if 0 <= tx < target_w and 0 <= ty < target_h:
+                            coverage[ty][tx] += 1
+                            cpp_m = cpp_map_pixel_to_sample(tx, ty, parity, shift_dir, target_w)
+                            glsl_m = glsl_map_pixel_to_sample(tx, ty, parity, shift_dir, target_w, target_h)
+                            assert cpp_m["active"] and glsl_m["active"]
+                            assert (cpp_m["quarterX"], cpp_m["quarterY"], cpp_m["sample"]) == (qx, qy, s_idx)
+                            reconstructed_u = 2.0 * (cpp_m["quarterX"] + samples[cpp_m["sample"]][0] - vp_shift_x)
+                            assert abs(reconstructed_u - u_target) == 0.0
+        assert all(coverage[y][x] == 1 for y in range(target_h) for x in range(2, target_w - 2))
+    print("[PASS] Verified Strategy A viewport sign (vp_shift_x = -0.5 * dir) yields 0.0 px error across dir = +1/-1.")
+
 def main():
     test_mapping_equivalence()
+    test_strategy_a_viewport_sign()
     test_strategy_b_hardware_mapping()
     test_two_frame_coverage()
     test_velocity_coord_mapping()

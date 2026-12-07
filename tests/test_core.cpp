@@ -130,12 +130,17 @@ static void TestConfigHardening(const fs::path& dir) {
     // Hardened integer parsing (large 64-bit clamp) and quoted comment stripping
     WriteFile(dir / "hardened.ini",
         "[General]\nTargetWidth = 9999999999999999\nPreferredApi = \"Vulkan\" ; inline comment\n"
-        "[Reconstruction]\nSharpeningStrength = 1.75\nEnableCameraMotionFallback = true\n");
+        "[Reconstruction]\nSharpeningStrength = 1.75\nEnableCameraMotionFallback = true\n"
+        "[Debug]\nDebugView = 8\n");
     CHECK(ConfigManager::Get().Load(dir / "hardened.ini"));
     CHECK(ConfigManager::Get().GetConfig().targetWidth == 7680); // clamped to kMaxTargetWidth
     CHECK(ConfigManager::Get().GetConfig().preferredApi == GraphicsApi::Vulkan);
     CHECK(ConfigManager::Get().GetConfig().sharpeningStrength == 1.0f); // clamped to [0.0, 1.0]
     CHECK(ConfigManager::Get().GetConfig().enableCameraMotionFallback);
+    CHECK(ConfigManager::Get().GetConfig().debugView == 7); // clamped to [0, 7]
+    WriteFile(dir / "debug0.ini", "[Debug]\nDebugView = 0\n");
+    CHECK(ConfigManager::Get().Load(dir / "debug0.ini"));
+    CHECK(ConfigManager::Get().GetConfig().debugView == 0);
     ConfigManager::Get().Modify([](CBRConfig& cfg) {
         cfg.sharpeningStrength = 0.0f;
         cfg.enableCameraMotionFallback = false;
@@ -190,12 +195,19 @@ static void TestConfigMissingFileAndRoundTrip(const fs::path& dir) {
     CHECK(after.scopeSampleRateShading == before.scopeSampleRateShading);
     CHECK(after.shiftOnlyGeometryPasses == before.shiftOnlyGeometryPasses);
 
-    // Verify new DebugView = 7 (SampleDiff) & Strategy A/MSAA pipeline scoping flags parse cleanly
+    // Verify new DebugView = 7 (SampleDiff) & Strategy A/MSAA pipeline scoping flags save/load round-trip cleanly
     const fs::path scopingIni = dir / "scoping.ini";
     WriteFile(scopingIni,
         "[Jitter]\nScopeSampleRateShading = false\nShiftOnlyGeometryPasses = false\n"
         "[Debug]\nDebugView = 7\n");
     CHECK(ConfigManager::Get().Load(scopingIni));
+    CHECK(!ConfigManager::Get().GetConfig().scopeSampleRateShading);
+    CHECK(!ConfigManager::Get().GetConfig().shiftOnlyGeometryPasses);
+    CHECK(ConfigManager::Get().GetConfig().debugView == 7);
+    const fs::path scopingRoundtrip = dir / "scoping_roundtrip.ini";
+    CHECK(ConfigManager::Get().Save(scopingRoundtrip));
+    ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
+    CHECK(ConfigManager::Get().Load(scopingRoundtrip));
     CHECK(!ConfigManager::Get().GetConfig().scopeSampleRateShading);
     CHECK(!ConfigManager::Get().GetConfig().shiftOnlyGeometryPasses);
     CHECK(ConfigManager::Get().GetConfig().debugView == 7);
@@ -548,9 +560,9 @@ static void TestPushConstantBuilder() {
     RenderTargetManager::Get().ResetHistory();
     const ReconstructionPushConstants pcReset = BuildReconstructionPushConstants(7);
     CHECK(pcReset.frameIndex == 7);
-    const CBRCameraUniforms uReset = ReconstructionPass::Get().BuildCameraUniforms();
+    const CBRCameraUniforms uReset = ReconstructionPass::Get().BuildCameraUniforms(true);
     CHECK((uReset.reservedPad & 16u) != 0u);
-    const CBRCameraUniforms uAfter = ReconstructionPass::Get().BuildCameraUniforms();
+    const CBRCameraUniforms uAfter = ReconstructionPass::Get().BuildCameraUniforms(true);
     CHECK((uAfter.reservedPad & 16u) == 0u);
     const ReconstructionPushConstants pcNext = BuildReconstructionPushConstants(8);
     CHECK(pcNext.frameIndex == 8);
@@ -760,9 +772,13 @@ static void TestRenderTargets() {
 
     // Section 4.10: Centralized ValidateImageTransfer verification
     const VulkanImageMetadata quarterDstMeta{ 1920, 1080, 97, 2, 0x12 }; // 0x10 COLOR_ATTACHMENT | 0x02 TRANSFER_DST
+    const VulkanImageMetadata smallWidthColor{ 1920, 2160, 97, 1, 0x11 };
+    const VulkanImageMetadata smallHeightColor{ 3840, 1080, 97, 1, 0x11 };
     CHECK(RenderTargetManager::ValidateImageTransfer(validColor, quarterDstMeta, false));
     CHECK(!RenderTargetManager::ValidateImageTransfer(validColor, singleSampleColor, false)); // sample count mismatch
     CHECK(RenderTargetManager::ValidateImageTransfer(singleSampleColor, singleSampleColor, true)); // valid 1x color blit
+    CHECK(!RenderTargetManager::ValidateImageTransfer(smallWidthColor, singleSampleColor, true));  // srcWidth < dstWidth rejected (VUID-00244)
+    CHECK(!RenderTargetManager::ValidateImageTransfer(smallHeightColor, singleSampleColor, true)); // srcHeight < dstHeight rejected (VUID-00244)
     CHECK(!RenderTargetManager::ValidateImageTransfer(singleSampleColor, depthMetaDst, true)); // color -> depth blit disallowed
 
     // DX12 resource lifecycle sanity checks (Item H-02)

@@ -199,6 +199,47 @@ static void RunVulkanTests() {
     CHECK(CBREngine::HasDisallowedCommandLineArgs(L"\"C:\\Program Files\\RDR2\\RDR2.exe\" -rdo"));
     CHECK(CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe -scOnlineOnly"));
     CHECK(CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe \"-multiplayer\""));
+
+    // Single-dispatch TryClaimFrameDispatch & idle-frame duration reset verification
+    e.OnSwapchainRecreated(3840, 2160);
+    CHECK(!e.HasDispatchedThisFrame());
+    CHECK(e.TryClaimFrameDispatch());
+    CHECK(e.HasDispatchedThisFrame());
+    CHECK(!e.TryClaimFrameDispatch()); // duplicate claim on same frame fails
+    e.SetLastReconstructionDurationMs(2.5f);
+    e.OnPostPresent(&g_b);             // Frame 0 dispatched -> advances to Frame 1
+    CHECK(!e.HasDispatchedThisFrame());
+    CHECK(e.TryClaimFrameDispatch());   // new frame is claimable once again
+    CHECK(!e.TryClaimFrameDispatch());
+    e.OnPostPresent(&g_b);             // advances to Frame 2
+    // Frame 2 had NO dispatch: OnPostPresent must reset stale reconstruction duration to 0.0f
+    e.SetLastReconstructionDurationMs(3.25f);
+    CHECK(e.GetLastReconstructionDurationMs() > 0.0f);
+    e.OnPostPresent(&g_b);
+    CHECK(e.GetLastReconstructionDurationMs() == 0.0f);
+
+    // Returning DebugView back to Normal must flush temporal history (ConsumeForceHistoryReset)
+    (void)rt.ConsumeForceHistoryReset();
+    ui.SetDebugView(DebugViewMode::DisocclusionHeatmap);
+    CHECK(ConfigManager::Get().GetConfig().debugView == 2u);
+    CHECK(!rt.ConsumeForceHistoryReset());
+    ui.SetDebugView(DebugViewMode::Normal);
+    CHECK(ConfigManager::Get().GetConfig().debugView == 0u);
+    CHECK(rt.ConsumeForceHistoryReset());
+    CHECK(!rt.ConsumeForceHistoryReset());
+
+    // OnPrePresent still polls hotkeys while engine is bypassed without invoking full Render()
+    s_customHudRendered = false;
+    ui.SetVisible(true);
+    e.SetEnabled(false);
+    e.OnPrePresent(&g_a); // secondary target ignored cleanly
+    CHECK(!s_customHudRendered);
+    e.OnPrePresent(&g_b); // main target calls CheckHotkeys() and skips Render() while bypassed
+    CHECK(!s_customHudRendered);
+    e.SetEnabled(true);
+    e.OnPrePresent(&g_b); // re-enabled main target runs full Render()
+    CHECK(s_customHudRendered);
+    ui.SetVisible(false);
 }
 
 static void RunAutoTests() {

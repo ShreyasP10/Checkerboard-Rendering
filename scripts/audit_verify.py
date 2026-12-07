@@ -30,13 +30,14 @@ def simulate_quadrant_coverage():
         [(0.25, 0.75), (0.75, 0.25)]   # Frame 1 (odd)
     ]
 
-    # Strategy A: Viewport shift of 0.5 quarter-res pixel (1.0 target pixel) on Frame 1
+    # Strategy A: Viewport shift of -0.5 * dir quarter-res pixel on Frame 1
+    # Under x_fb = 0.5 * u_target + vp.x, solving for x_fb = qx + s_x yields u_target = 2.0 * (qx + s_x - vp_shift).
     def get_strategy_a_pixels(qx: int, qy: int, parity: int, shift_dir: int = 1) -> List[Tuple[int, int]]:
-        shift = 1.0 if parity == 1 else 0.0
-        shift *= (1.0 if shift_dir >= 0 else -1.0)
+        dir_sign = 1.0 if shift_dir >= 0 else -1.0
+        vp_shift = (-0.5 * dir_sign) if parity == 1 else 0.0
         res = []
         for s in standard_samples:
-            px = 2.0 * (qx + s[0]) + shift
+            px = 2.0 * (qx + s[0] - vp_shift)
             py = 2.0 * (qy + s[1])
             res.append((int(math.floor(px)), int(math.floor(py))))
         return res
@@ -50,20 +51,23 @@ def simulate_quadrant_coverage():
             res.append((int(math.floor(px)), int(math.floor(py))))
         return res
 
-    # Verify Strategy A coverage on interior pixels across a 4x4 texel grid
-    cov_a = {}
-    for parity in (0, 1):
-        for qy in range(4):
-            for qx in range(-1, 5):
-                for p in get_strategy_a_pixels(qx, qy, parity, shift_dir=1):
-                    cov_a[p] = cov_a.get(p, 0) + 1
+    # Verify Strategy A coverage on interior pixels across a 4x4 texel grid for both shift_dir = +1 and -1
+    for test_dir in (1, -1):
+        cov_dir = {}
+        for parity in (0, 1):
+            for qy in range(4):
+                for qx in range(-1, 5):
+                    for p in get_strategy_a_pixels(qx, qy, parity, shift_dir=test_dir):
+                        cov_dir[p] = cov_dir.get(p, 0) + 1
+        assert all(cov_dir.get((x, y), 0) == 1 for x in range(2, 4) for y in range(2, 4))
+        if test_dir == 1:
+            cov_a = cov_dir
 
     # In an interior 2x2 target block (e.g., target x in [2, 3], y in [2, 3]):
-    print(f"Strategy A (shiftDir=+1) 2-frame coverage on interior 2x2 block (x in [2,3], y in [2,3]):")
+    print(f"Strategy A (shiftDir=+1/-1, vp_shift=-0.5*dir) 2-frame coverage on interior 2x2 block (x in [2,3], y in [2,3]):")
     for y in range(2, 4):
         row = [f"({x},{y}): {cov_a.get((x,y), 0)}x" for x in range(2, 4)]
         print("  " + ", ".join(row))
-    assert all(cov_a.get((x, y), 0) == 1 for x in range(2, 4) for y in range(2, 4))
     print("  -> PASS: 100% 4-quadrant geometric coverage (0 uncovered, 0 doubly covered).\n")
     print("  (Note: Target pixel (0,1) is shaded by the right sample of quarter texel qx=-1,")
     print("   which is why MapPixelToSample computes qx = (x - yBit) >> 1 for odd frames).\n")
@@ -84,9 +88,9 @@ def simulate_quadrant_coverage():
     # Demonstrate sample cancellation if Strategy A and Strategy B are combined:
     cov_bad = {}
     for parity in (0, 1):
-        shift = 1.0 if parity == 1 else 0.0
+        vp_shift = -0.5 if parity == 1 else 0.0
         for s in strategy_b_samples[parity]:
-            px = 2.0 * (0 + s[0]) + shift
+            px = 2.0 * (0 + s[0] - vp_shift)
             py = 2.0 * (0 + s[1])
             p = (int(math.floor(px)), int(math.floor(py)))
             cov_bad[p] = cov_bad.get(p, 0) + 1

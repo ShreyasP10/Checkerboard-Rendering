@@ -21,7 +21,7 @@ jobs:
       # Pinned by SHA = v4.2.2 (verified against the repository tags); review changelogs when updating.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++ glslang-tools libvulkan1 mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++ glslang-tools libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
       - name: Validate shaders
         run: |
           mkdir -p shaders/spv
@@ -41,6 +41,8 @@ jobs:
             echo "::warning::dxc not installed on this runner; HLSL verified with the glslang front-end only"
           fi
       - name: Unit tests & headless Vulkan Lavapipe compute test
+        env:
+          VK_LOADER_DEBUG: error
         run: |
           cmake -S . -B build-tests -DCBR_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build build-tests --target cbr_tests cbr_engine_tests cbr_vulkan_headless
@@ -82,6 +84,19 @@ jobs:
         with:
           name: compiled-spirv
           path: shaders
+      - name: Compile HLSL SM 6.0 shaders (DXC)
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
+                 Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dxc) {
+            throw "Windows SDK dxc.exe not found under C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe"
+          }
+          Write-Host "Compiling HLSL SM 6.0 DXIL with $dxc"
+          & $dxc -T cs_6_0 -E CSMain shaders/cbr_reconstruct.hlsl -Fo shaders/cbr_reconstruct.dxil
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $dxc -T cs_6_0 -E CSMain -D CBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.hlsl -Fo shaders/cbr_reconstruct_1x.dxil
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Configure
         run: cmake -S . -B build -A x64
       - name: Build (Release, MSVC hardening flags)
@@ -114,7 +129,7 @@ jobs:
             "3. (Optional) Adjust display resolution in cbr.ini (default 3840x2160 for 4K).",
             "4. Launch Red Dead Redemption 2 in Story Mode (Single Player).",
             "   Check 'cbr.log' in the game folder to verify mod initialization.",
-            "   In-game hotkeys: F11 / Insert toggles Telemetry OSD, F9 cycles DebugView (0..6).",
+            "   In-game hotkeys: F11 / Insert toggles Telemetry OSD, F9 cycles DebugView (0..7).",
             "",
             "NOTE: Do NOT launch Red Dead Online with modified game files or ASI loaders.",
             "================================================================================"
