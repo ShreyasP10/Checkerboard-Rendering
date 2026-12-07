@@ -315,7 +315,22 @@ static void TestJitter() {
             CHECK(std::fabs(j.GetQuarterViewportShiftX(frame) - cbr::GetQuarterViewportShiftX(frame, dir)) < 1e-6f);
         }
     }
-    ConfigManager::Get().Modify([](CBRConfig& c) { c.jitterDirection = 1; });
+    // Strategy B fallback: IsForcingStrategyA() must reactivate Strategy A jitter & shift
+    ConfigManager::Get().Modify([](CBRConfig& c) {
+        c.jitterDirection = 1;
+        c.samplingStrategy = SamplingStrategy::StrategyB;
+    });
+    ReconstructionPass::Get().SetForceStrategyA(false);
+    j.Update(1);
+    CHECK(std::fabs(j.GetCurrentJitter().x) < 1e-7f);
+    ReconstructionPass::Get().SetForceStrategyA(true);
+    j.Update(1);
+    CHECK(std::fabs(j.GetCurrentJitter().x) > 1e-7f);
+    ReconstructionPass::Get().SetForceStrategyA(false);
+    ConfigManager::Get().Modify([](CBRConfig& c) {
+        c.samplingStrategy = SamplingStrategy::StrategyA;
+        c.jitterDirection = 1;
+    });
 }
 
 // Geometric simulation of 2x MSAA checkerboard coverage, driven by the REAL JitterManager output.
@@ -333,11 +348,12 @@ static void TestCheckerboardGeometry() {
         int coverage[kH][kW] = {}; // how many frames natively shaded each pixel
         for (uint32_t parity = 0; parity < 2; ++parity) {
             JitterManager::Get().Update(parity);
-            const double shiftPx = static_cast<double>(JitterManager::Get().GetCurrentJitter().x) * kW;
+            const double vpShiftX = static_cast<double>(JitterManager::Get().GetQuarterViewportShiftX(parity));
             for (int qy = 0; qy < kQH; ++qy) {
                 for (int qx = 0; qx < kQW; ++qx) {
                     for (uint32_t s = 0; s < 2; ++s) {
-                        const double px = 2.0 * (qx + kStandardSample2x[s].x) + shiftPx; // target-pixel units
+                        // Real Vulkan/D3D12 Strategy A viewport equation: x_fb = 0.5 * u_target + vp.x => u_target = 2 * (qx + sx - vp.x)
+                        const double px = 2.0 * (qx + kStandardSample2x[s].x - vpShiftX); // target-pixel units
                         const double py = 2.0 * (qy + kStandardSample2x[s].y);
                         const int tx = static_cast<int>(std::floor(px));
                         const int ty = static_cast<int>(std::floor(py));
@@ -528,10 +544,14 @@ static void TestPushConstantBuilder() {
     CHECK(std::fabs(pc.invTargetResolution[0] - 1.0f / 3840.0f) < 1e-12f);
     CHECK(pc.frameIndex == 7);
 
-    // Camera cut / reset verification: ResetHistory forces frameIndex = 0 for 1 frame, then resumes
+    // Camera cut / reset verification: ResetHistory preserves pc.frameIndex parity and sets UBO reservedPad bit 4 for 1 dispatch
     RenderTargetManager::Get().ResetHistory();
     const ReconstructionPushConstants pcReset = BuildReconstructionPushConstants(7);
-    CHECK(pcReset.frameIndex == 0);
+    CHECK(pcReset.frameIndex == 7);
+    const CBRCameraUniforms uReset = ReconstructionPass::Get().BuildCameraUniforms();
+    CHECK((uReset.reservedPad & 16u) != 0u);
+    const CBRCameraUniforms uAfter = ReconstructionPass::Get().BuildCameraUniforms();
+    CHECK((uAfter.reservedPad & 16u) == 0u);
     const ReconstructionPushConstants pcNext = BuildReconstructionPushConstants(8);
     CHECK(pcNext.frameIndex == 8);
     CHECK(pc.depthTolerance == 0.02f && pc.historyWeight == 0.8f);
@@ -656,7 +676,11 @@ static void TestRenderTargets() {
     // C-01 / C-04 Vulkan attachment & blit safety checks
     CHECK(RenderTargetManager::IsVulkanDepthFormat(126));  // D32_SFLOAT
     CHECK(RenderTargetManager::IsVulkanDepthFormat(129));  // D24_UNORM_S8_UINT
+    CHECK(!RenderTargetManager::IsVulkanDepthFormat(127)); // S8_UINT is stencil-only, not depth
     CHECK(!RenderTargetManager::IsVulkanDepthFormat(97));  // R16G16B16A16_SFLOAT
+    CHECK(RenderTargetManager::GetBarrierDepthAspect(126, 2u) == 2u);
+    CHECK(RenderTargetManager::GetBarrierDepthAspect(130, 2u) == 6u);
+    CHECK(RenderTargetManager::GetBarrierDepthAspect(129, 2u) == 6u);
     CHECK(RenderTargetManager::IsDepthCopyFormatCompatible(100, 100));
     CHECK(!RenderTargetManager::IsDepthCopyFormatCompatible(126, 100)); // depth -> color copy disallowed
     CHECK(RenderTargetManager::IsDepthCopyFormatCompatible(126, 126));  // D32_SFLOAT -> D32_SFLOAT allowed

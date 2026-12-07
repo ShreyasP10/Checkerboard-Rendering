@@ -26,7 +26,7 @@ layout(std140, set = 0, binding = 7) uniform CBRCameraData {
     float u_SharpeningStrength;
     uint  u_EnableCameraFallback;
     uint  u_HasCameraMatrices;
-    uint  u_CameraReserved; // bit 0: active, bit 1: hasGuide, bit 2: encodeSrgb, bit 3: hasCbrHistory
+    uint  u_CameraReserved; // bit 0: active, bit 1: hasGuide, bit 2: encodeSrgb, bit 3: hasCbrHistory, bit 4: forceHistoryReset
 } cam;
 
 layout(push_constant) uniform CBRConstants {
@@ -189,7 +189,7 @@ void main() {
             if (any(isnan(dbg)) || any(isinf(dbg))) {
                 dbg = vec3(0.0);
             }
-            vec3 dbgLdr = (pc.u_DebugView == 4u || pc.u_DebugView == 6u)
+            vec3 dbgLdr = (pc.u_DebugView == 4u || pc.u_DebugView == 5u || pc.u_DebugView == 6u)
                               ? FilmicLuminanceToneMap(dbg * 1.15)
                               : clamp(dbg, vec3(0.0), vec3(1.0));
             vec3 outDbg = encodeSrgb ? LinearToSrgbFast(dbgLdr) : dbgLdr;

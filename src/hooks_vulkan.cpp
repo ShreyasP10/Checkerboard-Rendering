@@ -770,8 +770,7 @@ std::atomic<uint32_t> g_swapchainHeight{ 0 };
 inline bool IsSrgbSwapchainFormat(uint32_t fmt) {
     return fmt == 43u /* R8G8B8A8_SRGB */ ||
            fmt == 50u /* B8G8R8A8_SRGB */ ||
-           fmt == 56u /* A8B8G8R8_SRGB_PACK32 */ ||
-           fmt == 97u /* R16G16B16A16_SFLOAT */;
+           fmt == 56u /* A8B8G8R8_SRGB_PACK32 */;
 }
 
 inline void* GetActiveSwapchainImage() {
@@ -904,8 +903,8 @@ struct ResolvedSceneAttachments {
 };
 
 inline bool IsVelocityCandidateFormat(int32_t fmt) {
-    // True 2-component velocity vector formats: RG16_UNORM(77)/SNORM(78)/SFLOAT(83)/SINT(84), RG32_SFLOAT(103)/SINT(104)
-    return fmt == 77 || fmt == 78 || fmt == 83 || fmt == 84 || fmt == 103 || fmt == 104;
+    // True 2-component velocity vector formats: RG16_UNORM(77)/SNORM(78)/SINT(82)/SFLOAT(83), RG32_SINT(102)/SFLOAT(103)
+    return fmt == 77 || fmt == 78 || fmt == 82 || fmt == 83 || fmt == 102 || fmt == 103;
 }
 
 inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>& overrideViews,
@@ -1022,8 +1021,8 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
         const uint32_t attLayout = (c.hasFinalLayout && c.finalLayout != 0u) ? c.finalLayout : 2u;
         const bool isVelFormat = IsVelocityCandidateFormat(effectiveFormat);
 
-        // Prefer multi-sampled / first non-swapchain offscreen HDR scene color attachment over swapchain backbuffers
-        if (!resolved.colorImage || resolved.colorIsSwapchain || (c.meta.samples > 1u && resolved.colorMeta.samples <= 1u)) {
+        // Prefer non-velocity, multi-sampled / first non-swapchain offscreen HDR scene color attachment over swapchain backbuffers
+        if (!isVelFormat && (!resolved.colorImage || resolved.colorIsSwapchain || (c.meta.samples > 1u && resolved.colorMeta.samples <= 1u))) {
             if (resolved.colorImage && !resolved.colorIsSwapchain && resolved.colorMeta.samples <= 1u && !resolved.resolveColorImage) {
                 resolved.resolveColorImage = resolved.colorImage;
                 resolved.resolveFinalLayout = resolved.colorFinalLayout;
@@ -1212,30 +1211,46 @@ inline void ResetDiagnosticsTrackers() {
     ResetNativeQuarterFrameState();
 }
 
+inline void ResetPassSlotState(PassSlot& slot) {
+    slot.hasMatchingExtent.store(false, std::memory_order_relaxed);
+    slot.viewportDownscaled.store(false, std::memory_order_relaxed);
+    slot.nativeQuarterPass.store(false, std::memory_order_relaxed);
+    slot.nativeQuarterJitterCandidate.store(false, std::memory_order_relaxed);
+    slot.nativeQuarterShifted.store(false, std::memory_order_relaxed);
+    slot.isSecondaryCmdBuffer.store(false, std::memory_order_relaxed);
+    slot.lastFrame.store(0u, std::memory_order_relaxed);
+    slot.isCandidateActive.store(false, std::memory_order_relaxed);
+    slot.drawCount.store(0, std::memory_order_relaxed);
+    slot.hasSavedViewport.store(false, std::memory_order_relaxed);
+    slot.hasSavedScissor.store(false, std::memory_order_relaxed);
+    slot.hasIndirectCountDraws.store(false, std::memory_order_relaxed);
+    slot.activeFramebuffer.store(nullptr, std::memory_order_relaxed);
+    slot.activeRenderPass.store(nullptr, std::memory_order_relaxed);
+    slot.renderWidth.store(0, std::memory_order_relaxed);
+    slot.renderHeight.store(0, std::memory_order_relaxed);
+    slot.sceneColorImage.store(nullptr, std::memory_order_relaxed);
+    slot.sceneResolveColorImage.store(nullptr, std::memory_order_relaxed);
+    slot.sceneDepthImage.store(nullptr, std::memory_order_relaxed);
+    slot.sceneVelocityImage.store(nullptr, std::memory_order_relaxed);
+    slot.colorIsSwapchain.store(false, std::memory_order_relaxed);
+    slot.rpCandidateGeometryPass.store(true, std::memory_order_relaxed);
+}
+
 inline void ResetAllPassSlots() {
     for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
         g_passSlots[i].cmdBuffer.store(nullptr, std::memory_order_relaxed);
-        g_passSlots[i].hasMatchingExtent.store(false, std::memory_order_relaxed);
-        g_passSlots[i].viewportDownscaled.store(false, std::memory_order_relaxed);
-        g_passSlots[i].nativeQuarterPass.store(false, std::memory_order_relaxed);
-        g_passSlots[i].nativeQuarterJitterCandidate.store(false, std::memory_order_relaxed);
-        g_passSlots[i].nativeQuarterShifted.store(false, std::memory_order_relaxed);
-        g_passSlots[i].isSecondaryCmdBuffer.store(false, std::memory_order_relaxed);
-        g_passSlots[i].lastFrame.store(0u, std::memory_order_relaxed);
-        g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
-        g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
-        g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
-        g_passSlots[i].hasSavedScissor.store(false, std::memory_order_relaxed);
-        g_passSlots[i].hasIndirectCountDraws.store(false, std::memory_order_relaxed);
+        ResetPassSlotState(g_passSlots[i]);
     }
 }
 
 inline PassSlot* GetOrCreatePassSlot(void* cmdBuffer) {
     if (!cmdBuffer) return nullptr;
+    const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
     const size_t startIdx = (reinterpret_cast<uintptr_t>(cmdBuffer) >> 4) % kMaxTrackedPassSlots;
     for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
         size_t idx = (startIdx + i) % kMaxTrackedPassSlots;
         if (g_passSlots[idx].cmdBuffer.load(std::memory_order_relaxed) == cmdBuffer) {
+            g_passSlots[idx].lastFrame.store(curFrame, std::memory_order_relaxed);
             return &g_passSlots[idx];
         }
     }
@@ -1243,17 +1258,20 @@ inline PassSlot* GetOrCreatePassSlot(void* cmdBuffer) {
         size_t idx = (startIdx + i) % kMaxTrackedPassSlots;
         void* expected = nullptr;
         if (g_passSlots[idx].cmdBuffer.compare_exchange_strong(expected, cmdBuffer, std::memory_order_acq_rel)) {
+            ResetPassSlotState(g_passSlots[idx]);
+            g_passSlots[idx].lastFrame.store(curFrame, std::memory_order_relaxed);
             return &g_passSlots[idx];
         }
     }
     // Reclaim a stale slot from a much older frame if transient command buffers filled the pool
-    const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
     for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
         size_t idx = (startIdx + i) % kMaxTrackedPassSlots;
         const uint32_t slotFrame = g_passSlots[idx].lastFrame.load(std::memory_order_relaxed);
         if (curFrame > slotFrame + 4u) {
             void* expected = g_passSlots[idx].cmdBuffer.load(std::memory_order_acquire);
             if (expected && g_passSlots[idx].cmdBuffer.compare_exchange_strong(expected, cmdBuffer, std::memory_order_acq_rel)) {
+                ResetPassSlotState(g_passSlots[idx]);
+                g_passSlots[idx].lastFrame.store(curFrame, std::memory_order_relaxed);
                 return &g_passSlots[idx];
             }
         }
@@ -1933,6 +1951,9 @@ inline void RecordTrackedRenderPass(void* rpHandle, const std::vector<TrackedRen
     for (const auto& att : rp.attachments) {
         if (RenderTargetManager::IsVulkanDepthFormat(att.format)) {
             hasDepth = true;
+            if (att.samples == 2u) {
+                hasMsaa2x = true;
+            }
             if (depthFmt == 0) {
                 depthFmt = att.format;
                 depthLayout = att.finalLayout;
@@ -2485,19 +2506,22 @@ inline bool PrepareAndCopyQuarterInputs(void* commandBuffer,
     if (gameDepthImage) {
         const VulkanImageMetadata depthMeta = LookupImageMetadata(gameDepthImage);
         if (rtm.CanCopyToQuarterDepth(depthMeta)) {
-            const uint32_t srcDepthAspect = (depthAspect & 2u) ? 2u : depthAspect;
-            const uint32_t dstDepthAspect = (res.quarterDepth.aspectMask & 2u) ? 2u : res.quarterDepth.aspectMask;
+            const uint32_t srcDepthCopyAspect = (depthAspect & 2u) ? 2u : depthAspect;
+            const uint32_t dstDepthCopyAspect = (res.quarterDepth.aspectMask & 2u) ? 2u : res.quarterDepth.aspectMask;
+            const uint32_t srcDepthBarrierAspect = RenderTargetManager::GetBarrierDepthAspect(depthMeta.format, depthAspect);
             ReconstructionPass::CopyImageRegion(
                 commandBuffer,
                 gameDepthImage, res.quarterDepth.image,
                 0, 0, 0, 0,
                 dims.quarterWidth, dims.quarterHeight,
-                srcDepthAspect,
+                srcDepthCopyAspect,
                 depthFinalLayout,
                 rtm.GetVulkanImageLayout(res.quarterDepth.image),
                 depthFinalLayout,
                 5 /* SHADER_READ_ONLY_OPTIMAL */,
-                dstDepthAspect
+                dstDepthCopyAspect,
+                srcDepthBarrierAspect,
+                res.quarterDepth.barrierAspectMask
             );
             outCopiedDepth = true;
         } else {
@@ -2660,6 +2684,7 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
             if (!CBREngine::Get().TryClaimFrameDispatch()) {
                 return;
             }
+            const uint32_t gameDepthBarrierAspect = RenderTargetManager::GetBarrierDepthAspect(depthMeta.format, snap.depthAspect);
             if (!ReconstructionPass::Get().ExecuteNativeQuarter2xCbrComposite(
                     commandBuffer,
                     snap.frameIndex,
@@ -2670,7 +2695,8 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                     hasGuide,
                     encodeSrgb,
                     velResolve,
-                    velBlit)) {
+                    velBlit,
+                    gameDepthBarrierAspect)) {
                 return;
             }
             CBREngine::Get().SetLastStageDurationsMs(
@@ -2770,6 +2796,7 @@ inline BeginPassQualifyResult PrepareCandidatePassBegin(void* commandBuffer,
     if (!slot) {
         return out;
     }
+    slot->lastFrame.store(CBREngine::Get().GetCurrentFrameIndex(), std::memory_order_relaxed);
 
     void* verifiedRp = g_verifiedSceneRenderPass.load(std::memory_order_acquire);
     const bool wasProvisionallyDownscaled = slot->viewportDownscaled.load(std::memory_order_acquire) ||
@@ -3064,7 +3091,7 @@ int Hooked_vkBeginCommandBuffer(void* commandBuffer, const void* pBeginInfo) {
                             const bool matchesQuarter = (dims.msaaSamples == 2u) &&
                                                         !resolved.colorIsSwapchain &&
                                                         ((fbW == dims.quarterWidth && fbH == dims.quarterHeight) ||
-                                                         (fbW == 0u && resolved.rpTracked && resolved.rpHasHdrColor && resolved.rpHasDepth));
+                                                         (fbW == 0u && resolved.rpTracked && resolved.rpHasDepth && resolved.rpHasMsaa2x));
                             const bool isQuad = CBREngine::Get().GetCachedFrameConfig().shiftOnlyGeometryPasses &&
                                                 resolved.rpTracked &&
                                                 !resolved.rpSeenIndirectCount &&
@@ -3072,9 +3099,8 @@ int Hooked_vkBeginCommandBuffer(void* commandBuffer, const void* pBeginInfo) {
                                                 resolved.rpMaxDrawsSeen <= 2u &&
                                                 resolved.rpColorCount == 1u;
                             const bool isSecGeo = matchesQuarter && !isQuad &&
-                                                  (resolved.rpCandidateGeometryPass ||
-                                                   (resolved.rpHasHdrColor && resolved.rpHasDepth &&
-                                                    (resolved.rpHasMsaa2x || resolved.rpColorCount >= 2u)));
+                                                  !IsVelocityCandidateFormat(static_cast<int32_t>(resolved.colorMeta.format)) &&
+                                                  resolved.rpHasDepth && (resolved.rpHasMsaa2x || resolved.rpColorCount >= 2u);
                             if (matchesQuarter) {
                                 slot->renderWidth.store(dims.quarterWidth, std::memory_order_relaxed);
                                 slot->renderHeight.store(dims.quarterHeight, std::memory_order_relaxed);
@@ -3419,26 +3445,7 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                 isScenePass = (downscaled || matching) && !nativeQuarter && extentMatchesMainScene && rpCandidate && drawThresholdMet && !colorIsSwapchain;
 
                 // Release slot back to pool
-                slot->hasMatchingExtent.store(false, std::memory_order_relaxed);
-                slot->viewportDownscaled.store(false, std::memory_order_relaxed);
-                slot->nativeQuarterPass.store(false, std::memory_order_relaxed);
-                slot->nativeQuarterJitterCandidate.store(false, std::memory_order_relaxed);
-                slot->nativeQuarterShifted.store(false, std::memory_order_relaxed);
-                slot->drawCount.store(0, std::memory_order_relaxed);
-                slot->hasSavedViewport.store(false, std::memory_order_relaxed);
-                slot->hasSavedScissor.store(false, std::memory_order_relaxed);
-                slot->hasIndirectCountDraws.store(false, std::memory_order_relaxed);
-                slot->activeFramebuffer.store(nullptr, std::memory_order_relaxed);
-                slot->activeRenderPass.store(nullptr, std::memory_order_relaxed);
-                slot->renderWidth.store(0, std::memory_order_relaxed);
-                slot->renderHeight.store(0, std::memory_order_relaxed);
-                slot->sceneColorImage.store(nullptr, std::memory_order_relaxed);
-                slot->sceneResolveColorImage.store(nullptr, std::memory_order_relaxed);
-                slot->sceneDepthImage.store(nullptr, std::memory_order_relaxed);
-                slot->sceneVelocityImage.store(nullptr, std::memory_order_relaxed);
-                slot->colorIsSwapchain.store(false, std::memory_order_relaxed);
-                slot->rpCandidateGeometryPass.store(true, std::memory_order_relaxed);
-                slot->isCandidateActive.store(false, std::memory_order_relaxed);
+                ResetPassSlotState(*slot);
                 slot->cmdBuffer.store(nullptr, std::memory_order_release);
             }
 

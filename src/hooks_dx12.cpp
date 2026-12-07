@@ -329,23 +329,26 @@ inline ULONG ReleaseCom(void* obj) {
 void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int numCommandLists, void* const* ppCommandLists) {
     if (commandQueue && CBREngine::Get().IsEnabled()) {
         try {
-            // Capture the live ID3D12Device from the game's command queue on first execution (Item H-02 / H-03)
-            if (!g_liveD3D12Device.load(std::memory_order_acquire) || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
-                std::lock_guard<std::mutex> initLock(g_dx12InitMutex);
+            // Skip DX12 CBR VRAM allocation & pipeline creation while attachment capture is fail-open gated (P1)
+            if (kDx12AttachmentCaptureReady) {
+                // Capture the live ID3D12Device from the game's command queue on first execution (Item H-02 / H-03)
                 if (!g_liveD3D12Device.load(std::memory_order_acquire) || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
-                    static const GUID kIID_ID3D12Device =
-                        { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
-                    void* liveDev = nullptr;
-                    typedef HRESULT (__stdcall *PFN_GetDevice)(void*, const GUID*, void**);
-                    if (SUCCEEDED(CallVmt<PFN_GetDevice>(commandQueue, D3D12Vmt::CommandQueue::GetDevice, &kIID_ID3D12Device, &liveDev)) && liveDev) {
-                        void* prevDev = g_liveD3D12Device.load(std::memory_order_acquire);
-                        if (prevDev != liveDev || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
-                            g_liveD3D12Device.store(liveDev, std::memory_order_release);
-                            if (RenderTargetManager::Get().CreateDX12Resources(liveDev)) {
-                                ReconstructionPass::Get().InitializeDX12(liveDev);
+                    std::lock_guard<std::mutex> initLock(g_dx12InitMutex);
+                    if (!g_liveD3D12Device.load(std::memory_order_acquire) || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
+                        static const GUID kIID_ID3D12Device =
+                            { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
+                        void* liveDev = nullptr;
+                        typedef HRESULT (__stdcall *PFN_GetDevice)(void*, const GUID*, void**);
+                        if (SUCCEEDED(CallVmt<PFN_GetDevice>(commandQueue, D3D12Vmt::CommandQueue::GetDevice, &kIID_ID3D12Device, &liveDev)) && liveDev) {
+                            void* prevDev = g_liveD3D12Device.load(std::memory_order_acquire);
+                            if (prevDev != liveDev || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
+                                g_liveD3D12Device.store(liveDev, std::memory_order_release);
+                                if (RenderTargetManager::Get().CreateDX12Resources(liveDev)) {
+                                    ReconstructionPass::Get().InitializeDX12(liveDev);
+                                }
                             }
+                            ReleaseCom(liveDev);
                         }
-                        ReleaseCom(liveDev);
                     }
                 }
             }

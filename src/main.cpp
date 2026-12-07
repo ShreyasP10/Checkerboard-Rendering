@@ -1,5 +1,4 @@
 #include "cbr/cbr_engine.h"
-#include "cbr/crash_handler.h"
 #include "cbr/logger.h"
 
 #if defined(_WIN32)
@@ -87,15 +86,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
                 const DWORD err = GetLastError();
                 const auto modDir = GetModuleDirectoryPath(hModule);
                 cbr::CBREngine::Get().SetModuleDirectory(modDir);
-                cbr::CrashHandler::Get().Install(modDir);
                 CBR_LOG_ERROR("DllMain: Failed to pin CBR module in memory (GetModuleHandleExW error: %lu). Background initialization thread aborted to prevent executing unmapped code.", err);
                 break;
             }
 
-            // Record module directory for resolving cbr.ini and cbr.log relative to the DLL
+            // Record module directory for resolving cbr.ini and cbr.log relative to the DLL.
+            // CrashHandler is installed on the worker/init thread inside CBREngine::Initialize().
             const auto modDir = GetModuleDirectoryPath(hModule);
             cbr::CBREngine::Get().SetModuleDirectory(modDir);
-            cbr::CrashHandler::Get().Install(modDir);
 
             // NOTE: CreateThread under the loader lock can deadlock. This is tolerated
             // only because the module is pinned and the thread touches just CBR singletons.

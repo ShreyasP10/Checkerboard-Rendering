@@ -72,10 +72,11 @@ inline constexpr SampleOffset kCheckerboardSampleLocations[2][2] = {
 };
 
 // In a quarter-resolution (half-width, half-height) 2x MSAA target, shifting the viewport
-// horizontally by half a pixel corresponds to exactly 1.0 target-resolution pixel shift across frames
-// (Strategy A: Viewport Half-Pixel Offset):
+// horizontally by -0.5 * shiftDir quarter pixels shifts rendered geometry by -shiftDir target pixels,
+// moving the fixed 2x MSAA sampling grid by +shiftDir full-resolution pixels across frames
+// (Strategy A: Viewport Half-Pixel Offset, x_fb = 0.5 * u_target + vp.x).
 constexpr float GetQuarterViewportShiftX(uint32_t frameIndex, int32_t shiftDir = 1) noexcept {
-    return (frameIndex & 1u) ? (0.5f * static_cast<float>(shiftDir >= 0 ? 1 : -1)) : 0.0f;
+    return (frameIndex & 1u) ? (-0.5f * static_cast<float>(shiftDir >= 0 ? 1 : -1)) : 0.0f;
 }
 
 struct CheckerboardSample {

@@ -24,7 +24,8 @@ struct VulkanTextureResource {
     uint32_t width{ 0 };
     uint32_t height{ 0 };
     uint32_t format{ 0 };
-    uint32_t aspectMask{ 1 };     // VK_IMAGE_ASPECT_COLOR_BIT
+    uint32_t aspectMask{ 1 };     // VK_IMAGE_ASPECT_COLOR_BIT (used for VkImageView & vkCmdCopyImage)
+    uint32_t barrierAspectMask{ 1 }; // Combined DEPTH|STENCIL for VkImageMemoryBarrier on D24_S8/D32_S8
     uint32_t currentLayout{ 0 };  // Tracked VkImageLayout (0 = VK_IMAGE_LAYOUT_UNDEFINED)
 };
 
@@ -123,8 +124,17 @@ public:
     [[nodiscard]] bool CanResolveToVelocity(const VulkanImageMetadata& srcMeta) const;
     static constexpr uint32_t kVkFormatD16Unorm        = 124u;
     static constexpr uint32_t kVkFormatD32Sfloat       = 126u;
+    static constexpr uint32_t kVkFormatD16UnormS8Uint  = 128u;
     static constexpr uint32_t kVkFormatD24UnormS8Uint  = 129u;
     static constexpr uint32_t kVkFormatD32SfloatS8Uint = 130u;
+
+    [[nodiscard]] static constexpr uint32_t GetBarrierDepthAspect(uint32_t format, uint32_t aspectMask) noexcept {
+        if (format == kVkFormatD16UnormS8Uint || format == kVkFormatD24UnormS8Uint ||
+            format == kVkFormatD32SfloatS8Uint || (aspectMask & 4u) != 0u) {
+            return 6u; // VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
+        }
+        return (aspectMask & 2u) ? 2u : aspectMask;
+    }
 
     void SetPreferredVulkanDepthFormat(uint32_t format) {
         if (format == kVkFormatD16Unorm || format == kVkFormatD32Sfloat ||

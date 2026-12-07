@@ -13,7 +13,26 @@ Logger& Logger::Get() {
 }
 
 Logger::~Logger() {
+#if defined(_WIN32)
+    // During DLL_PROCESS_DETACH / static teardown, joining m_workerThread under the OS loader lock
+    // can deadlock if background threads have already been terminated on process exit.
+    if (m_workerThread.joinable()) {
+        m_running.store(false);
+        m_cv.notify_all();
+        m_flushCv.notify_all();
+        m_workerThread.detach();
+        if (m_initialized && m_logFile.is_open()) {
+            m_logFile.flush();
+            m_logFile.close();
+        }
+        m_initialized = false;
+        m_disabled = true;
+    } else {
+        Shutdown();
+    }
+#else
     Shutdown();
+#endif
 }
 
 void Logger::Initialize(const std::filesystem::path& logFilePath) {

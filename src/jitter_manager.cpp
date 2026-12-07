@@ -2,6 +2,7 @@
 #include <cmath>
 #include "cbr/config.h"
 #include "cbr/logger.h"
+#include "cbr/reconstruction_pass.h"
 #include "cbr/render_target_manager.h"
 
 // LOCK HIERARCHY:
@@ -83,8 +84,9 @@ void JitterManager::Update(uint32_t frameIndex) {
 
     // 2-phase checkerboard jitter sequence:
     // Strategy B (VK_EXT_sample_locations) uses a stationary grid with hardware sample positions,
-    // so viewport/projection jitter must be zeroed.
-    if (config.samplingStrategy == SamplingStrategy::StrategyB) {
+    // so viewport/projection jitter must be zeroed unless falling back to Strategy A.
+    if (config.samplingStrategy == SamplingStrategy::StrategyB &&
+        !ReconstructionPass::Get().IsForcingStrategyA()) {
         m_cachedProjectionOffsetVk[0] = { 0.0f, 0.0f };
         m_cachedProjectionOffsetDx[0] = { 0.0f, 0.0f };
         m_cachedProjectionOffsetVk[1] = { 0.0f, 0.0f };
@@ -118,7 +120,8 @@ float JitterManager::GetQuarterViewportShiftX(uint32_t frameIndex) const {
     const auto config = ConfigManager::Get().GetConfig();
     const float dir = (config.jitterDirection < 0) ? -1.0f : 1.0f;
     if (!(frameIndex & 1u)) return 0.0f;
-    const float shift = 0.5f * dir;
+    // Odd frame shifts viewport by -0.5 * dir quarter-res px so samples land at u_target = 2*(qx + sx) + dir
+    const float shift = -0.5f * dir;
     return std::round(shift * 16.0f) / 16.0f;
 }
 

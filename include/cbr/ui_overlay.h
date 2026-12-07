@@ -64,6 +64,7 @@ private:
     std::atomic<bool>              m_visible{ false };
     std::atomic<bool>              m_initialized{ false };
     std::atomic<bool>              m_lastHotkeyDown{ false };
+    std::atomic<bool>              m_lastInsertHotkeyDown{ false };
     std::atomic<bool>              m_lastDebugHotkeyDown{ false };
     std::atomic<HudRenderCallback> m_hudCallback{ nullptr };
 };

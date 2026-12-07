@@ -66,7 +66,7 @@ cbuffer CBRCameraData : register(b1)
     float  g_SharpeningStrength;
     uint   g_EnableCameraFallback;
     uint   g_HasCameraMatrices;
-    uint   g_CameraReserved;
+    uint   g_CameraReserved;        // bit 4 (16u) = one-shot forceHistoryReset
 };
 
 // =============================================================================
@@ -167,7 +167,7 @@ CbrSample MapPixelToSample(int2 p, uint frameParity) {
     } else {
         qx = (p.x + 1 - yBit) >> 1;
     }
-    int2 qMax = int2(g_TargetResolution * 0.5f) - int2(1, 1);
+    int2 qMax = max(int2(g_TargetResolution * 0.5f) - int2(1, 1), int2(0, 0));
     // Item M-17: At boundary columns where unclamped qx falls outside [0, qMax.x]
     // (e.g. x = targetW - 1 on odd frames with shiftDir = -1), no hardware sample exists.
     // Mark inactive to fail-open to spatial fallback rather than clamping to duplicate neighbor.
@@ -250,10 +250,12 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
     float closestCardinalLin = 1e9f;                        // closest foreground depth (preserves alpha-to-coverage hair/moss)
 
     // The 4 cardinal neighbours of a reconstructed pixel are always natively shaded (mirrored at borders).
-    int2 cardinalCoord[4] = { int2(0, 0), int2(0, 0), int2(0, 0), int2(0, 0) };
-    float cardinalDepth[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float cardinalLinear[4] = { 1000.0f, 1000.0f, 1000.0f, 1000.0f };
-    float3 cardinalColor[4] = { float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f) };
+    int2 cardinalCoord[4]    = { int2(0, 0), int2(0, 0), int2(0, 0), int2(0, 0) };
+    float cardinalDepth[4]   = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float cardinalLinear[4]  = { 0.0f, 0.0f, 0.0f, 0.0f };
+    bool cardinalValid[4]    = { false, false, false, false };
+    bool cardinalColValid[4] = { false, false, false, false };
+    float3 cardinalColor[4]  = { float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f) };
 
     if (isCurrentSampleActive) {
         currentColor = FetchColor(self);
@@ -271,7 +273,9 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         float sumRaw = 0.0f;
         float sumLin = 0.0f;
         float validCount = 0.0f;
-        float minCardLin = 1e9f;
+        float minCardLin = 1e30f;
+        float3 firstFiniteCol = float3(0.0f, 0.0f, 0.0f);
+        bool hasFiniteCol = false;
         for (int i = 0; i < 4; ++i) {
             int2 c = pixelCoord + kCardinal[i];
             if (!InBounds(c, targetSize)) {
@@ -284,9 +288,16 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
             CbrSample cs = MapPixelToSample(c, frameParity);
             cardinalDepth[i] = FetchDepth(cs);
             cardinalColor[i] = FetchColor(cs);
+            bool colOk = !any(isnan(cardinalColor[i])) && !any(isinf(cardinalColor[i]));
+            cardinalColValid[i] = colOk;
+            if (colOk && !hasFiniteCol) {
+                firstFiniteCol = cardinalColor[i];
+                hasFiniteCol = true;
+            }
             float raw = cardinalDepth[i];
             float lin = LinearizeDepth(raw);
             if (!isnan(raw) && !isinf(raw) && !isnan(lin) && !isinf(lin)) {
+                cardinalValid[i] = true;
                 cardinalLinear[i] = lin;
                 sumRaw += raw;
                 sumLin += lin;
@@ -294,17 +305,22 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
                 minCardLin = min(minCardLin, lin);
             }
         }
+        for (int i = 0; i < 4; ++i) {
+            if (!cardinalColValid[i]) {
+                cardinalColor[i] = firstFiniteCol;
+            }
+        }
         if (validCount > 0.0f) {
             currentDepth = sumRaw / validCount;
             currentLinear = sumLin / validCount;
             closestCardinalLin = minCardLin;
             for (int i = 0; i < 4; ++i) {
-                if (cardinalLinear[i] >= 999.0f) cardinalLinear[i] = currentLinear;
+                if (!cardinalValid[i]) cardinalLinear[i] = currentLinear;
             }
         } else {
             currentDepth = (g_DepthMode == 1u) ? 0.0f : 1.0f;
-            currentLinear = 1000.0f;
-            closestCardinalLin = 1000.0f;
+            currentLinear = asfloat(0x7fc00000u);
+            closestCardinalLin = currentLinear;
         }
     }
 
@@ -343,10 +359,11 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
 
     // Sample quarter-resolution velocity buffer (targetSize >> 1) with clamped coordinates (Item C-05)
     int2 velCoord = clamp(motionCoord >> 1, int2(0, 0), max((targetSize >> 1) - int2(1, 1), int2(0, 0)));
-    float2 velocity = g_Velocity.Load(int3(velCoord, 0)).xy;
-    velocity = clamp(velocity, float2(-0.5f, -0.5f), float2(0.5f, 0.5f));
-    bool velocityBad = isinf(velocity.x) || isnan(velocity.x) || isinf(velocity.y) || isnan(velocity.y)
-        || isinf(uv.x) || isnan(uv.x) || isinf(uv.y) || isnan(uv.y);
+    float2 rawVel = g_Velocity.Load(int3(velCoord, 0)).xy;
+    // Check finiteness BEFORE clamping so +/-Inf/NaN velocities force disocclusion instead of clamping to +/-0.5.
+    bool velFinite = !isinf(rawVel.x) && !isnan(rawVel.x) && !isinf(rawVel.y) && !isnan(rawVel.y);
+    float2 velocity = velFinite ? clamp(rawVel, float2(-0.5f, -0.5f), float2(0.5f, 0.5f)) : float2(0.0f, 0.0f);
+    bool velocityBad = !velFinite || isinf(uv.x) || isnan(uv.x) || isinf(uv.y) || isnan(uv.y);
     // Camera-only depth unprojection fallback (Section 5.4) when velocity is zeroed/unbound or fallback is active
     bool velZero = dot(velocity, velocity) < 1e-12f;
     if (g_HasCameraMatrices != 0u &&
@@ -383,9 +400,10 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
     float4 historyColor = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float previousDepth = currentDepth;
     float depthDelta = 0.0f;
+    bool forceHistoryReset = (g_CameraReserved & 16u) != 0u;
 
-    if (historyUVBad || g_FrameIndex == 0u) {
-        isDisoccluded = true; // First frame, bad velocity/UV, or sample moved outside screen space
+    if (historyUVBad || g_FrameIndex == 0u || forceHistoryReset) {
+        isDisoccluded = true; // First frame, forced cut/debug reset, bad velocity/UV, or sample moved outside screen space
     } else {
         // Exact integer texel load: matches GLSL texelFetch(u_HistoryDepth, historyCoord, 0).r without UV rounding (Item M-02)
         int2 historyCoord = clamp(int2(historyUV * g_TargetResolution), int2(0, 0), targetSize - int2(1, 1));
@@ -399,8 +417,11 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
             : (0.5f * (cardinalLinear[2] + cardinalLinear[3]));
         float deltaCoplanar = depthBad ? 10.0f : abs(coplanarLin - prevLin) / max(coplanarLin, 1e-5f);
         depthDelta = isCurrentSampleActive ? deltaAvg : min(min(deltaAvg, deltaClosest), deltaCoplanar);
-        float dynamicTolerance = g_DepthTolerance * max(1.0f, 1.0f + 0.0005f * currentLinear);
-        if (depthDelta > dynamicTolerance) {
+        bool currIsSky = (g_DepthMode == 1u) ? (currentDepth <= 1e-6f) : (currentDepth >= 1.0f - 1e-6f);
+        bool prevIsSky = (g_DepthMode == 1u) ? (previousDepth <= 1e-6f) : (previousDepth >= 1.0f - 1e-6f);
+        float linScale = (depthBad || isnan(currentLinear)) ? 1.0f : clamp(1.0f + 0.0005f * currentLinear, 1.0f, 5.0f);
+        float dynamicTolerance = g_DepthTolerance * linScale;
+        if (depthBad || currIsSky != prevIsSky || (!currIsSky && depthDelta > dynamicTolerance)) {
             isDisoccluded = true;
         } else {
             historyColor = g_HistoryColor.SampleLevel(g_LinearClampSampler, historyUV, 0.0f);
@@ -440,14 +461,17 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
             int2 nc = pixelCoord + offset;
             if (!InBounds(nc, targetSize)) continue;
             
-            float3 c;
+            float3 rawCol;
             if (isCurrentSampleActive && i == 0) {
-                c = ToClampSpace(currentColor);
+                rawCol = currentColor;
             } else if (!isCurrentSampleActive) {
-                c = ToClampSpace(cardinalColor[i]);
+                if (!cardinalColValid[i]) continue;
+                rawCol = cardinalColor[i];
             } else {
-                c = ToClampSpace(FetchColor(MapPixelToSample(nc, frameParity)));
+                rawCol = FetchColor(MapPixelToSample(nc, frameParity));
             }
+            if (any(isnan(rawCol)) || any(isinf(rawCol))) continue;
+            float3 c = ToClampSpace(rawCol);
             
             colorMin = min(colorMin, c);
             colorMax = max(colorMax, c);
@@ -520,6 +544,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
                 float accumWeight = 0.0f;
 
                 for (int i = 0; i < 4; ++i) {
+                    if (!cardinalColValid[i]) continue;
                     float3 sCol = cardinalColor[i];
                     float sLin = cardinalLinear[i];
 
@@ -564,7 +589,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         if (isCurrentSampleActive) {
             for (int i = 0; i < 4; ++i) {
                 float3 sc = finalColor;
-                if (!isDisoccluded && g_FrameIndex > 0u) {
+                if (!isDisoccluded && g_FrameIndex > 0u && !forceHistoryReset) {
                     float2 nUV = clamp(historyUV + float2(kCardinal[i]) * g_InvTargetResolution, minUV, maxUV);
                     float4 hc = g_HistoryColor.SampleLevel(g_LinearClampSampler, nUV, 0.0f);
                     if (hc.a >= 0.5f && !any(isnan(hc.rgb)) && !any(isinf(hc.rgb))) {

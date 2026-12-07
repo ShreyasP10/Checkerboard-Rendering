@@ -49,7 +49,7 @@ layout(std140, set = 0, binding = 7) uniform CBRCameraData {
     float u_SharpeningStrength;
     uint  u_EnableCameraFallback;
     uint  u_HasCameraMatrices;
-    uint  u_CameraReserved;
+    uint  u_CameraReserved;        // bit 4 (16u) = one-shot forceHistoryReset
 } cam;
 
 // =============================================================================
@@ -180,7 +180,7 @@ CbrSample MapPixelToSample(ivec2 p, uint frameParity) {
     } else {
         qx = (p.x + 1 - yBit) >> 1;
     }
-    ivec2 qMax = ivec2(pc.u_TargetResolution * 0.5) - ivec2(1);
+    ivec2 qMax = max(ivec2(pc.u_TargetResolution * 0.5) - ivec2(1), ivec2(0));
     // Item M-17: At boundary columns where unclamped qx falls outside [0, qMax.x]
     // (e.g. x = targetW - 1 on odd frames with shiftDir = -1), no hardware sample exists.
     // Mark inactive to fail-open to spatial fallback rather than clamping to duplicate neighbor.
@@ -302,10 +302,12 @@ void main() {
     float closestCardinalLin = 1e9;      // closest foreground depth (preserves alpha-to-coverage hair/moss)
 
     // The 4 cardinal neighbours of a reconstructed pixel are always natively shaded (mirrored at borders).
-    ivec2 cardinalCoord[4]  = ivec2[](ivec2(0), ivec2(0), ivec2(0), ivec2(0));
-    float cardinalDepth[4]  = float[](0.0, 0.0, 0.0, 0.0);
-    float cardinalLinear[4] = float[](1000.0, 1000.0, 1000.0, 1000.0);
-    vec3  cardinalColor[4]  = vec3[](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+    ivec2 cardinalCoord[4]    = ivec2[](ivec2(0), ivec2(0), ivec2(0), ivec2(0));
+    float cardinalDepth[4]    = float[](0.0, 0.0, 0.0, 0.0);
+    float cardinalLinear[4]   = float[](0.0, 0.0, 0.0, 0.0);
+    bool  cardinalValid[4]    = bool[](false, false, false, false);
+    bool  cardinalColValid[4] = bool[](false, false, false, false);
+    vec3  cardinalColor[4]    = vec3[](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
 
     if (isCurrentSampleActive) {
         currentColor = FetchColor(self);
@@ -323,7 +325,9 @@ void main() {
         float sumRaw = 0.0;
         float sumLin = 0.0;
         float validCount = 0.0;
-        float minCardLin = 1e9;
+        float minCardLin = 1e30;
+        vec3  firstFiniteCol = vec3(0.0);
+        bool  hasFiniteCol = false;
         for (int i = 0; i < 4; ++i) {
             ivec2 c = pixelCoord + kCardinal[i];
             if (!InBounds(c, targetSize)) {
@@ -336,9 +340,16 @@ void main() {
             CbrSample s = MapPixelToSample(c, frameParity);
             cardinalDepth[i] = FetchDepth(s);
             cardinalColor[i] = FetchColor(s);
+            bool colOk = !any(isnan(cardinalColor[i])) && !any(isinf(cardinalColor[i]));
+            cardinalColValid[i] = colOk;
+            if (colOk && !hasFiniteCol) {
+                firstFiniteCol = cardinalColor[i];
+                hasFiniteCol = true;
+            }
             float raw = cardinalDepth[i];
             float lin = LinearizeDepth(raw);
             if (!isnan(raw) && !isinf(raw) && !isnan(lin) && !isinf(lin)) {
+                cardinalValid[i] = true;
                 cardinalLinear[i] = lin;
                 sumRaw += raw;
                 sumLin += lin;
@@ -346,19 +357,24 @@ void main() {
                 minCardLin = min(minCardLin, lin);
             }
         }
+        for (int i = 0; i < 4; ++i) {
+            if (!cardinalColValid[i]) {
+                cardinalColor[i] = firstFiniteCol;
+            }
+        }
         if (validCount > 0.0) {
             currentDepth = sumRaw / validCount;
             currentLinear = sumLin / validCount;
             closestCardinalLin = minCardLin;
             for (int i = 0; i < 4; ++i) {
-                if (cardinalLinear[i] >= 999.0) {
+                if (!cardinalValid[i]) {
                     cardinalLinear[i] = currentLinear;
                 }
             }
         } else {
             currentDepth = (pc.u_DepthMode == 1u) ? 0.0 : 1.0;
-            currentLinear = 1000.0;
-            closestCardinalLin = 1000.0;
+            currentLinear = uintBitsToFloat(0x7fc00000u);
+            closestCardinalLin = currentLinear;
         }
     }
 
@@ -398,13 +414,13 @@ void main() {
     // Point-sample quarter-resolution velocity buffer (targetSize >> 1) with clamped coordinates (Item C-05)
     ivec2 velCoord = clamp(motionCoord >> 1, ivec2(0), max((targetSize >> 1) - ivec2(1), ivec2(0)));
     ivec2 velOff = velCoord - qOrigin;
-    vec2 velocity = (velOff.x >= 0 && velOff.x < 10 && velOff.y >= 0 && velOff.y < 10)
+    vec2 rawVel = (velOff.x >= 0 && velOff.x < 10 && velOff.y >= 0 && velOff.y < 10)
         ? s_qVel[uint(velOff.y * 10 + velOff.x)]
         : texelFetch(u_Velocity, velCoord, 0).xy;
-    velocity = clamp(velocity, vec2(-0.5), vec2(0.5));
-    // NaN/Inf velocity or UV must disocclude: ivec2(NaN) is UB and NaN comparisons are false.
-    bool velocityBad = isinf(velocity.x) || isnan(velocity.x) || isinf(velocity.y) || isnan(velocity.y)
-        || isinf(uv.x) || isnan(uv.x) || isinf(uv.y) || isnan(uv.y);
+    // Check finiteness BEFORE clamping so +/-Inf/NaN velocities force disocclusion instead of clamping to +/-0.5.
+    bool velFinite = !isinf(rawVel.x) && !isnan(rawVel.x) && !isinf(rawVel.y) && !isnan(rawVel.y);
+    vec2 velocity = velFinite ? clamp(rawVel, vec2(-0.5), vec2(0.5)) : vec2(0.0);
+    bool velocityBad = !velFinite || isinf(uv.x) || isnan(uv.x) || isinf(uv.y) || isnan(uv.y);
     // Camera-only depth unprojection fallback (Section 5.4) when velocity is zeroed/unbound or fallback is active
     bool velZero = dot(velocity, velocity) < 1e-12;
     if (cam.u_HasCameraMatrices != 0u &&
@@ -442,9 +458,10 @@ void main() {
     vec4 historyColor = vec4(0.0);
     float previousDepth = currentDepth;
     float depthDelta = 0.0;
+    bool forceHistoryReset = (cam.u_CameraReserved & 16u) != 0u;
 
-    if (historyUVBad || pc.u_FrameIndex == 0u) {
-        isDisoccluded = true; // First frame, bad velocity/UV, or sample moved outside screen space
+    if (historyUVBad || pc.u_FrameIndex == 0u || forceHistoryReset) {
+        isDisoccluded = true; // First frame, forced cut/debug reset, bad velocity/UV, or sample moved outside screen space
     } else {
         // Exact texel fetch: independent of the bound sampler, so depth is never blended across edges
         ivec2 historyCoord = clamp(ivec2(historyUV * pc.u_TargetResolution), ivec2(0), targetSize - ivec2(1));
@@ -458,8 +475,11 @@ void main() {
             : (0.5 * (cardinalLinear[2] + cardinalLinear[3]));
         float deltaCoplanar = depthBad ? 10.0 : abs(coplanarLin - prevLin) / max(coplanarLin, 1e-5);
         depthDelta = isCurrentSampleActive ? deltaAvg : min(min(deltaAvg, deltaClosest), deltaCoplanar);
-        float dynamicTolerance = pc.u_DepthTolerance * max(1.0, 1.0 + 0.0005 * currentLinear);
-        if (depthDelta > dynamicTolerance) {
+        bool currIsSky = (pc.u_DepthMode == 1u) ? (currentDepth <= 1e-6) : (currentDepth >= 1.0 - 1e-6);
+        bool prevIsSky = (pc.u_DepthMode == 1u) ? (previousDepth <= 1e-6) : (previousDepth >= 1.0 - 1e-6);
+        float linScale = (depthBad || isnan(currentLinear)) ? 1.0 : clamp(1.0 + 0.0005 * currentLinear, 1.0, 5.0);
+        float dynamicTolerance = pc.u_DepthTolerance * linScale;
+        if (depthBad || currIsSky != prevIsSky || (!currIsSky && depthDelta > dynamicTolerance)) {
             isDisoccluded = true;
         } else {
             historyColor = textureLod(u_HistoryColor, historyUV, 0.0);
@@ -499,14 +519,17 @@ void main() {
             ivec2 nc = pixelCoord + offset;
             if (!InBounds(nc, targetSize)) continue;
             
-            vec3 c;
+            vec3 rawCol;
             if (isCurrentSampleActive && i == 0) {
-                c = ToClampSpace(currentColor);
+                rawCol = currentColor;
             } else if (!isCurrentSampleActive) {
-                c = ToClampSpace(cardinalColor[i]);
+                if (!cardinalColValid[i]) continue;
+                rawCol = cardinalColor[i];
             } else {
-                c = ToClampSpace(FetchColor(MapPixelToSample(nc, frameParity)));
+                rawCol = FetchColor(MapPixelToSample(nc, frameParity));
             }
+            if (any(isnan(rawCol)) || any(isinf(rawCol))) continue;
+            vec3 c = ToClampSpace(rawCol);
             
             colorMin = min(colorMin, c);
             colorMax = max(colorMax, c);
@@ -584,6 +607,7 @@ void main() {
                 float accumWeight = 0.0;
 
                 for (int i = 0; i < 4; ++i) {
+                    if (!cardinalColValid[i]) continue;
                     vec3 sCol = cardinalColor[i];
                     float sLin = cardinalLinear[i];
 
@@ -628,7 +652,7 @@ void main() {
         if (isCurrentSampleActive) {
             for (int i = 0; i < 4; ++i) {
                 vec3 sc = finalColor;
-                if (!isDisoccluded && pc.u_FrameIndex > 0u) {
+                if (!isDisoccluded && pc.u_FrameIndex > 0u && !forceHistoryReset) {
                     vec2 nUV = clamp(historyUV + vec2(kCardinal[i]) * pc.u_InvTargetResolution, minUV, maxUV);
                     vec4 hc = textureLod(u_HistoryColor, nUV, 0.0);
                     if (hc.a >= 0.5 && !any(isnan(hc.rgb)) && !any(isinf(hc.rgb))) {

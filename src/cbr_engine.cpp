@@ -380,11 +380,15 @@ void CBREngine::OnScenePassEnd(void* cmdBufferOrContext) {
 }
 
 void CBREngine::OnPrePresent(void* queueOrSwapchain, const void* /*presentInfo*/) {
-    if (!m_enabled.load()) return;
-
     // Only the main output may handle presentation callbacks
     void* mainTarget = m_mainPresentTarget.load();
     if (mainTarget != nullptr && queueOrSwapchain != mainTarget) return;
+
+    // Keep hotkeys responsive even when CBR is disabled / bypassed so users can toggle OSD or debug views
+    if (!m_enabled.load()) {
+        UIOverlay::Get().CheckHotkeys();
+        return;
+    }
 
     // Render ImGui overlay if toggled on (Present is the correct timing for overlay drawing)
     UIOverlay::Get().Render();

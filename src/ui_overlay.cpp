@@ -74,13 +74,15 @@ UIOverlay& UIOverlay::Get() {
 }
 
 void UIOverlay::Initialize() {
-    m_initialized.store(true, std::memory_order_release);
     const bool show = ConfigManager::Get().GetConfig().showOverlay;
     m_visible.store(show, std::memory_order_release);
     m_lastHotkeyDown.store(false, std::memory_order_relaxed);
+    m_lastInsertHotkeyDown.store(false, std::memory_order_relaxed);
+    m_lastDebugHotkeyDown.store(false, std::memory_order_relaxed);
     if (m_hudCallback.load(std::memory_order_acquire) == nullptr) {
         RegisterHudRenderCallback(&DefaultTelemetryHudCallback);
     }
+    m_initialized.store(true, std::memory_order_release);
     CBR_LOG_INFO("UIOverlay initialized (Visible: %s)", show ? "true" : "false");
 }
 
@@ -108,29 +110,36 @@ void UIOverlay::CheckHotkeys() {
     // toggling while the user types in another app and to reduce AV/anti-cheat
     // heuristics around global GetAsyncKeyState polling.
     HWND fg = GetForegroundWindow();
-    if (fg) {
-        DWORD fgPid = 0;
-        GetWindowThreadProcessId(fg, &fgPid);
-        if (fgPid != GetCurrentProcessId()) return;
-    }
-    // Non-intrusive async key state polling for F11 and Insert
+    if (!fg) return;
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    if (fgPid != GetCurrentProcessId()) return;
+
+    // Non-intrusive async key state polling for F11 and Insert (independent edge trackers)
     const bool f11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
     const bool insertDown = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
-    const bool isDown = f11Down || insertDown;
 
-    const bool wasDown = m_lastHotkeyDown.load(std::memory_order_relaxed);
-    if (isDown && !wasDown) {
+    const bool wasF11Down = m_lastHotkeyDown.load(std::memory_order_relaxed);
+    const bool wasInsertDown = m_lastInsertHotkeyDown.load(std::memory_order_relaxed);
+    if ((f11Down && !wasF11Down) || (insertDown && !wasInsertDown)) {
         ToggleVisibility();
         CBR_LOG_INFO("UIOverlay hotkey pressed. Visibility is now %s", IsVisible() ? "ON" : "OFF");
     }
-    m_lastHotkeyDown.store(isDown, std::memory_order_relaxed);
+    m_lastHotkeyDown.store(f11Down, std::memory_order_relaxed);
+    m_lastInsertHotkeyDown.store(insertDown, std::memory_order_relaxed);
 
     // Cycle DebugView (0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 0) on F9 keypress
     const bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
     const bool wasF9Down = m_lastDebugHotkeyDown.load(std::memory_order_relaxed);
     if (f9Down && !wasF9Down) {
-        const uint32_t nextMode = (ConfigManager::Get().GetConfig().debugView + 1u) % 8u;
-        SetDebugView(static_cast<DebugViewMode>(nextMode));
+        uint32_t nextMode = 0u;
+        ConfigManager::Get().Modify([&nextMode](CBRConfig& c) {
+            nextMode = (c.debugView + 1u) % 8u;
+            c.debugView = nextMode;
+        });
+        if (nextMode == 0u) {
+            RenderTargetManager::Get().ResetHistory();
+        }
         static constexpr const char* kModeNames[8] = {
             "Normal", "CheckerboardMask", "DisocclusionHeatmap",
             "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr", "SampleDiff"
@@ -195,6 +204,9 @@ void UIOverlay::SetDebugView(DebugViewMode mode) {
     ConfigManager::Get().Modify([mode](CBRConfig& c) {
         c.debugView = static_cast<uint32_t>(mode);
     });
+    if (mode == DebugViewMode::Normal) {
+        RenderTargetManager::Get().ResetHistory();
+    }
 }
 
 void UIOverlay::SetColorSpace(ColorSpace colorSpace) {

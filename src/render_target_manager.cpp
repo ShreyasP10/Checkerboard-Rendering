@@ -58,6 +58,7 @@ constexpr uint32_t kVkImageUsageDepthStencilAttachmentBit = 0x00000020;
 
 constexpr uint32_t kVkImageAspectColorBit                 = 0x00000001;
 constexpr uint32_t kVkImageAspectDepthBit                 = 0x00000002;
+constexpr uint32_t kVkImageAspectStencilBit               = 0x00000004;
 
 constexpr uint32_t kVkMemoryPropertyDeviceLocalBit        = 0x00000001;
 
@@ -479,9 +480,12 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
         }
 
         // Support true depth aspect mask if a native depth format is requested
+        uint32_t barrierAspectMask = aspectMask;
         if (format == kVkFormatD16Unorm || format == kVkFormatD32Sfloat ||
-            format == kVkFormatD24UnormS8Uint || format == kVkFormatD32SfloatS8Uint) {
+            format == kVkFormatD16UnormS8Uint || format == kVkFormatD24UnormS8Uint ||
+            format == kVkFormatD32SfloatS8Uint) {
             aspectMask = kVkImageAspectDepthBit;
+            barrierAspectMask = GetBarrierDepthAspect(format, kVkImageAspectDepthBit);
         }
 
         MinimalVkImageViewCreateInfo viewInfo{};
@@ -511,6 +515,7 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
         out.height = height;
         out.format = format;
         out.aspectMask = aspectMask;
+        out.barrierAspectMask = barrierAspectMask;
         out.currentLayout = kVkImageLayoutUndefined;
         return true;
     };
@@ -1036,8 +1041,8 @@ bool RenderTargetManager::IsQuarterPassCandidate(uint32_t width, uint32_t height
 }
 
 bool RenderTargetManager::IsVulkanDepthFormat(int32_t format) {
-    // VK_FORMAT_D16_UNORM (124) .. VK_FORMAT_D32_SFLOAT_S8_UINT (130)
-    return format >= 124 && format <= 130;
+    // VK_FORMAT_D16_UNORM (124)..X8_D24 (125)..D32 (126), D16_S8 (128)..D32_S8 (130); exclude 127 = S8_UINT (stencil-only)
+    return (format >= 124 && format <= 126) || (format >= 128 && format <= 130);
 }
 
 bool RenderTargetManager::IsDepthCopyFormatCompatible(uint32_t srcFormat, uint32_t dstFormat) {
