@@ -24,6 +24,7 @@ struct VulkanTextureResource {
     uint32_t width{ 0 };
     uint32_t height{ 0 };
     uint32_t format{ 0 };
+    uint32_t samples{ 1 };
     uint32_t aspectMask{ 1 };     // VK_IMAGE_ASPECT_COLOR_BIT (used for VkImageView & vkCmdCopyImage)
     uint32_t barrierAspectMask{ 1 }; // Combined DEPTH|STENCIL for VkImageMemoryBarrier on D24_S8/D32_S8
     uint32_t currentLayout{ 0 };  // Tracked VkImageLayout (0 = VK_IMAGE_LAYOUT_UNDEFINED)

@@ -48,6 +48,7 @@ constexpr uint32_t kVkSharingModeExclusive                = 0;
 constexpr uint32_t kVkImageLayoutUndefined                = 0;
 constexpr uint32_t kVkSampleCount1Bit                     = 0x00000001;
 constexpr uint32_t kVkSampleCount2Bit                     = 0x00000002;
+constexpr uint32_t kVkSampleCount4Bit                     = 0x00000004;
 
 constexpr uint32_t kVkImageUsageTransferSrcBit            = 0x00000001;
 constexpr uint32_t kVkImageUsageTransferDstBit            = 0x00000002;
@@ -168,6 +169,19 @@ struct MinimalVkPhysicalDeviceMemoryProperties {
     uint32_t            memoryHeapCount;
     MinimalVkMemoryHeap memoryHeaps[16];
 };
+
+struct MinimalVkImageFormatProperties {
+    MinimalVkExtent3D maxExtent;
+    uint32_t          maxMipLevels;
+    uint32_t          maxArrayLayers;
+    uint32_t          sampleCounts;
+    uint64_t          maxResourceSize;
+};
+static_assert(sizeof(MinimalVkImageFormatProperties) == 32, "VkImageFormatProperties size mismatch");
+
+typedef int (*PFN_vkGetPhysicalDeviceImageFormatProperties)(
+    void* physicalDevice, uint32_t format, uint32_t type, uint32_t tiling,
+    uint32_t usage, uint32_t flags, MinimalVkImageFormatProperties* pImageFormatProperties);
 
 typedef void* (*PFN_vkGetDeviceProcAddr)(void* device, const char* pName);
 typedef int   (*PFN_vkCreateImage)(void* device, const MinimalVkImageCreateInfo* pCreateInfo, const void* pAllocator, void** pImage);
@@ -514,6 +528,7 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
         out.width = width;
         out.height = height;
         out.format = format;
+        out.samples = samples;
         out.aspectMask = aspectMask;
         out.barrierAspectMask = barrierAspectMask;
         out.currentLayout = kVkImageLayoutUndefined;
@@ -532,8 +547,30 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
 
     // 1. Create Quarter-Res 2x MSAA / 1x ASO Color, Depth, and Velocity targets
     // Binding 0 & 1 in cbr_reconstruct.comp sample these as sampler2DMS (2x MSAA) or sampler2D (1x ASO)
-    const uint32_t quarterSampleBit = (dims.msaaSamples == 1u) ? kVkSampleCount1Bit : kVkSampleCount2Bit;
+    uint32_t quarterSampleBit = (dims.msaaSamples == 1u) ? kVkSampleCount1Bit : kVkSampleCount2Bit;
     const uint32_t depthFormat = m_preferredVulkanDepthFormat.load(std::memory_order_acquire);
+    if (quarterSampleBit == kVkSampleCount2Bit && vkPhysicalDevice) {
+        auto pfnGetImgFmtProps = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+            GetVulkanLoaderSymbol(vulkanModule, "vkGetPhysicalDeviceImageFormatProperties"));
+        if (pfnGetImgFmtProps) {
+            MinimalVkImageFormatProperties qColorFmtProps{};
+            MinimalVkImageFormatProperties qDepthFmtProps{};
+            const bool qColorOk = (pfnGetImgFmtProps(vkPhysicalDevice, kVkFormatR16G16B16A16Sfloat,
+                                                      kVkImageType2D, kVkImageTilingOptimal,
+                                                      msaaInputUsage, 0u, &qColorFmtProps) == 0);
+            const bool qDepthOk = (pfnGetImgFmtProps(vkPhysicalDevice, depthFormat,
+                                                      kVkImageType2D, kVkImageTilingOptimal,
+                                                      msaaDepthUsage, 0u, &qDepthFmtProps) == 0);
+            if (qColorOk && qDepthOk) {
+                const uint32_t sharedSamples = qColorFmtProps.sampleCounts & qDepthFmtProps.sampleCounts;
+                if ((sharedSamples & kVkSampleCount2Bit) == 0u &&
+                    (sharedSamples & kVkSampleCount4Bit) != 0u) {
+                    CBR_LOG_WARN("Physical device lacks VK_SAMPLE_COUNT_2_BIT for quarter targets; falling back to 4x MSAA (VUID-VkImageCreateInfo-samples-02258).");
+                    quarterSampleBit = kVkSampleCount4Bit;
+                }
+            }
+        }
+    }
     if (!createTexture(dims.quarterWidth, dims.quarterHeight, kVkFormatR16G16B16A16Sfloat,
                        msaaInputUsage, kVkImageAspectColorBit, m_vkResources.quarterColor, quarterSampleBit)) {
         CBR_LOG_ERROR("Failed to allocate device-local QuarterColor buffer (%ux samples)", dims.msaaSamples);
@@ -577,22 +614,17 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
     // history targets (Item M-06), saving ~95 MiB of device-local VRAM at 4K.
     m_vkResources.outputColor = {};
     m_vkResources.outputDepth = {};
-    if (dims.msaaSamples == 1u || dims.fullWidth >= 640u) {
-        if (!createTexture(dims.quarterWidth, dims.quarterHeight, kVkFormatR16G16B16A16Sfloat,
-                           colorUsage, kVkImageAspectColorBit, m_vkResources.swapchainGuide)) {
-            CBR_LOG_ERROR("Failed to allocate device-local SwapchainGuide buffer");
-            DestroyVulkanResources();
-            return false;
-        }
-        if (!createTexture(dims.fullWidth, dims.fullHeight, kVkFormatR16G16B16A16Sfloat,
-                           colorUsage, kVkImageAspectColorBit, m_vkResources.presentOut)) {
-            CBR_LOG_ERROR("Failed to allocate device-local PresentOut buffer");
-            DestroyVulkanResources();
-            return false;
-        }
-    } else {
-        m_vkResources.swapchainGuide = {};
-        m_vkResources.presentOut = {};
+    if (!createTexture(dims.quarterWidth, dims.quarterHeight, kVkFormatR16G16B16A16Sfloat,
+                       colorUsage, kVkImageAspectColorBit, m_vkResources.swapchainGuide)) {
+        CBR_LOG_ERROR("Failed to allocate device-local SwapchainGuide buffer");
+        DestroyVulkanResources();
+        return false;
+    }
+    if (!createTexture(dims.fullWidth, dims.fullHeight, kVkFormatR16G16B16A16Sfloat,
+                       colorUsage, kVkImageAspectColorBit, m_vkResources.presentOut)) {
+        CBR_LOG_ERROR("Failed to allocate device-local PresentOut buffer");
+        DestroyVulkanResources();
+        return false;
     }
 
     // 5. Create Linear & Point Samplers (Clamp-to-Edge)

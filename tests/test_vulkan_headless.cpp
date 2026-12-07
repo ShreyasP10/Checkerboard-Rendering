@@ -823,10 +823,11 @@ int main() {
     allocBufInfo.commandBufferCount = 1;
     pfnAllocCmdBufs(device, &allocBufInfo, &cmdBuf);
 
-    // 2x MSAA RenderPass to populate quarterColor & quarterDepth without TRANSFER MSAA restrictions
+    // MSAA RenderPass to populate quarterColor & quarterDepth without TRANSFER MSAA restrictions
+    // Uses exact sample count resolved by CreateVulkanResources (2x on GPU, 4x fallback on Lavapipe)
     VkAttachmentDescriptionMin rpAtts[2]{};
     rpAtts[0].format = kVkFormatR16G16B16A16Sfloat;
-    rpAtts[0].samples = kVkSampleCount2Bit;
+    rpAtts[0].samples = (res.quarterColor.samples != 0u) ? res.quarterColor.samples : kVkSampleCount2Bit;
     rpAtts[0].loadOp = kVkAttachmentLoadOpClear;
     rpAtts[0].storeOp = kVkAttachmentStoreOpStore;
     rpAtts[0].stencilLoadOp = kVkAttachmentLoadOpDontCare;
@@ -835,7 +836,7 @@ int main() {
     rpAtts[0].finalLayout = kVkImageLayoutShaderReadOnlyOptimal;
 
     rpAtts[1].format = kVkFormatD32Sfloat;
-    rpAtts[1].samples = kVkSampleCount2Bit;
+    rpAtts[1].samples = (res.quarterDepth.samples != 0u) ? res.quarterDepth.samples : kVkSampleCount2Bit;
     rpAtts[1].loadOp = kVkAttachmentLoadOpClear;
     rpAtts[1].storeOp = kVkAttachmentStoreOpStore;
     rpAtts[1].stencilLoadOp = kVkAttachmentLoadOpDontCare;
@@ -1076,6 +1077,12 @@ int main() {
     }
 
     // Subtest 2x Stage 1 + Stage 2 (cbr_guided_present.spv with hasCbrHistory = true / bit 8u)
+    if (!failed && std::filesystem::exists(spvDir / "cbr_guided_present.spv")) {
+        if (!res.presentOut.image) {
+            std::cerr << "[FAIL] 2x Stage 2 presentOut image is VK_NULL_HANDLE.\n";
+            failed = true;
+        }
+    }
     if (!failed && std::filesystem::exists(spvDir / "cbr_guided_present.spv")) {
         const uint32_t justWritten2x = rtm.GetCurrentHistoryIndex() & 1u;
         pfnResetCmdBuf(cmdBuf, 0);
