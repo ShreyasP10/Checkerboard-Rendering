@@ -232,12 +232,12 @@ static void RunVulkanTests() {
     s_customHudRendered = false;
     ui.SetVisible(true);
     e.SetEnabled(false);
-    e.OnPrePresent(&g_a); // secondary target ignored cleanly
+    e.OnPrePresent(&g_a, nullptr); // secondary target ignored cleanly
     CHECK(!s_customHudRendered);
-    e.OnPrePresent(&g_b); // main target calls CheckHotkeys() and skips Render() while bypassed
+    e.OnPrePresent(&g_b, nullptr); // main target calls CheckHotkeys() and skips Render() while bypassed
     CHECK(!s_customHudRendered);
     e.SetEnabled(true);
-    e.OnPrePresent(&g_b); // re-enabled main target runs full Render()
+    e.OnPrePresent(&g_b, nullptr); // re-enabled main target runs full Render()
     CHECK(s_customHudRendered);
     ui.SetVisible(false);
 }
