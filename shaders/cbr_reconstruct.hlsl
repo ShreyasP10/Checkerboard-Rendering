@@ -630,6 +630,22 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         finalColor = isCurrentSampleActive ? currentColor : (
             cardinalColor[0] + cardinalColor[1] + cardinalColor[2] + cardinalColor[3]
         ) * 0.25f;
+    } else if (g_DebugView == 7u) {
+        // Mode 7: 2x MSAA Sub-Pixel Sample Difference Map
+        int2 qMax = max(int2(g_TargetResolution * 0.5f) - int2(1, 1), int2(0, 0));
+        int2 qCoord = clamp(pixelCoord >> 1, int2(0, 0), qMax);
+        CbrSample dbg0; dbg0.isActive = true; dbg0.quarter = qCoord; dbg0.sampleIdx = 0;
+        CbrSample dbg1; dbg1.isActive = true; dbg1.quarter = qCoord; dbg1.sampleIdx = 1;
+        float3 s0 = FetchColor(dbg0);
+        float3 s1 = FetchColor(dbg1);
+        float d0 = FetchDepth(dbg0);
+        float d1 = FetchDepth(dbg1);
+        float cDiff = (any(isnan(s0)) || any(isnan(s1)) || any(isinf(s0)) || any(isinf(s1)))
+            ? 0.0f : clamp(length(abs(s0 - s1)) * 8.0f, 0.0f, 1.0f);
+        float dDiff = (isnan(d0) || isnan(d1) || isinf(d0) || isinf(d1))
+            ? 0.0f : clamp(abs(d0 - d1) * 500.0f, 0.0f, 1.0f);
+        float blueFloor = (cDiff < 0.02f && dDiff < 0.02f) ? 0.08f : 0.0f;
+        finalColor = float3(dDiff, cDiff, blueFloor);
     }
 
     // Final defensive NaN/Inf sanitization before UAV store

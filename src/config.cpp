@@ -346,7 +346,7 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                     warnings.emplace_back("Invalid SamplingStrategy '" + val + "'; keeping previous.");
                 }
             } else if (key == "DebugView") {
-                parsed.debugView = parseClampedUInt(key, val, parsed.debugView, 0, 6);
+                parsed.debugView = parseClampedUInt(key, val, parsed.debugView, 0, 7);
             } else if (key == "ShowOverlay") {
                 parsed.showOverlay = ParseBool(val, parsed.showOverlay);
             } else if (key == "LogToFile") {

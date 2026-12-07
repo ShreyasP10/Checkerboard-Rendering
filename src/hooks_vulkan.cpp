@@ -94,6 +94,8 @@ typedef int   (*PFN_vkEnumeratePhysicalDevices)(void* instance, uint32_t* pPhysi
 typedef void  (*PFN_vkGetPhysicalDeviceProperties)(void* physicalDevice, void* pProperties);
 typedef void  (*PFN_vkGetPhysicalDeviceMemoryProperties)(void* physicalDevice, void* pMemoryProperties);
 typedef void  (*PFN_vkCmdResolveImage)(void* commandBuffer, void* srcImage, uint32_t srcImageLayout, void* dstImage, uint32_t dstImageLayout, uint32_t regionCount, const void* pRegions);
+typedef int   (*PFN_vkBeginCommandBuffer)(void* commandBuffer, const void* pBeginInfo);
+typedef void  (*PFN_vkCmdExecuteCommands)(void* commandBuffer, uint32_t commandBufferCount, void* const* pCommandBuffers);
 typedef void  (*PFN_vkCmdBeginRendering)(void* commandBuffer, const void* pRenderingInfo);
 typedef void  (*PFN_vkCmdEndRendering)(void* commandBuffer);
 typedef void  (*PFN_vkCmdDispatch)(void* commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ);
@@ -150,11 +152,21 @@ PFN_vkEnumeratePhysicalDevices              g_Original_vkEnumeratePhysicalDevice
 PFN_vkGetPhysicalDeviceProperties           g_Original_vkGetPhysicalDeviceProperties = nullptr;
 PFN_vkGetPhysicalDeviceMemoryProperties     g_Original_vkGetPhysicalDeviceMemoryProperties = nullptr;
 PFN_vkCmdResolveImage                       g_Original_vkCmdResolveImage = nullptr;
+PFN_vkBeginCommandBuffer                    g_Original_vkBeginCommandBuffer = nullptr;
+PFN_vkCmdExecuteCommands                    g_Original_vkCmdExecuteCommands = nullptr;
 PFN_vkCmdDispatch                           g_Original_vkCmdDispatch = nullptr;
 PFN_vkCmdBlitImage                          g_Original_vkCmdBlitImage = nullptr;
 static std::atomic<void*>                   g_pendingResolveColorImage{ nullptr };
 static std::atomic<bool>                    g_sampleRateShadingActive{ false };
 static std::atomic<bool>                    g_extSampleLocationsActive{ false };
+static std::atomic<uint32_t>                g_samplerTotalCount{ 0 };
+static std::atomic<uint32_t>                g_samplerBiasAppliedCount{ 0 };
+static std::atomic<uint32_t>                g_pso2xTotalCount{ 0 };
+static std::atomic<uint32_t>                g_pso2xShadedCount{ 0 };
+static std::atomic<uint32_t>                g_pso2xExcludedCount{ 0 };
+static std::atomic<uint32_t>                g_pso2xStaticViewportCount{ 0 };
+static std::atomic<uint32_t>                g_secondaryCmdBeginCount{ 0 };
+static std::atomic<uint32_t>                g_executeCommandsCount{ 0 };
 
 std::mutex         g_vkHookMutex;
 std::mutex         g_vkProcResolveMutex;
@@ -193,6 +205,8 @@ void  Hooked_vkCmdBeginRendering(void* commandBuffer, const void* pRenderingInfo
 void  Hooked_vkCmdEndRendering(void* commandBuffer);
 void  Hooked_vkCmdBeginRenderingKHR(void* commandBuffer, const void* pRenderingInfo);
 void  Hooked_vkCmdEndRenderingKHR(void* commandBuffer);
+int   Hooked_vkBeginCommandBuffer(void* commandBuffer, const void* pBeginInfo);
+void  Hooked_vkCmdExecuteCommands(void* commandBuffer, uint32_t commandBufferCount, void* const* pCommandBuffers);
 void  Hooked_vkCmdDraw(void* commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
 void  Hooked_vkCmdDrawIndexed(void* commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance);
 void  Hooked_vkCmdDrawIndirect(void* commandBuffer, void* buffer, uint64_t offset, uint32_t drawCount, uint32_t stride);
@@ -411,6 +425,32 @@ struct MinimalVkPipelineColorBlendStateCreateInfo {
     float       blendConstants[4];
 };
 
+struct MinimalVkPipelineDynamicStateCreateInfo {
+    uint32_t        sType; // 27
+    const void*     pNext;
+    uint32_t        flags;
+    uint32_t        dynamicStateCount;
+    const uint32_t* pDynamicStates;
+};
+
+struct MinimalVkCommandBufferInheritanceInfo {
+    uint32_t    sType; // 41
+    const void* pNext;
+    void*       renderPass;
+    uint32_t    subpass;
+    void*       framebuffer;
+    uint32_t    occlusionQueryEnable;
+    uint32_t    queryFlags;
+    uint32_t    pipelineStatistics;
+};
+
+struct MinimalVkCommandBufferBeginInfo {
+    uint32_t                                     sType; // 42
+    const void*                                  pNext;
+    uint32_t                                     flags;
+    const MinimalVkCommandBufferInheritanceInfo* pInheritanceInfo;
+};
+
 #if defined(_WIN64) || defined(__x86_64__) || defined(_M_X64)
 static_assert(sizeof(MinimalVkPipelineMultisampleStateCreateInfo) == 48, "VkPipelineMultisampleStateCreateInfo ABI size mismatch");
 static_assert(sizeof(MinimalVkPhysicalDeviceFeatures2) == 240, "VkPhysicalDeviceFeatures2 ABI size mismatch");
@@ -419,11 +459,17 @@ static_assert(sizeof(MinimalVkGraphicsPipelineCreateInfo) == 144, "VkGraphicsPip
 static_assert(sizeof(MinimalVkStencilOpState) == 28, "VkStencilOpState ABI size mismatch");
 static_assert(sizeof(MinimalVkPipelineDepthStencilStateCreateInfo) == 104, "VkPipelineDepthStencilStateCreateInfo ABI size mismatch");
 static_assert(sizeof(MinimalVkPipelineColorBlendStateCreateInfo) == 56, "VkPipelineColorBlendStateCreateInfo ABI size mismatch");
+static_assert(sizeof(MinimalVkPipelineDynamicStateCreateInfo) == 32, "VkPipelineDynamicStateCreateInfo ABI size mismatch");
+static_assert(sizeof(MinimalVkCommandBufferInheritanceInfo) == 56, "VkCommandBufferInheritanceInfo ABI size mismatch");
+static_assert(sizeof(MinimalVkCommandBufferBeginInfo) == 32, "VkCommandBufferBeginInfo ABI size mismatch");
 static_assert(offsetof(MinimalVkGraphicsPipelineCreateInfo, pMultisampleState) == 72, "ABI drift: pMultisampleState");
 static_assert(offsetof(MinimalVkGraphicsPipelineCreateInfo, pDepthStencilState) == 80, "ABI drift: pDepthStencilState");
 static_assert(offsetof(MinimalVkGraphicsPipelineCreateInfo, pColorBlendState) == 88, "ABI drift: pColorBlendState");
+static_assert(offsetof(MinimalVkGraphicsPipelineCreateInfo, pDynamicState) == 96, "ABI drift: pDynamicState");
 static_assert(offsetof(MinimalVkPipelineDepthStencilStateCreateInfo, depthWriteEnable) == 24, "ABI drift: depthWriteEnable");
 static_assert(offsetof(MinimalVkPipelineColorBlendStateCreateInfo, attachmentCount) == 28, "ABI drift: attachmentCount");
+static_assert(offsetof(MinimalVkPipelineDynamicStateCreateInfo, pDynamicStates) == 24, "ABI drift: pDynamicStates");
+static_assert(offsetof(MinimalVkCommandBufferBeginInfo, pInheritanceInfo) == 24, "ABI drift: pInheritanceInfo");
 #endif
 
 struct MinimalVkSamplerCreateInfo {
@@ -849,6 +895,9 @@ struct ResolvedSceneAttachments {
     bool                rpTracked{ false };
     bool                rpCandidateGeometryPass{ true };
     bool                rpRegistryNonEmpty{ false };
+    bool                rpHasHdrColor{ false };
+    bool                rpHasDepth{ false };
+    bool                rpHasMsaa2x{ false };
     uint32_t            rpColorCount{ 0 };
     uint32_t            rpMaxDrawsSeen{ 0 };
     bool                rpSeenIndirectCount{ false };
@@ -892,6 +941,9 @@ inline ResolvedSceneAttachments ResolveAttachmentViews(const std::vector<void*>&
                 rpPtr = &rpit->second;
                 resolved.rpTracked = true;
                 resolved.rpCandidateGeometryPass = rpPtr->isCandidateGeometryPass;
+                resolved.rpHasHdrColor = rpPtr->hasHdrColor;
+                resolved.rpHasDepth = rpPtr->hasDepth;
+                resolved.rpHasMsaa2x = rpPtr->hasMsaa2x;
                 resolved.rpColorCount = rpPtr->colorCount;
                 resolved.rpMaxDrawsSeen = rpPtr->maxDrawsSeen;
                 resolved.rpSeenIndirectCount = rpPtr->seenIndirectCount;
@@ -1045,6 +1097,8 @@ struct PassSlot {
     std::atomic<bool>     nativeQuarterPass{ false };
     std::atomic<bool>     nativeQuarterJitterCandidate{ false };
     std::atomic<bool>     nativeQuarterShifted{ false };
+    std::atomic<bool>     isSecondaryCmdBuffer{ false };
+    std::atomic<uint32_t> lastFrame{ 0 };
     std::atomic<bool>     isCandidateActive{ false }; // Per-command-buffer candidate flag (H-03)
     std::atomic<bool>     hasSavedViewport{ false }; // pendingFullViewport deferred rewrite for candidate pass (P-03)
     std::atomic<bool>     hasSavedScissor{ false };
@@ -1053,7 +1107,7 @@ struct PassSlot {
     MinimalVkRect2D       savedScissor{};
 };
 
-constexpr size_t kMaxTrackedPassSlots = 256;
+constexpr size_t kMaxTrackedPassSlots = 1024;
 static PassSlot g_passSlots[kMaxTrackedPassSlots];
 static std::atomic<void*> g_verifiedSceneRenderPass{ nullptr };
 static std::atomic<bool>  g_loggedFirstScenePassSuccess{ false };
@@ -1083,41 +1137,55 @@ std::atomic<bool>         g_diagDispatchExhausted{ false };
 
 constexpr uint32_t kMaxDiagFrameLines = 160;
 constexpr uint32_t kNoCaptureFrame = 0xFFFFFFFFu;
-std::atomic<uint32_t>     g_diagF1TargetFrame{ kNoCaptureFrame };
-std::atomic<uint32_t>     g_diagF1LineCount{ 0 };
-std::atomic<bool>         g_diagF1Done{ false };
 
-inline void ResetDiagF1Capture() {
-    g_diagF1TargetFrame.store(kNoCaptureFrame, std::memory_order_release);
-    g_diagF1LineCount.store(0u, std::memory_order_release);
-    g_diagF1Done.store(false, std::memory_order_release);
-}
+struct DiagFrameCapture {
+    std::atomic<uint32_t> targetFrame{ kNoCaptureFrame };
+    std::atomic<uint32_t> lineCount{ 0 };
+    std::atomic<bool>     done{ false };
+
+    void Reset() {
+        targetFrame.store(kNoCaptureFrame, std::memory_order_release);
+        lineCount.store(0u, std::memory_order_release);
+        done.store(false, std::memory_order_release);
+    }
+
+    bool TryReserveLine(uint32_t curFrame, const char* tag, uint32_t& outSeq) {
+        if (done.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        const uint32_t target = targetFrame.load(std::memory_order_acquire);
+        if (target == kNoCaptureFrame || curFrame < target) {
+            return false;
+        }
+        if (curFrame > target) {
+            if (!done.exchange(true, std::memory_order_acq_rel)) {
+                const uint32_t rawCaptured = lineCount.load(std::memory_order_relaxed);
+                const uint32_t captured = (rawCaptured < kMaxDiagFrameLines) ? rawCaptured : kMaxDiagFrameLines;
+                CBR_LOG_INFO("[%s] Frame %u capture complete (%u lines).", tag, target, captured);
+            }
+            return false;
+        }
+        const uint32_t seq = lineCount.fetch_add(1u, std::memory_order_relaxed);
+        if (seq >= kMaxDiagFrameLines) {
+            if (!done.exchange(true, std::memory_order_acq_rel)) {
+                CBR_LOG_INFO("[%s] Frame %u capture reached cap (%u lines).", tag, target, kMaxDiagFrameLines);
+            }
+            return false;
+        }
+        outSeq = seq + 1u;
+        return true;
+    }
+};
+
+DiagFrameCapture g_diagF1Cap;
+DiagFrameCapture g_diag2xCap;
 
 inline bool TryReserveDiagF1Line(uint32_t curFrame, uint32_t& outSeq) {
-    if (g_diagF1Done.load(std::memory_order_relaxed)) {
-        return false;
-    }
-    const uint32_t target = g_diagF1TargetFrame.load(std::memory_order_acquire);
-    if (target == kNoCaptureFrame || curFrame < target) {
-        return false;
-    }
-    if (curFrame > target) {
-        if (!g_diagF1Done.exchange(true, std::memory_order_acq_rel)) {
-            const uint32_t rawCaptured = g_diagF1LineCount.load(std::memory_order_relaxed);
-            const uint32_t captured = (rawCaptured < kMaxDiagFrameLines) ? rawCaptured : kMaxDiagFrameLines;
-            CBR_LOG_INFO("[DIAG-F1] Frame %u capture complete (%u lines).", target, captured);
-        }
-        return false;
-    }
-    const uint32_t seq = g_diagF1LineCount.fetch_add(1u, std::memory_order_relaxed);
-    if (seq >= kMaxDiagFrameLines) {
-        if (!g_diagF1Done.exchange(true, std::memory_order_acq_rel)) {
-            CBR_LOG_INFO("[DIAG-F1] Frame %u capture reached cap (%u lines).", target, kMaxDiagFrameLines);
-        }
-        return false;
-    }
-    outSeq = seq + 1u;
-    return true;
+    return g_diagF1Cap.TryReserveLine(curFrame, "DIAG-F1", outSeq);
+}
+
+inline bool TryReserveDiag2xLine(uint32_t curFrame, uint32_t& outSeq) {
+    return g_diag2xCap.TryReserveLine(curFrame, "DIAG-2X", outSeq);
 }
 
 inline void ResetDiagnosticsTrackers() {
@@ -1131,7 +1199,16 @@ inline void ResetDiagnosticsTrackers() {
         g_diagDispatchCount = 0;
         g_diagDispatchExhausted.store(false, std::memory_order_release);
     }
-    ResetDiagF1Capture();
+    g_diagF1Cap.Reset();
+    g_diag2xCap.Reset();
+    g_samplerTotalCount.store(0u, std::memory_order_relaxed);
+    g_samplerBiasAppliedCount.store(0u, std::memory_order_relaxed);
+    g_pso2xTotalCount.store(0u, std::memory_order_relaxed);
+    g_pso2xShadedCount.store(0u, std::memory_order_relaxed);
+    g_pso2xExcludedCount.store(0u, std::memory_order_relaxed);
+    g_pso2xStaticViewportCount.store(0u, std::memory_order_relaxed);
+    g_secondaryCmdBeginCount.store(0u, std::memory_order_relaxed);
+    g_executeCommandsCount.store(0u, std::memory_order_relaxed);
     ResetNativeQuarterFrameState();
 }
 
@@ -1143,6 +1220,8 @@ inline void ResetAllPassSlots() {
         g_passSlots[i].nativeQuarterPass.store(false, std::memory_order_relaxed);
         g_passSlots[i].nativeQuarterJitterCandidate.store(false, std::memory_order_relaxed);
         g_passSlots[i].nativeQuarterShifted.store(false, std::memory_order_relaxed);
+        g_passSlots[i].isSecondaryCmdBuffer.store(false, std::memory_order_relaxed);
+        g_passSlots[i].lastFrame.store(0u, std::memory_order_relaxed);
         g_passSlots[i].isCandidateActive.store(false, std::memory_order_relaxed);
         g_passSlots[i].drawCount.store(0, std::memory_order_relaxed);
         g_passSlots[i].hasSavedViewport.store(false, std::memory_order_relaxed);
@@ -1165,6 +1244,18 @@ inline PassSlot* GetOrCreatePassSlot(void* cmdBuffer) {
         void* expected = nullptr;
         if (g_passSlots[idx].cmdBuffer.compare_exchange_strong(expected, cmdBuffer, std::memory_order_acq_rel)) {
             return &g_passSlots[idx];
+        }
+    }
+    // Reclaim a stale slot from a much older frame if transient command buffers filled the pool
+    const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+    for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
+        size_t idx = (startIdx + i) % kMaxTrackedPassSlots;
+        const uint32_t slotFrame = g_passSlots[idx].lastFrame.load(std::memory_order_relaxed);
+        if (curFrame > slotFrame + 4u) {
+            void* expected = g_passSlots[idx].cmdBuffer.load(std::memory_order_acquire);
+            if (expected && g_passSlots[idx].cmdBuffer.compare_exchange_strong(expected, cmdBuffer, std::memory_order_acq_rel)) {
+                return &g_passSlots[idx];
+            }
         }
     }
     return nullptr;
@@ -2150,14 +2241,38 @@ inline void HandleSetViewportCommon(void* commandBuffer, uint32_t firstViewport,
         if (slot) {
             slot->savedViewport = pViewports[0];
             slot->hasSavedViewport.store(true, std::memory_order_release);
-            if (slot->nativeQuarterJitterCandidate.load(std::memory_order_acquire) &&
-                !CBREngine::Get().HasDispatchedThisFrame()) {
+            const bool canShift = slot->nativeQuarterJitterCandidate.load(std::memory_order_acquire) &&
+                                  !CBREngine::Get().HasDispatchedThisFrame();
+            const uint32_t vpFrame = CBREngine::Get().GetCurrentFrameIndex();
+            if (canShift) {
                 CBREngine::Get().MarkCandidatePassActive(commandBuffer);
                 const float shiftX = ComputeStrategyJitterOrSampleLoc(commandBuffer);
                 MinimalVkViewport shifted = BuildQuarterViewport(pViewports[0], dims, shiftX);
                 slot->nativeQuarterShifted.store(true, std::memory_order_release);
+                if (!g_diag2xCap.done.load(std::memory_order_relaxed)) {
+                    uint32_t d2Seq = 0;
+                    if (TryReserveDiag2xLine(vpFrame, d2Seq)) {
+                        CBR_LOG_INFO("[DIAG-2X] #%03u VP_SHIFT: f=%u cmd=%p sec=%d rp=%p vp=(%.2f,%.2f,%.0fx%.0f)->shift=%.2f",
+                                     d2Seq, vpFrame, commandBuffer,
+                                     slot->isSecondaryCmdBuffer.load(std::memory_order_relaxed) ? 1 : 0,
+                                     slot->activeRenderPass.load(std::memory_order_relaxed),
+                                     pViewports[0].x, pViewports[0].y, pViewports[0].width, pViewports[0].height,
+                                     shifted.x);
+                    }
+                }
                 callOrig(1u, &shifted);
                 return;
+            }
+            if (!g_diag2xCap.done.load(std::memory_order_relaxed)) {
+                uint32_t d2Seq = 0;
+                if (TryReserveDiag2xLine(vpFrame, d2Seq)) {
+                    CBR_LOG_INFO("[DIAG-2X] #%03u VP_RAW: f=%u cmd=%p sec=%d cand=%d rp=%p vp=(%.2f,%.2f,%.0fx%.0f)",
+                                 d2Seq, vpFrame, commandBuffer,
+                                 slot->isSecondaryCmdBuffer.load(std::memory_order_relaxed) ? 1 : 0,
+                                 slot->nativeQuarterJitterCandidate.load(std::memory_order_relaxed) ? 1 : 0,
+                                 slot->activeRenderPass.load(std::memory_order_relaxed),
+                                 pViewports[0].x, pViewports[0].y, pViewports[0].width, pViewports[0].height);
+                }
             }
         }
     }
@@ -2563,14 +2678,27 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
 
             static std::atomic<bool> s_loggedNative2xCbr{ false };
             if (!s_loggedNative2xCbr.exchange(true, std::memory_order_relaxed)) {
-                CBR_LOG_INFO("Sony 2x MSAA Checkerboard active! %ux%u->%ux%u hdrColor=%p(fmt=%u,s=%u) depth=%p(fmt=%u,s=%u) vel=%p(fmt=%u,s=%u,resolve=%d) strat=%s sampleShading=%d guide=%d srgb=%d",
+                uint32_t expected2x = kNoCaptureFrame;
+                if (g_diag2xCap.targetFrame.compare_exchange_strong(expected2x, snap.frameIndex + 2u, std::memory_order_acq_rel)) {
+                    CBR_LOG_INFO("[DIAG-2X] Armed 1-frame active gameplay capture (max %u lines) for frame=%u.",
+                                 kMaxDiagFrameLines, snap.frameIndex + 2u);
+                }
+                CBR_LOG_INFO("Sony 2x MSAA Checkerboard active! %ux%u->%ux%u hdrColor=%p(fmt=%u,s=%u) depth=%p(fmt=%u,s=%u) vel=%p(fmt=%u,s=%u,resolve=%d) strat=%s sampleShading=%d guide=%d srgb=%d samplersBiased=%u/%u pso2x=%u(shaded=%u,excl=%u,staticVp=%u) secBegin=%u execCmds=%u",
                              dims.quarterWidth, dims.quarterHeight, dims.fullWidth, dims.fullHeight,
                              snap.colorImage, snap.colorFormat, colorMeta.samples,
                              snap.depthImage, snap.depthFormat, depthMeta.samples,
                              velImg, velFmt, velSamples, velResolve ? 1 : 0,
                              ReconstructionPass::Get().IsForcingStrategyA() ? "StrategyA" : "Config",
                              g_sampleRateShadingActive.load() ? 1 : 0,
-                             hasGuide ? 1 : 0, encodeSrgb ? 1 : 0);
+                             hasGuide ? 1 : 0, encodeSrgb ? 1 : 0,
+                             g_samplerBiasAppliedCount.load(std::memory_order_relaxed),
+                             g_samplerTotalCount.load(std::memory_order_relaxed),
+                             g_pso2xTotalCount.load(std::memory_order_relaxed),
+                             g_pso2xShadedCount.load(std::memory_order_relaxed),
+                             g_pso2xExcludedCount.load(std::memory_order_relaxed),
+                             g_pso2xStaticViewportCount.load(std::memory_order_relaxed),
+                             g_secondaryCmdBeginCount.load(std::memory_order_relaxed),
+                             g_executeCommandsCount.load(std::memory_order_relaxed));
             }
             return;
         }
@@ -2879,6 +3007,141 @@ inline void HandleBeginRenderingCommon(void* commandBuffer, const void* pRenderi
     FinalizeCandidatePassBegin(commandBuffer, q);
 }
 
+int Hooked_vkBeginCommandBuffer(void* commandBuffer, const void* pBeginInfo) {
+    if (!g_Original_vkBeginCommandBuffer) return kVkErrorInitializationFailed;
+
+    if (commandBuffer && CBREngine::Get().IsEnabled()) {
+        if (PassSlot* slot = GetOrCreatePassSlot(commandBuffer)) {
+            slot->hasMatchingExtent.store(false, std::memory_order_relaxed);
+            slot->viewportDownscaled.store(false, std::memory_order_relaxed);
+            slot->nativeQuarterPass.store(false, std::memory_order_relaxed);
+            slot->nativeQuarterJitterCandidate.store(false, std::memory_order_relaxed);
+            slot->nativeQuarterShifted.store(false, std::memory_order_relaxed);
+            slot->isSecondaryCmdBuffer.store(false, std::memory_order_relaxed);
+            slot->isCandidateActive.store(false, std::memory_order_relaxed);
+            slot->drawCount.store(0, std::memory_order_relaxed);
+            slot->hasSavedViewport.store(false, std::memory_order_relaxed);
+            slot->hasSavedScissor.store(false, std::memory_order_relaxed);
+            slot->hasIndirectCountDraws.store(false, std::memory_order_relaxed);
+            slot->activeFramebuffer.store(nullptr, std::memory_order_relaxed);
+            slot->activeRenderPass.store(nullptr, std::memory_order_relaxed);
+            slot->renderWidth.store(0, std::memory_order_relaxed);
+            slot->renderHeight.store(0, std::memory_order_relaxed);
+            const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+            slot->lastFrame.store(curFrame, std::memory_order_relaxed);
+
+            if (pBeginInfo) {
+                uint32_t sType = 0;
+                std::memcpy(&sType, pBeginInfo, sizeof(sType));
+                constexpr uint32_t kVkStructureTypeCommandBufferBeginInfo = 42u;
+                constexpr uint32_t kVkStructureTypeCommandBufferInheritanceInfo = 41u;
+                constexpr uint32_t kVkCommandBufferUsageRenderPassContinueBit = 0x00000002u;
+                if (sType == kVkStructureTypeCommandBufferBeginInfo) {
+                    MinimalVkCommandBufferBeginInfo begin{};
+                    std::memcpy(&begin, pBeginInfo, sizeof(begin));
+                    if ((begin.flags & kVkCommandBufferUsageRenderPassContinueBit) != 0u &&
+                        begin.pInheritanceInfo != nullptr) {
+                        MinimalVkCommandBufferInheritanceInfo inh{};
+                        std::memcpy(&inh, begin.pInheritanceInfo, sizeof(inh));
+                        if (inh.sType == kVkStructureTypeCommandBufferInheritanceInfo && inh.renderPass != nullptr) {
+                            g_secondaryCmdBeginCount.fetch_add(1u, std::memory_order_relaxed);
+                            slot->isSecondaryCmdBuffer.store(true, std::memory_order_relaxed);
+                            slot->activeRenderPass.store(inh.renderPass, std::memory_order_relaxed);
+                            slot->activeFramebuffer.store(inh.framebuffer, std::memory_order_relaxed);
+
+                            const auto dims = RenderTargetManager::Get().GetDimensions();
+                            uint32_t fbW = 0u, fbH = 0u;
+                            if (inh.framebuffer) {
+                                std::lock_guard<std::mutex> fbLock(g_attachmentMutex);
+                                auto fbit = g_framebuffers.find(inh.framebuffer);
+                                if (fbit != g_framebuffers.end()) {
+                                    fbW = fbit->second.width;
+                                    fbH = fbit->second.height;
+                                }
+                            }
+                            const ResolvedSceneAttachments resolved = ResolveAttachmentViews({}, inh.framebuffer, inh.renderPass);
+                            const bool matchesQuarter = (dims.msaaSamples == 2u) &&
+                                                        !resolved.colorIsSwapchain &&
+                                                        ((fbW == dims.quarterWidth && fbH == dims.quarterHeight) ||
+                                                         (fbW == 0u && resolved.rpTracked && resolved.rpHasHdrColor && resolved.rpHasDepth));
+                            const bool isQuad = CBREngine::Get().GetCachedFrameConfig().shiftOnlyGeometryPasses &&
+                                                resolved.rpTracked &&
+                                                !resolved.rpSeenIndirectCount &&
+                                                resolved.rpMaxDrawsSeen > 0u &&
+                                                resolved.rpMaxDrawsSeen <= 2u &&
+                                                resolved.rpColorCount == 1u;
+                            const bool isSecGeo = matchesQuarter && !isQuad &&
+                                                  (resolved.rpCandidateGeometryPass ||
+                                                   (resolved.rpHasHdrColor && resolved.rpHasDepth &&
+                                                    (resolved.rpHasMsaa2x || resolved.rpColorCount >= 2u)));
+                            if (matchesQuarter) {
+                                slot->renderWidth.store(dims.quarterWidth, std::memory_order_relaxed);
+                                slot->renderHeight.store(dims.quarterHeight, std::memory_order_relaxed);
+                                slot->nativeQuarterPass.store(true, std::memory_order_release);
+                            }
+                            if (isSecGeo) {
+                                slot->nativeQuarterJitterCandidate.store(true, std::memory_order_release);
+                            }
+                            if (!g_diag2xCap.done.load(std::memory_order_relaxed)) {
+                                uint32_t d2Seq = 0;
+                                if (TryReserveDiag2xLine(curFrame, d2Seq)) {
+                                    CBR_LOG_INFO("[DIAG-2X] #%03u SEC_BEGIN: f=%u cmd=%p flags=0x%X rp=%p fb=%p(%ux%u) qMatch=%d jCand=%d rpCand=%d colors=%u msaa2x=%d",
+                                                 d2Seq, curFrame, commandBuffer, begin.flags,
+                                                 inh.renderPass, inh.framebuffer, fbW, fbH,
+                                                 matchesQuarter ? 1 : 0, isSecGeo ? 1 : 0,
+                                                 resolved.rpCandidateGeometryPass ? 1 : 0,
+                                                 resolved.rpColorCount, resolved.rpHasMsaa2x ? 1 : 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return g_Original_vkBeginCommandBuffer(commandBuffer, pBeginInfo);
+}
+
+void Hooked_vkCmdExecuteCommands(void* commandBuffer, uint32_t commandBufferCount, void* const* pCommandBuffers) {
+    if (!g_Original_vkCmdExecuteCommands) return;
+
+    if (commandBuffer && commandBufferCount > 0u && pCommandBuffers && CBREngine::Get().IsEnabled()) {
+        g_executeCommandsCount.fetch_add(1u, std::memory_order_relaxed);
+        uint32_t secDraws = 0u;
+        bool secIndirect = false;
+        bool anySecShifted = false;
+        for (uint32_t i = 0u; i < commandBufferCount; ++i) {
+            if (!pCommandBuffers[i]) continue;
+            if (PassSlot* secSlot = FindPassSlot(pCommandBuffers[i])) {
+                secDraws += secSlot->drawCount.load(std::memory_order_relaxed);
+                if (secSlot->hasIndirectCountDraws.load(std::memory_order_relaxed)) {
+                    secIndirect = true;
+                }
+                if (secSlot->nativeQuarterShifted.load(std::memory_order_relaxed)) {
+                    anySecShifted = true;
+                }
+            }
+        }
+        if (secDraws > 0u) {
+            IncrementDrawCount(commandBuffer, secDraws);
+        }
+        if (secIndirect) {
+            MarkIndirectCountDraw(commandBuffer);
+        }
+        if (!g_diag2xCap.done.load(std::memory_order_relaxed)) {
+            const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+            uint32_t d2Seq = 0;
+            if (TryReserveDiag2xLine(curFrame, d2Seq)) {
+                CBR_LOG_INFO("[DIAG-2X] #%03u EXEC_CMDS: f=%u cmd=%p count=%u secDraws=%u anySecShifted=%d",
+                             d2Seq, curFrame, commandBuffer, commandBufferCount, secDraws, anySecShifted ? 1 : 0);
+            }
+        }
+    }
+
+    g_Original_vkCmdExecuteCommands(commandBuffer, commandBufferCount, pCommandBuffers);
+}
+
 void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBegin, uint32_t contents) {
     if (!g_Original_vkCmdBeginRenderPass) return;
     HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, [&]() {
@@ -2980,16 +3243,27 @@ void Hooked_vkCmdDrawIndexedIndirectCountKHR(void* commandBuffer, void* buffer, 
 
 void Hooked_vkCmdDispatch(void* commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) {
     if (!g_Original_vkCmdDispatch) return;
-    if ((!g_diagF1Done.load(std::memory_order_relaxed) || !g_diagDispatchExhausted.load(std::memory_order_relaxed)) &&
+    if ((!g_diagF1Cap.done.load(std::memory_order_relaxed) ||
+         !g_diag2xCap.done.load(std::memory_order_relaxed) ||
+         !g_diagDispatchExhausted.load(std::memory_order_relaxed)) &&
         CBREngine::Get().IsEnabled()) {
         const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
-        if (!g_diagF1Done.load(std::memory_order_relaxed) &&
-            groupCountY >= 16u &&
-            (static_cast<uint64_t>(groupCountX) * static_cast<uint64_t>(groupCountY)) >= 510ULL) {
+        const bool bigDispatch = (groupCountY >= 16u &&
+                                  (static_cast<uint64_t>(groupCountX) * static_cast<uint64_t>(groupCountY)) >= 510ULL);
+        if (bigDispatch && !g_diagF1Cap.done.load(std::memory_order_relaxed)) {
             uint32_t f1Seq = 0;
             if (TryReserveDiagF1Line(curFrame, f1Seq)) {
                 CBR_LOG_INFO("[DIAG-F1] #%03u DISP: f=%u cmd=%p groups=(%u,%u,%u) (8x=%ux%u, 16x=%ux%u)",
                              f1Seq, curFrame, commandBuffer, groupCountX, groupCountY, groupCountZ,
+                             groupCountX * 8u, groupCountY * 8u,
+                             groupCountX * 16u, groupCountY * 16u);
+            }
+        }
+        if (bigDispatch && !g_diag2xCap.done.load(std::memory_order_relaxed)) {
+            uint32_t d2Seq = 0;
+            if (TryReserveDiag2xLine(curFrame, d2Seq)) {
+                CBR_LOG_INFO("[DIAG-2X] #%03u DISP: f=%u cmd=%p groups=(%u,%u,%u) (8x=%ux%u, 16x=%ux%u)",
+                             d2Seq, curFrame, commandBuffer, groupCountX, groupCountY, groupCountZ,
                              groupCountX * 8u, groupCountY * 8u,
                              groupCountX * 16u, groupCountY * 16u);
             }
@@ -3030,23 +3304,38 @@ void Hooked_vkCmdBlitImage(void* commandBuffer, void* srcImage, uint32_t srcImag
                            void* dstImage, uint32_t dstImageLayout,
                            uint32_t regionCount, const void* pRegions, uint32_t filter) {
     if (!g_Original_vkCmdBlitImage) return;
-    if (!g_diagF1Done.load(std::memory_order_relaxed) && CBREngine::Get().IsEnabled()) {
+    if ((!g_diagF1Cap.done.load(std::memory_order_relaxed) || !g_diag2xCap.done.load(std::memory_order_relaxed)) &&
+        CBREngine::Get().IsEnabled()) {
         const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
         uint32_t f1Seq = 0;
-        if (TryReserveDiagF1Line(curFrame, f1Seq)) {
+        uint32_t d2Seq = 0;
+        const bool logF1 = !g_diagF1Cap.done.load(std::memory_order_relaxed) && TryReserveDiagF1Line(curFrame, f1Seq);
+        const bool log2x = !g_diag2xCap.done.load(std::memory_order_relaxed) && TryReserveDiag2xLine(curFrame, d2Seq);
+        if (logF1 || log2x) {
             MinimalVkImageBlit r0{};
             if (regionCount > 0u && pRegions != nullptr) {
                 std::memcpy(&r0, pRegions, sizeof(r0));
             }
             const VulkanImageMetadata sMeta = LookupImageMetadata(srcImage);
             const VulkanImageMetadata dMeta = LookupImageMetadata(dstImage);
-            CBR_LOG_INFO("[DIAG-F1] #%03u BLIT: f=%u cmd=%p src=%p(%ux%u,fmt=%u,u=0x%X) -> dst=%p(%ux%u,fmt=%u,u=0x%X) src=(%d,%d)-(%d,%d) dst=(%d,%d)-(%d,%d) regions=%u filter=%u swapDst=%d",
-                         f1Seq, curFrame, commandBuffer,
-                         srcImage, sMeta.width, sMeta.height, sMeta.format, sMeta.usage,
-                         dstImage, dMeta.width, dMeta.height, dMeta.format, dMeta.usage,
-                         r0.srcOffsets[0].x, r0.srcOffsets[0].y, r0.srcOffsets[1].x, r0.srcOffsets[1].y,
-                         r0.dstOffsets[0].x, r0.dstOffsets[0].y, r0.dstOffsets[1].x, r0.dstOffsets[1].y,
-                         regionCount, filter, IsSwapchainImage(dstImage) ? 1 : 0);
+            if (logF1) {
+                CBR_LOG_INFO("[DIAG-F1] #%03u BLIT: f=%u cmd=%p src=%p(%ux%u,fmt=%u,u=0x%X) -> dst=%p(%ux%u,fmt=%u,u=0x%X) src=(%d,%d)-(%d,%d) dst=(%d,%d)-(%d,%d) regions=%u filter=%u swapDst=%d",
+                             f1Seq, curFrame, commandBuffer,
+                             srcImage, sMeta.width, sMeta.height, sMeta.format, sMeta.usage,
+                             dstImage, dMeta.width, dMeta.height, dMeta.format, dMeta.usage,
+                             r0.srcOffsets[0].x, r0.srcOffsets[0].y, r0.srcOffsets[1].x, r0.srcOffsets[1].y,
+                             r0.dstOffsets[0].x, r0.dstOffsets[0].y, r0.dstOffsets[1].x, r0.dstOffsets[1].y,
+                             regionCount, filter, IsSwapchainImage(dstImage) ? 1 : 0);
+            }
+            if (log2x) {
+                CBR_LOG_INFO("[DIAG-2X] #%03u BLIT: f=%u cmd=%p src=%p(%ux%u,s=%u,fmt=%u) -> dst=%p(%ux%u,s=%u,fmt=%u) src=(%d,%d)-(%d,%d) dst=(%d,%d)-(%d,%d) filter=%u swapDst=%d",
+                             d2Seq, curFrame, commandBuffer,
+                             srcImage, sMeta.width, sMeta.height, sMeta.samples, sMeta.format,
+                             dstImage, dMeta.width, dMeta.height, dMeta.samples, dMeta.format,
+                             r0.srcOffsets[0].x, r0.srcOffsets[0].y, r0.srcOffsets[1].x, r0.srcOffsets[1].y,
+                             r0.dstOffsets[0].x, r0.dstOffsets[0].y, r0.dstOffsets[1].x, r0.dstOffsets[1].y,
+                             filter, IsSwapchainImage(dstImage) ? 1 : 0);
+            }
         }
     }
     g_Original_vkCmdBlitImage(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions, filter);
@@ -3084,11 +3373,13 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
             MinimalVkViewport vpToRestore{};
             MinimalVkRect2D scToRestore{};
 
+            bool nativeQuarterShifted = false;
             PassSlot* slot = FindPassSlot(commandBuffer);
             if (slot) {
                 downscaled = slot->viewportDownscaled.load(std::memory_order_acquire);
                 const bool matching = slot->hasMatchingExtent.load(std::memory_order_acquire);
                 nativeQuarter = slot->nativeQuarterPass.load(std::memory_order_acquire);
+                nativeQuarterShifted = slot->nativeQuarterShifted.load(std::memory_order_acquire);
                 draws = slot->drawCount.load(std::memory_order_acquire);
                 hasIndirectCnt = slot->hasIndirectCountDraws.load(std::memory_order_acquire);
                 activeFb = slot->activeFramebuffer.load(std::memory_order_acquire);
@@ -3174,40 +3465,54 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
             // Always consume any candidate pass marker for this commandBuffer, while requiring >= 250 draws before dispatch (Item H-03)
             CBREngine::Get().ConsumeCandidatePassActive(commandBuffer);
 
-            if (!g_diagF1Done.load(std::memory_order_relaxed) && rw >= 640u && rh >= 360u && draws >= 1u) {
+            if ((!g_diagF1Cap.done.load(std::memory_order_relaxed) || !g_diag2xCap.done.load(std::memory_order_relaxed)) &&
+                rw >= 640u && rh >= 360u) {
                 const uint32_t f1Frame = CBREngine::Get().GetCurrentFrameIndex();
-                uint32_t f1Target = g_diagF1TargetFrame.load(std::memory_order_acquire);
-                if (f1Target == kNoCaptureFrame &&
-                    ((f1Frame >= 90u && !colorIsSwapchain && draws >= 20u) || (f1Frame >= 180u))) {
-                    const uint32_t nextCapFrame = f1Frame + 1u;
-                    uint32_t expectedNoFrame = kNoCaptureFrame;
-                    if (g_diagF1TargetFrame.compare_exchange_strong(expectedNoFrame, nextCapFrame, std::memory_order_acq_rel)) {
-                        CBR_LOG_INFO("[DIAG-F1] Armed 1-frame capture (max %u lines) for frame=%u (trigger f=%u rp=%p %ux%u draws=%u).",
-                                     kMaxDiagFrameLines, nextCapFrame, f1Frame, activeRp, rw, rh, draws);
-                    }
-                    f1Target = g_diagF1TargetFrame.load(std::memory_order_acquire);
-                }
-                if (f1Target != kNoCaptureFrame) {
-                    uint32_t f1Seq = 0;
-                    if (TryReserveDiagF1Line(f1Frame, f1Seq)) {
-                        void* f1ColorImg = gameColorImage;
-                        void* f1DepthImg = gameDepthImage;
-                        void* f1VelImg = gameVelocityImage;
-                        if (!f1ColorImg && activeFb) {
-                            const ResolvedSceneAttachments fbResolved = ResolveFramebufferAttachments(activeFb, activeRp);
-                            f1ColorImg = fbResolved.colorImage;
-                            if (!f1DepthImg) f1DepthImg = fbResolved.depthImage;
-                            if (!f1VelImg) f1VelImg = fbResolved.velocityImage;
+                if (!g_diagF1Cap.done.load(std::memory_order_relaxed) && draws >= 1u) {
+                    uint32_t f1Target = g_diagF1Cap.targetFrame.load(std::memory_order_acquire);
+                    if (f1Target == kNoCaptureFrame &&
+                        ((f1Frame >= 90u && !colorIsSwapchain && draws >= 20u) || (f1Frame >= 180u))) {
+                        const uint32_t nextCapFrame = f1Frame + 1u;
+                        uint32_t expectedNoFrame = kNoCaptureFrame;
+                        if (g_diagF1Cap.targetFrame.compare_exchange_strong(expectedNoFrame, nextCapFrame, std::memory_order_acq_rel)) {
+                            CBR_LOG_INFO("[DIAG-F1] Armed 1-frame capture (max %u lines) for frame=%u (trigger f=%u rp=%p %ux%u draws=%u).",
+                                         kMaxDiagFrameLines, nextCapFrame, f1Frame, activeRp, rw, rh, draws);
                         }
-                        const VulkanImageMetadata f1CMeta = LookupImageMetadata(f1ColorImg);
-                        const VulkanImageMetadata f1DMeta = LookupImageMetadata(f1DepthImg);
-                        const VulkanImageMetadata f1VMeta = LookupImageMetadata(f1VelImg);
+                    }
+                }
+                uint32_t f1Seq = 0;
+                uint32_t d2Seq = 0;
+                const bool logF1 = !g_diagF1Cap.done.load(std::memory_order_relaxed) && draws >= 1u && TryReserveDiagF1Line(f1Frame, f1Seq);
+                const bool log2x = !g_diag2xCap.done.load(std::memory_order_relaxed) && TryReserveDiag2xLine(f1Frame, d2Seq);
+                if (logF1 || log2x) {
+                    void* f1ColorImg = gameColorImage;
+                    void* f1DepthImg = gameDepthImage;
+                    void* f1VelImg = gameVelocityImage;
+                    if (!f1ColorImg && activeFb) {
+                        const ResolvedSceneAttachments fbResolved = ResolveFramebufferAttachments(activeFb, activeRp);
+                        f1ColorImg = fbResolved.colorImage;
+                        if (!f1DepthImg) f1DepthImg = fbResolved.depthImage;
+                        if (!f1VelImg) f1VelImg = fbResolved.velocityImage;
+                    }
+                    const VulkanImageMetadata f1CMeta = LookupImageMetadata(f1ColorImg);
+                    const VulkanImageMetadata f1DMeta = LookupImageMetadata(f1DepthImg);
+                    const VulkanImageMetadata f1VMeta = LookupImageMetadata(f1VelImg);
+                    if (logF1) {
                         CBR_LOG_INFO("[DIAG-F1] #%03u RP: f=%u rp=%p fb=%p %ux%u draws=%u indCnt=%d rpCand=%d swap=%d color=%p(fmt=%u,s=%u,u=0x%X) depth=%p(fmt=%u) vel=%p(fmt=%u)",
                                      f1Seq, f1Frame, activeRp, activeFb, rw, rh, draws, hasIndirectCnt ? 1 : 0,
                                      rpCandidate ? 1 : 0, colorIsSwapchain ? 1 : 0,
                                      f1ColorImg, f1CMeta.format, f1CMeta.samples, f1CMeta.usage,
                                      f1DepthImg, f1DMeta.format,
                                      f1VelImg, f1VMeta.format);
+                    }
+                    if (log2x) {
+                        CBR_LOG_INFO("[DIAG-2X] #%03u RP: f=%u cmd=%p rp=%p fb=%p %ux%u draws=%u indCnt=%d shifted=%d rpCand=%d swap=%d color=%p(fmt=%u,s=%u) depth=%p(fmt=%u,s=%u) vel=%p(fmt=%u,s=%u)",
+                                     d2Seq, f1Frame, commandBuffer, activeRp, activeFb, rw, rh, draws,
+                                     hasIndirectCnt ? 1 : 0, nativeQuarterShifted ? 1 : 0,
+                                     rpCandidate ? 1 : 0, colorIsSwapchain ? 1 : 0,
+                                     f1ColorImg, f1CMeta.format, f1CMeta.samples,
+                                     f1DepthImg, f1DMeta.format, f1DMeta.samples,
+                                     f1VelImg, f1VMeta.format, f1VMeta.samples);
                     }
                 }
             }
@@ -3505,17 +3810,30 @@ void Hooked_vkCmdEndRenderingKHR(void* commandBuffer) {
 void Hooked_vkCmdResolveImage(void* commandBuffer, void* srcImage, uint32_t srcImageLayout, void* dstImage, uint32_t dstImageLayout, uint32_t regionCount, const void* pRegions) {
     if (!g_Original_vkCmdResolveImage) return;
 
-    if (!g_diagF1Done.load(std::memory_order_relaxed) && CBREngine::Get().IsEnabled()) {
+    if ((!g_diagF1Cap.done.load(std::memory_order_relaxed) || !g_diag2xCap.done.load(std::memory_order_relaxed)) &&
+        CBREngine::Get().IsEnabled()) {
         const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
         uint32_t f1Seq = 0;
-        if (TryReserveDiagF1Line(curFrame, f1Seq)) {
+        uint32_t d2Seq = 0;
+        const bool logF1 = !g_diagF1Cap.done.load(std::memory_order_relaxed) && TryReserveDiagF1Line(curFrame, f1Seq);
+        const bool log2x = !g_diag2xCap.done.load(std::memory_order_relaxed) && TryReserveDiag2xLine(curFrame, d2Seq);
+        if (logF1 || log2x) {
             const VulkanImageMetadata sMeta = LookupImageMetadata(srcImage);
             const VulkanImageMetadata dMeta = LookupImageMetadata(dstImage);
-            CBR_LOG_INFO("[DIAG-F1] #%03u RESOLVE: f=%u cmd=%p src=%p(%ux%u,s=%u,fmt=%u) -> dst=%p(%ux%u,s=%u,fmt=%u) regions=%u swapDst=%d",
-                         f1Seq, curFrame, commandBuffer,
-                         srcImage, sMeta.width, sMeta.height, sMeta.samples, sMeta.format,
-                         dstImage, dMeta.width, dMeta.height, dMeta.samples, dMeta.format,
-                         regionCount, IsSwapchainImage(dstImage) ? 1 : 0);
+            if (logF1) {
+                CBR_LOG_INFO("[DIAG-F1] #%03u RESOLVE: f=%u cmd=%p src=%p(%ux%u,s=%u,fmt=%u) -> dst=%p(%ux%u,s=%u,fmt=%u) regions=%u swapDst=%d",
+                             f1Seq, curFrame, commandBuffer,
+                             srcImage, sMeta.width, sMeta.height, sMeta.samples, sMeta.format,
+                             dstImage, dMeta.width, dMeta.height, dMeta.samples, dMeta.format,
+                             regionCount, IsSwapchainImage(dstImage) ? 1 : 0);
+            }
+            if (log2x) {
+                CBR_LOG_INFO("[DIAG-2X] #%03u RESOLVE: f=%u cmd=%p src=%p(%ux%u,s=%u,fmt=%u) -> dst=%p(%ux%u,s=%u,fmt=%u) regions=%u swapDst=%d",
+                             d2Seq, curFrame, commandBuffer,
+                             srcImage, sMeta.width, sMeta.height, sMeta.samples, sMeta.format,
+                             dstImage, dMeta.width, dMeta.height, dMeta.samples, dMeta.format,
+                             regionCount, IsSwapchainImage(dstImage) ? 1 : 0);
+            }
         }
     }
 
@@ -3600,49 +3918,86 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
                 modInfos[i].pMultisampleState != nullptr) {
                 std::memcpy(&modMs[i], modInfos[i].pMultisampleState, sizeof(MinimalVkPipelineMultisampleStateCreateInfo));
                 if (modMs[i].sType == kVkStructureTypePipelineMultisampleStateCreateInfo &&
-                    modMs[i].rasterizationSamples == kVkSampleCount2Bit &&
-                    (modMs[i].sampleShadingEnable == 0u || modMs[i].minSampleShading < 0.99f)) {
-                    bool applySampleShading = true;
-                    if (psoConfig.scopeSampleRateShading) {
-                        bool depthWrites = false;
-                        if (modInfos[i].pDepthStencilState != nullptr) {
-                            MinimalVkPipelineDepthStencilStateCreateInfo ds{};
-                            std::memcpy(&ds, modInfos[i].pDepthStencilState, sizeof(ds));
-                            if (ds.sType == kVkStructureTypePipelineDepthStencilStateCreateInfo && ds.depthWriteEnable != 0u) {
-                                depthWrites = true;
+                    modMs[i].rasterizationSamples == kVkSampleCount2Bit) {
+                    g_pso2xTotalCount.fetch_add(1u, std::memory_order_relaxed);
+                    bool dynamicViewport = false;
+                    if (modInfos[i].pDynamicState != nullptr) {
+                        MinimalVkPipelineDynamicStateCreateInfo dynInfo{};
+                        std::memcpy(&dynInfo, modInfos[i].pDynamicState, sizeof(dynInfo));
+                        constexpr uint32_t kVkStructureTypePipelineDynamicStateCreateInfo = 27u;
+                        constexpr uint32_t kVkDynamicStateViewportWithCount = 1000267003u;
+                        if (dynInfo.sType == kVkStructureTypePipelineDynamicStateCreateInfo &&
+                            dynInfo.dynamicStateCount > 0u && dynInfo.dynamicStateCount <= 64u &&
+                            dynInfo.pDynamicStates != nullptr) {
+                            for (uint32_t dIdx = 0u; dIdx < dynInfo.dynamicStateCount; ++dIdx) {
+                                uint32_t dynState = 0u;
+                                std::memcpy(&dynState, &dynInfo.pDynamicStates[dIdx], sizeof(dynState));
+                                if (dynState == kVkDynamicStateViewport || dynState == kVkDynamicStateViewportWithCount) {
+                                    dynamicViewport = true;
+                                    break;
+                                }
                             }
-                        }
-                        bool mrtColors = false;
-                        if (modInfos[i].pColorBlendState != nullptr) {
-                            MinimalVkPipelineColorBlendStateCreateInfo cb{};
-                            std::memcpy(&cb, modInfos[i].pColorBlendState, sizeof(cb));
-                            if (cb.sType == kVkStructureTypePipelineColorBlendStateCreateInfo && cb.attachmentCount >= 2u) {
-                                mrtColors = true;
-                            }
-                        }
-                        if (!mrtColors && modInfos[i].renderPass != nullptr) {
-                            std::lock_guard<std::mutex> rpLock(g_attachmentMutex);
-                            auto rpIt = g_renderPasses.find(modInfos[i].renderPass);
-                            if (rpIt != g_renderPasses.end() && rpIt->second.colorCount >= 2u) {
-                                mrtColors = true;
-                            }
-                        }
-                        const bool alphaToCoverage = (modMs[i].alphaToCoverageEnable != 0u);
-                        const bool hasInspectableState = (modInfos[i].pDepthStencilState != nullptr) ||
-                                                         (modInfos[i].pColorBlendState != nullptr) ||
-                                                         (modInfos[i].renderPass != nullptr);
-                        if (hasInspectableState && !depthWrites && !mrtColors && !alphaToCoverage) {
-                            applySampleShading = false;
-                            ++scopedOutBatch;
                         }
                     }
+                    if (!dynamicViewport && modInfos[i].pViewportState != nullptr) {
+                        g_pso2xStaticViewportCount.fetch_add(1u, std::memory_order_relaxed);
+                    }
 
-                    if (applySampleShading) {
-                        modMs[i].sampleShadingEnable = 1u;
-                        modMs[i].minSampleShading = 1.0f;
-                        modInfos[i].pMultisampleState = &modMs[i];
-                        anyModified = true;
-                        ++modCountBatch;
+                    if (modMs[i].sampleShadingEnable == 0u || modMs[i].minSampleShading < 0.99f) {
+                        bool applySampleShading = true;
+                        if (psoConfig.scopeSampleRateShading) {
+                            bool depthWrites = false;
+                            if (modInfos[i].pDepthStencilState != nullptr) {
+                                MinimalVkPipelineDepthStencilStateCreateInfo ds{};
+                                std::memcpy(&ds, modInfos[i].pDepthStencilState, sizeof(ds));
+                                if (ds.sType == kVkStructureTypePipelineDepthStencilStateCreateInfo && ds.depthWriteEnable != 0u) {
+                                    depthWrites = true;
+                                }
+                            }
+                            bool mrtColors = false;
+                            if (modInfos[i].pColorBlendState != nullptr) {
+                                MinimalVkPipelineColorBlendStateCreateInfo cb{};
+                                std::memcpy(&cb, modInfos[i].pColorBlendState, sizeof(cb));
+                                if (cb.sType == kVkStructureTypePipelineColorBlendStateCreateInfo && cb.attachmentCount >= 2u) {
+                                    mrtColors = true;
+                                }
+                            }
+                            bool rpHdr2x = false;
+                            if (modInfos[i].renderPass != nullptr) {
+                                std::lock_guard<std::mutex> rpLock(g_attachmentMutex);
+                                auto rpIt = g_renderPasses.find(modInfos[i].renderPass);
+                                if (rpIt != g_renderPasses.end()) {
+                                    if (rpIt->second.colorCount >= 2u) {
+                                        mrtColors = true;
+                                    }
+                                    if (rpIt->second.hasHdrColor && rpIt->second.hasMsaa2x) {
+                                        rpHdr2x = true;
+                                    }
+                                }
+                            }
+                            const bool alphaToCoverage = (modMs[i].alphaToCoverageEnable != 0u);
+                            const bool hasInspectableState = (modInfos[i].pDepthStencilState != nullptr) ||
+                                                             (modInfos[i].pColorBlendState != nullptr) ||
+                                                             (modInfos[i].renderPass != nullptr);
+                            // Keep 2x per-sample shading active for deferred lighting pipelines targeting 2x HDR color (rpHdr2x),
+                            // while excluding auxiliary non-HDR single-target passes that do not write depth.
+                            if (hasInspectableState && !depthWrites && !mrtColors && !alphaToCoverage && !rpHdr2x) {
+                                applySampleShading = false;
+                                ++scopedOutBatch;
+                                g_pso2xExcludedCount.fetch_add(1u, std::memory_order_relaxed);
+                            }
+                        }
+
+                        if (applySampleShading) {
+                            modMs[i].sampleShadingEnable = 1u;
+                            modMs[i].minSampleShading = 1.0f;
+                            modInfos[i].pMultisampleState = &modMs[i];
+                            anyModified = true;
+                            ++modCountBatch;
+                            g_pso2xShadedCount.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    } else {
+                        g_pso2xShadedCount.fetch_add(1u, std::memory_order_relaxed);
                     }
                 }
             }
@@ -3679,24 +4034,41 @@ int Hooked_vkCreateSampler(void* device, const MinimalVkSamplerCreateInfo* pCrea
         return -1; // VK_ERROR_INITIALIZATION_FAILED
     }
     const auto& config = ConfigManager::Get().GetConfig();
+    g_samplerTotalCount.fetch_add(1u, std::memory_order_relaxed);
     // Item M-09: Validate sType == 31 (VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO) via memcpy before reading pCreateInfo
     constexpr uint32_t kVkStructureTypeSamplerCreateInfo = 31;
     uint32_t sType = 0;
     if (pCreateInfo) {
         std::memcpy(&sType, pCreateInfo, sizeof(uint32_t));
     }
-    // Apply mipLodBias selectively only to mipmapped anisotropic scene material samplers (Item M-03 & Gotcha 9).
-    // Tiling geometry samplers use VK_SAMPLER_ADDRESS_MODE_REPEAT (0), whereas IBL cubemaps, LUTs, and screen-space
-    // mip chains use VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE (2).
+    // Apply mipLodBias selectively to tiling mipmapped scene material samplers (both anisotropic and AF-off trilinear).
+    // Excludes shadow comparison samplers (compareEnable != 0), unnormalized coords, and CLAMP_TO_EDGE LUT/mip chains.
+    constexpr int32_t kVkFilterLinear = 1;
+    constexpr int32_t kVkSamplerMipmapModeLinear = 1;
     constexpr int32_t kVkSamplerAddressModeRepeat = 0;
-    if (pCreateInfo && sType == kVkStructureTypeSamplerCreateInfo && config.mipLodBias != 0.0f &&
-        pCreateInfo->maxLod > 1.0f &&
-        pCreateInfo->anisotropyEnable == 1u &&
-        pCreateInfo->addressModeU == kVkSamplerAddressModeRepeat &&
-        pCreateInfo->addressModeV == kVkSamplerAddressModeRepeat) {
-        MinimalVkSamplerCreateInfo modifiedInfo = *pCreateInfo;
-        modifiedInfo.mipLodBias += config.mipLodBias;
-        return g_Original_vkCreateSampler(device, &modifiedInfo, pAllocator, pSampler);
+    constexpr int32_t kVkSamplerAddressModeMirroredRepeat = 1;
+    if (pCreateInfo && sType == kVkStructureTypeSamplerCreateInfo && config.mipLodBias != 0.0f) {
+        const bool isRepeatTile =
+            (pCreateInfo->addressModeU == kVkSamplerAddressModeRepeat || pCreateInfo->addressModeU == kVkSamplerAddressModeMirroredRepeat) &&
+            (pCreateInfo->addressModeV == kVkSamplerAddressModeRepeat || pCreateInfo->addressModeV == kVkSamplerAddressModeMirroredRepeat);
+        const bool isTrilinearOrAniso =
+            (pCreateInfo->anisotropyEnable == 1u) ||
+            (pCreateInfo->magFilter == kVkFilterLinear &&
+             pCreateInfo->minFilter == kVkFilterLinear &&
+             pCreateInfo->mipmapMode == kVkSamplerMipmapModeLinear);
+        if (pCreateInfo->compareEnable == 0u &&
+            pCreateInfo->unnormalizedCoordinates == 0u &&
+            pCreateInfo->maxLod > 1.0f &&
+            isRepeatTile &&
+            isTrilinearOrAniso) {
+            MinimalVkSamplerCreateInfo modifiedInfo = *pCreateInfo;
+            modifiedInfo.mipLodBias += config.mipLodBias;
+            if (g_samplerBiasAppliedCount.fetch_add(1u, std::memory_order_relaxed) == 0u) {
+                CBR_LOG_INFO("Hooked_vkCreateSampler: Applied MipLodBias %.2f (aniso=%u, maxAniso=%.1f, maxLod=%.1f).",
+                             config.mipLodBias, pCreateInfo->anisotropyEnable, pCreateInfo->maxAnisotropy, pCreateInfo->maxLod);
+            }
+            return g_Original_vkCreateSampler(device, &modifiedInfo, pAllocator, pSampler);
+        }
     }
     return g_Original_vkCreateSampler(device, pCreateInfo, pAllocator, pSampler);
 }
@@ -3735,6 +4107,8 @@ inline const VkHookEntry* GetDeviceVkHooks(size_t& outCount) {
         { "vkCmdEndRendering",                  reinterpret_cast<void*>(&Hooked_vkCmdEndRendering),                  reinterpret_cast<void**>(&g_Original_vkCmdEndRendering),                  false },
         { "vkCmdBeginRenderingKHR",             reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderingKHR),             reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderingKHR),             false },
         { "vkCmdEndRenderingKHR",               reinterpret_cast<void*>(&Hooked_vkCmdEndRenderingKHR),               reinterpret_cast<void**>(&g_Original_vkCmdEndRenderingKHR),               false },
+        { "vkBeginCommandBuffer",               reinterpret_cast<void*>(&Hooked_vkBeginCommandBuffer),               reinterpret_cast<void**>(&g_Original_vkBeginCommandBuffer),               false },
+        { "vkCmdExecuteCommands",               reinterpret_cast<void*>(&Hooked_vkCmdExecuteCommands),               reinterpret_cast<void**>(&g_Original_vkCmdExecuteCommands),               false },
         { "vkCmdResolveImage",                  reinterpret_cast<void*>(&Hooked_vkCmdResolveImage),                  reinterpret_cast<void**>(&g_Original_vkCmdResolveImage),                  false },
         { "vkCmdDispatch",                      reinterpret_cast<void*>(&Hooked_vkCmdDispatch),                      reinterpret_cast<void**>(&g_Original_vkCmdDispatch),                      false },
         { "vkCmdBlitImage",                     reinterpret_cast<void*>(&Hooked_vkCmdBlitImage),                     reinterpret_cast<void**>(&g_Original_vkCmdBlitImage),                     false },
@@ -3965,6 +4339,7 @@ void HookManager::UninstallVulkanHooks() {
         g_Original_vkDestroySwapchainKHR = nullptr;
         g_Original_vkCreateDevice = nullptr;
         g_Original_vkDestroyDevice = nullptr;
+        g_Original_vkCreateGraphicsPipelines = nullptr;
         g_Original_vkGetSwapchainImagesKHR = nullptr;
         g_Original_vkAcquireNextImageKHR = nullptr;
         g_Original_vkAcquireNextImage2KHR = nullptr;
@@ -3984,6 +4359,8 @@ void HookManager::UninstallVulkanHooks() {
         g_Original_vkCmdEndRendering = nullptr;
         g_Original_vkCmdBeginRenderingKHR = nullptr;
         g_Original_vkCmdEndRenderingKHR = nullptr;
+        g_Original_vkBeginCommandBuffer = nullptr;
+        g_Original_vkCmdExecuteCommands = nullptr;
         g_Original_vkCmdDraw = nullptr;
         g_Original_vkCmdDrawIndexed = nullptr;
         g_Original_vkCmdDrawIndirect = nullptr;

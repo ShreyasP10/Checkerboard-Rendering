@@ -699,6 +699,22 @@ void main() {
         finalColor = isCurrentSampleActive ? currentColor : (
             cardinalColor[0] + cardinalColor[1] + cardinalColor[2] + cardinalColor[3]
         ) * 0.25;
+    } else if (pc.u_DebugView == 7u) {
+        // Mode 7: 2x MSAA Sub-Pixel Sample Difference Map
+        // Green = Sample 0 != Sample 1 color (2x per-sample shading), Red = depth edge, Dark Blue = identical (1x)
+        ivec2 qCoord = clamp(pixelCoord >> 1, ivec2(0), max(ivec2(pc.u_TargetResolution * 0.5) - ivec2(1), ivec2(0)));
+        CbrSample dbg0; dbg0.isActive = true; dbg0.quarter = qCoord; dbg0.sampleIdx = 0;
+        CbrSample dbg1; dbg1.isActive = true; dbg1.quarter = qCoord; dbg1.sampleIdx = 1;
+        vec3 s0 = FetchColor(dbg0);
+        vec3 s1 = FetchColor(dbg1);
+        float d0 = FetchDepth(dbg0);
+        float d1 = FetchDepth(dbg1);
+        float cDiff = (any(isnan(s0)) || any(isnan(s1)) || any(isinf(s0)) || any(isinf(s1)))
+            ? 0.0 : clamp(length(abs(s0 - s1)) * 8.0, 0.0, 1.0);
+        float dDiff = (isnan(d0) || isnan(d1) || isinf(d0) || isinf(d1))
+            ? 0.0 : clamp(abs(d0 - d1) * 500.0, 0.0, 1.0);
+        float blueFloor = (cDiff < 0.02 && dDiff < 0.02) ? 0.08 : 0.0;
+        finalColor = vec3(dDiff, cDiff, blueFloor);
     }
 
     // Final defensive NaN/Inf sanitization before imageStore

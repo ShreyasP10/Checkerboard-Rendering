@@ -44,7 +44,8 @@ enum class DebugViewMode : uint32_t {
     MotionVectors = 3,
     QuarterResRaw = 4,
     SpatialUpscaleBaseline = 5,
-    RawStage1Hdr = 6
+    RawStage1Hdr = 6,
+    SampleDiff = 7
 };
 
 struct CBRConfig {
@@ -101,7 +102,7 @@ struct CBRConfig {
 
     // Debug
     bool        showOverlay{ false };
-    uint32_t    debugView{ 0 }; // 0=Normal, 1=Mask, 2=Disocclusion, 3=Motion, 4=Raw, 5=SpatialUpscaleBaseline, 6=RawStage1Hdr
+    uint32_t    debugView{ 0 }; // 0=Normal, 1=Mask, 2=Disocclusion, 3=Motion, 4=Raw, 5=SpatialUpscaleBaseline, 6=RawStage1Hdr, 7=SampleDiff
     bool        logToFile{ true };
     std::string logLevel{ "Info" };
 };

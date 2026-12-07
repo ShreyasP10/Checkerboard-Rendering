@@ -125,15 +125,15 @@ void UIOverlay::CheckHotkeys() {
     }
     m_lastHotkeyDown.store(isDown, std::memory_order_relaxed);
 
-    // Cycle DebugView (0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 0) on F9 keypress
+    // Cycle DebugView (0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 0) on F9 keypress
     const bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
     const bool wasF9Down = m_lastDebugHotkeyDown.load(std::memory_order_relaxed);
     if (f9Down && !wasF9Down) {
-        const uint32_t nextMode = (ConfigManager::Get().GetConfig().debugView + 1u) % 7u;
+        const uint32_t nextMode = (ConfigManager::Get().GetConfig().debugView + 1u) % 8u;
         SetDebugView(static_cast<DebugViewMode>(nextMode));
-        static constexpr const char* kModeNames[7] = {
+        static constexpr const char* kModeNames[8] = {
             "Normal", "CheckerboardMask", "DisocclusionHeatmap",
-            "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr"
+            "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr", "SampleDiff"
         };
         CBR_LOG_INFO("DebugView hotkey (F9) pressed -> %u (%s)", nextMode, kModeNames[nextMode]);
     }
@@ -234,11 +234,11 @@ std::string UIOverlay::GetFormattedTelemetry() const {
     const auto& config = ConfigManager::Get().GetConfig();
     const uint32_t msaa = RenderTargetManager::Get().GetDimensions().msaaSamples;
     const char* activeLabel = (msaa == 1u) ? "ACTIVE (1x Spatial EASU+RCAS; No CBR)" : "ACTIVE (Checkerboard 2x MSAA)";
-    static constexpr const char* kModeNames[7] = {
+    static constexpr const char* kModeNames[8] = {
         "Normal", "CheckerboardMask", "DisocclusionHeatmap",
-        "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr"
+        "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr", "SampleDiff"
     };
-    const char* modeName = (m.debugView < 7u) ? kModeNames[m.debugView] : "Unknown";
+    const char* modeName = (m.debugView < 8u) ? kModeNames[m.debugView] : "Unknown";
     char buf[640];
     std::snprintf(buf, sizeof(buf),
                   "=== RDR2 CBR Telemetry Overlay ===\n"
