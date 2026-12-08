@@ -238,6 +238,25 @@ static void TestLoggerBufferingAndLevel(const fs::path& dir) {
     CHECK(text.find("filtered info") == std::string::npos);  // below min level
 }
 
+static void TestLoggerFlushAndTruncation(const fs::path& dir) {
+    // Async Flush() must synchronize the background writer before Shutdown(); >1023-char LogFmt emits truncation marker
+    const fs::path flushLog = dir / "flush_trunc.log";
+    Logger::Get().SetMinLevel(LogLevel::Info);
+    Logger::Get().Initialize(flushLog);
+
+    CBR_LOG_INFO("sync flush probe %d", 42);
+    const std::string oversized(1200, 'A');
+    CBR_LOG_INFO("%s", oversized.c_str());
+    CBR_LOG_FLUSH();
+
+    const std::string synced = ReadFile(flushLog);
+    CHECK(synced.find("sync flush probe 42") != std::string::npos);
+    CHECK(synced.find("...<truncated>") != std::string::npos);
+
+    Logger::Get().Shutdown();
+    Logger::Get().SetMinLevel(LogLevel::Info);
+}
+
 static void TestJitter() {
     ConfigManager::Get().Modify([](CBRConfig& c) { c = CBRConfig{}; });
     auto& j = JitterManager::Get();
@@ -343,6 +362,21 @@ static void TestJitter() {
         c.samplingStrategy = SamplingStrategy::StrategyA;
         c.jitterDirection = 1;
     });
+
+    // Sudden FOV change (>8% delta in proj[0]) must trigger ForceHistoryReset
+    (void)RenderTargetManager::Get().ConsumeForceHistoryReset();
+    float zoomProj[16] = { 2.0f, 0, 0, 0,  0, 2.0f, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1 };
+    j.Initialize(3840, 2160);
+    j.Update(0);
+    j.ApplyJitterToProjection(zoomProj, true);
+    CHECK(!RenderTargetManager::Get().ConsumeForceHistoryReset());
+    zoomProj[0] = 2.5f; // +25% FOV delta (>0.08 threshold)
+    zoomProj[8] = 0.0f;
+    zoomProj[9] = 0.0f;
+    j.Update(1);
+    j.ApplyJitterToProjection(zoomProj, true);
+    CHECK(RenderTargetManager::Get().ConsumeForceHistoryReset());
+    CHECK(!RenderTargetManager::Get().ConsumeForceHistoryReset());
 }
 
 // Geometric simulation of 2x MSAA checkerboard coverage, driven by the REAL JitterManager output.
@@ -784,6 +818,24 @@ static void TestRenderTargets() {
     // Odd extent initialization must round up to even (matching OnSwapchainRecreated)
     r.Initialize(1919, 1079);
     CHECK(r.GetDimensions().fullWidth == 1920 && r.GetDimensions().fullHeight == 1080);
+
+    // Quarter-pass candidate dimensions, D16_S8 aspect mask, preferred depth format validation, & ForceHistoryReset
+    r.Initialize(1920, 1080);
+    CHECK(r.IsQuarterPassCandidate(960u, 540u));
+    CHECK(!r.IsQuarterPassCandidate(961u, 540u));
+    CHECK(!r.IsQuarterPassCandidate(1920u, 1080u));
+    CHECK(RenderTargetManager::GetBarrierDepthAspect(128u, 2u) == 6u);
+    r.SetPreferredVulkanDepthFormat(126u);
+    CHECK(r.GetPreferredVulkanDepthFormat() == 126u);
+    r.SetPreferredVulkanDepthFormat(999u); // Invalid format ignored without clobbering 126
+    CHECK(r.GetPreferredVulkanDepthFormat() == 126u);
+    r.SetPreferredVulkanDepthFormat(130u);
+    r.SwapHistoryBuffers();
+    CHECK(r.GetCurrentHistoryIndex() == 1u);
+    r.ForceHistoryReset();
+    CHECK(r.GetCurrentHistoryIndex() == 0u);
+    CHECK(r.ConsumeForceHistoryReset());
+    CHECK(!r.ConsumeForceHistoryReset());
     r.Initialize(3840, 2160);
 
     // DX12 resource lifecycle sanity checks (Item H-02)
@@ -995,6 +1047,15 @@ static void TestPatternScanner() {
     const uint8_t* ripTarget = PatternScanner::ResolveRipRelative(mockMemory + 3, 7, 3);
     const int32_t expectedDisplacement = 0x00003412;
     CHECK(ripTarget == (mockMemory + 3 + 7 + expectedDisplacement));
+
+    // 5. Malformed/empty patterns, buffer-too-short bounds, and wildcard-leading pattern fallback
+    CHECK(!PatternScanner::ParseIdaPattern("", bytes, mask));
+    CHECK(!PatternScanner::ParseIdaPattern("   \t ", bytes, mask));
+    CHECK(!PatternScanner::ParseIdaPattern("48 8Z 05", bytes, mask));
+    CHECK(!PatternScanner::ParseIdaPattern("48 8", bytes, mask));
+    CHECK(PatternScanner::FindIdaPattern(nullptr, 16, "48 8B") == nullptr);
+    CHECK(PatternScanner::FindIdaPattern(mockMemory, 4, "48 8B 05 ? ? ? ?") == nullptr);
+    CHECK(PatternScanner::FindIdaPattern(mockMemory, sizeof(mockMemory), "? 8B 05 ? ? 00 00") == mockMemory + 3);
 }
 
 static void TestCrashHandler(const fs::path& dir) {
@@ -1015,6 +1076,7 @@ int main() {
     TestConfigHardening(dir);
     TestConfigMissingFileAndRoundTrip(dir);
     TestLoggerBufferingAndLevel(dir);
+    TestLoggerFlushAndTruncation(dir);
     TestConfigClampWarnings(dir);
     TestJitter();
     TestCheckerboardGeometry();

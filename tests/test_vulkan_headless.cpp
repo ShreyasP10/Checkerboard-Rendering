@@ -1144,6 +1144,79 @@ int main() {
                 failed = true;
             }
         }
+        // Guided Stage-2 composite (hasGuide = true) + ring-buffer slot wraparound (frames 4, 5 mod 4)
+        for (int s2GuidePass = 0; s2GuidePass < 2 && !failed; ++s2GuidePass) {
+            const float sharpVal = (s2GuidePass == 0) ? 0.0f : 0.25f;
+            const uint32_t s2GuideFrameIdx = 4u + static_cast<uint32_t>(s2GuidePass);
+            cbr::ConfigManager::Get().Modify([sharpVal](cbr::CBRConfig& c) {
+                c.sharpeningStrength = sharpVal;
+            });
+            pfnResetCmdBuf(cmdBuf, 0);
+            VkCommandBufferBeginInfoMin beginGuide{};
+            beginGuide.sType = kVkStructureTypeCommandBufferBeginInfo;
+            beginGuide.flags = kVkCommandBufferUsageOneTimeSubmitBit;
+            pfnBeginCmdBuf(cmdBuf, &beginGuide);
+
+            const uint32_t gOld = rtm.GetVulkanImageLayout(res.swapchainGuide.image);
+            cbr::ReconstructionPass::TransitionImageLayout(
+                cmdBuf, res.swapchainGuide.image, gOld, kVkImageLayoutTransferDstOptimal,
+                kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+                kVkAccessShaderReadBit, kVkAccessTransferWriteBit, res.swapchainGuide.aspectMask);
+            const VkClearColorValueMin guideCol{ { 0.40f, 0.50f, 0.60f, 1.0f } };
+            const VkImageSubresourceRangeMin guideRange{ kVkImageAspectColorBit, 0, 1, 0, 1 };
+            pfnCmdClearColorImage(cmdBuf, res.swapchainGuide.image, kVkImageLayoutTransferDstOptimal, &guideCol, 1, &guideRange);
+            cbr::ReconstructionPass::TransitionImageLayout(
+                cmdBuf, res.swapchainGuide.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+                kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.swapchainGuide.aspectMask);
+
+            pass.DispatchVulkanTonemapPresent(cmdBuf, s2GuideFrameIdx, justWritten2x, true /* hasGuide */, true /* encodeSrgb */);
+            cbr::ReconstructionPass::TransitionImageLayout(
+                cmdBuf, res.presentOut.image, 1 /* GENERAL */, kVkImageLayoutTransferSrcOptimal,
+                kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+                0x40 /* SHADER_WRITE */, kVkAccessTransferReadBit, res.presentOut.aspectMask);
+            VkBufferImageCopyMin copyGuide{};
+            copyGuide.imageSubresource = { kVkImageAspectColorBit, 0, 0, 1 };
+            copyGuide.imageExtent = { kTargetW, kTargetH, 1 };
+            pfnCmdCopyImageToBuffer(cmdBuf, res.presentOut.image, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyGuide);
+            cbr::ReconstructionPass::TransitionImageLayout(
+                cmdBuf, res.presentOut.image, kVkImageLayoutTransferSrcOptimal, 1 /* GENERAL */,
+                kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                kVkAccessTransferReadBit, 0x40 /* SHADER_WRITE */, res.presentOut.aspectMask);
+            pfnEndCmdBuf(cmdBuf);
+
+            VkSubmitInfoMin submitGuide{};
+            submitGuide.sType = kVkStructureTypeSubmitInfo;
+            submitGuide.commandBufferCount = 1;
+            submitGuide.pCommandBuffers = &cmdBuf;
+            pfnQueueSubmit(queue, 1, &submitGuide, nullptr);
+            pfnQueueWaitIdle(queue);
+
+            void* mappedGuide = nullptr;
+            if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mappedGuide) == 0 && mappedGuide) {
+                const auto* halfGuide = static_cast<const uint16_t*>(mappedGuide);
+                size_t validGuide = 0;
+                for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
+                    const float r = HalfToFloat(halfGuide[i * 4 + 0]);
+                    const float g = HalfToFloat(halfGuide[i * 4 + 1]);
+                    const float b = HalfToFloat(halfGuide[i * 4 + 2]);
+                    const float a = HalfToFloat(halfGuide[i * 4 + 3]);
+                    if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
+                        (r > 0.05f || g > 0.05f || b > 0.05f) && std::fabs(a - 1.0f) < 1e-2f) {
+                        ++validGuide;
+                    }
+                }
+                pfnUnmapMem(device, stagingMem);
+                std::cout << "[INFO] 2x MSAA Stage 2 Guided composite subtest (hasGuide=1, sharp=" << sharpVal
+                          << ", frame=" << s2GuideFrameIdx << "): "
+                          << validGuide << "/" << (kTargetW * kTargetH) << " valid pixels.\n";
+                if (validGuide != static_cast<size_t>(kTargetW) * kTargetH) {
+                    failed = true;
+                }
+            } else {
+                failed = true;
+            }
+        }
         cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) { c.sharpeningStrength = 0.0f; });
     }
 
@@ -1332,6 +1405,103 @@ int main() {
                 if (!cleanStep) failed = true;
             }
         }
+
+        // 4) DebugView=1 (CheckerboardMask) Stage 1 + Stage 2 passthrough preserves exact parity mask
+        if (!failed) {
+            rtm.ResetHistory();
+            if (!run2xFrame(6u /* even parity, ring slot 2 */, false, false, 0.0f, 0.0f, 1u, rgba)) failed = true;
+            if (!failed) {
+                size_t whiteOk = 0, darkOk = 0;
+                for (uint32_t y = 0; y < kTargetH; ++y) {
+                    for (uint32_t x = 0; x < kTargetW; ++x) {
+                        const size_t idx = (static_cast<size_t>(y) * kTargetW + x) * 4u;
+                        const bool expActive = (((x ^ y) & 1u) == 0u);
+                        if (expActive && rgba[idx] > 0.90f && rgba[idx + 1] > 0.90f && rgba[idx + 2] > 0.90f) {
+                            ++whiteOk;
+                        } else if (!expActive && rgba[idx] < 0.10f && rgba[idx + 1] < 0.10f && rgba[idx + 2] < 0.10f) {
+                            ++darkOk;
+                        }
+                    }
+                }
+                std::cout << "[INFO] DebugView=1 Stage 1 mask subtest: white=" << whiteOk
+                          << "/1024, dark=" << darkOk << "/1024.\n";
+                if (whiteOk != 1024u || darkOk != 1024u) failed = true;
+            }
+            if (!failed && std::filesystem::exists(spvDir / "cbr_guided_present.spv")) {
+                const uint32_t maskHistIdx = rtm.GetCurrentHistoryIndex() & 1u;
+                pfnResetCmdBuf(cmdBuf, 0);
+                VkCommandBufferBeginInfoMin bMaskS2{};
+                bMaskS2.sType = kVkStructureTypeCommandBufferBeginInfo;
+                bMaskS2.flags = kVkCommandBufferUsageOneTimeSubmitBit;
+                pfnBeginCmdBuf(cmdBuf, &bMaskS2);
+                pass.DispatchVulkanTonemapPresent(cmdBuf, 6u, maskHistIdx, false /* hasGuide */, false /* linear */);
+                cbr::ReconstructionPass::TransitionImageLayout(
+                    cmdBuf, res.presentOut.image, 1 /* GENERAL */, kVkImageLayoutTransferSrcOptimal,
+                    kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+                    0x40 /* SHADER_WRITE */, kVkAccessTransferReadBit, res.presentOut.aspectMask);
+                VkBufferImageCopyMin copyMaskS2{};
+                copyMaskS2.imageSubresource = { kVkImageAspectColorBit, 0, 0, 1 };
+                copyMaskS2.imageExtent = { kTargetW, kTargetH, 1 };
+                pfnCmdCopyImageToBuffer(cmdBuf, res.presentOut.image, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyMaskS2);
+                cbr::ReconstructionPass::TransitionImageLayout(
+                    cmdBuf, res.presentOut.image, kVkImageLayoutTransferSrcOptimal, 1 /* GENERAL */,
+                    kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                    kVkAccessTransferReadBit, 0x40 /* SHADER_WRITE */, res.presentOut.aspectMask);
+                pfnEndCmdBuf(cmdBuf);
+                VkSubmitInfoMin sMaskS2{};
+                sMaskS2.sType = kVkStructureTypeSubmitInfo;
+                sMaskS2.commandBufferCount = 1;
+                sMaskS2.pCommandBuffers = &cmdBuf;
+                pfnQueueSubmit(queue, 1, &sMaskS2, nullptr);
+                pfnQueueWaitIdle(queue);
+                void* mappedMask = nullptr;
+                if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mappedMask) == 0 && mappedMask) {
+                    const auto* hMask = static_cast<const uint16_t*>(mappedMask);
+                    size_t s2White = 0, s2Dark = 0;
+                    for (uint32_t y = 0; y < kTargetH; ++y) {
+                        for (uint32_t x = 0; x < kTargetW; ++x) {
+                            const size_t idx = (static_cast<size_t>(y) * kTargetW + x) * 4u;
+                            const float r = HalfToFloat(hMask[idx]);
+                            const bool expActive = (((x ^ y) & 1u) == 0u);
+                            if (expActive && r > 0.90f) ++s2White;
+                            else if (!expActive && r < 0.10f) ++s2Dark;
+                        }
+                    }
+                    pfnUnmapMem(device, stagingMem);
+                    std::cout << "[INFO] DebugView=1 Stage 2 passthrough subtest: white=" << s2White
+                              << "/1024, dark=" << s2Dark << "/1024.\n";
+                    if (s2White != 1024u || s2Dark != 1024u) failed = true;
+                } else {
+                    failed = true;
+                }
+            }
+        }
+
+        // 5) DebugView=7 (SampleDiff) with identical sample0/sample1 reports clean blue baseline (0, 0, 0.08)
+        if (!failed) {
+            rtm.ResetHistory();
+            if (!run2xFrame(7u /* odd parity, ring slot 3 */, false, false, 0.0f, 0.0f, 7u, rgba)) failed = true;
+            if (!failed) {
+                size_t cleanFloor = 0;
+                for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
+                    const float r = rgba[i * 4 + 0];
+                    const float g = rgba[i * 4 + 1];
+                    const float b = rgba[i * 4 + 2];
+                    const float a = rgba[i * 4 + 3];
+                    if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
+                        r < 0.05f && g < 0.05f && b > 0.04f && b < 0.15f && std::fabs(a - 1.0f) < 1e-2f) {
+                        ++cleanFloor;
+                    }
+                }
+                std::cout << "[INFO] DebugView=7 (SampleDiff) uniform-sample subtest: cleanFloor="
+                          << cleanFloor << "/" << (kTargetW * kTargetH) << ".\n";
+                if (cleanFloor != static_cast<size_t>(kTargetW) * kTargetH) failed = true;
+            }
+        }
+        cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) {
+            c.debugView = 0u;
+            c.sharpeningStrength = 0.0f;
+        });
     }
 
     pfnDeviceWaitIdle(device);
@@ -1459,38 +1629,71 @@ int main() {
 
                 // Stage-2 Guided Present subtest (cbr_guided_present.spv) on 1x single-sample targets
                 if (!failed && std::filesystem::exists(spvDir / "cbr_guided_present.spv")) {
-                    pfnResetCmdBuf(cmdBuf, 0);
-                    pfnBeginCmdBuf(cmdBuf, &beginInfo);
+                    for (int pass1xS2 = 0; pass1xS2 < 2 && !failed; ++pass1xS2) {
+                        const bool useGuide1x = (pass1xS2 == 1);
+                        const float sharp1x = useGuide1x ? 0.25f : 0.0f;
+                        cbr::ConfigManager::Get().Modify([sharp1x](cbr::CBRConfig& c) {
+                            c.sharpeningStrength = sharp1x;
+                        });
+                        pfnResetCmdBuf(cmdBuf, 0);
+                        pfnBeginCmdBuf(cmdBuf, &beginInfo);
 
-                    pass.DispatchVulkanTonemapPresent(cmdBuf, 0u, writtenIdx1x, false /* hasGuide */, true /* encodeSrgb */);
-                    cbr::ReconstructionPass::TransitionImageLayout(
-                        cmdBuf, res1x.presentOut.image, 1 /* GENERAL */, kVkImageLayoutTransferSrcOptimal,
-                        kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
-                        0x40 /* SHADER_WRITE */, kVkAccessTransferReadBit, kVkImageAspectColorBit);
-                    pfnCmdCopyImageToBuffer(cmdBuf, res1x.presentOut.image, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyRegion1x);
-                    pfnEndCmdBuf(cmdBuf);
-
-                    pfnQueueSubmit(queue, 1, &submitInfo, nullptr);
-                    pfnQueueWaitIdle(queue);
-
-                    void* mappedS2 = nullptr;
-                    if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mappedS2) == 0 && mappedS2) {
-                        const auto* halfS2 = static_cast<const uint16_t*>(mappedS2);
-                        size_t finiteS2 = 0;
-                        for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
-                            const float r = HalfToFloat(halfS2[i * 4 + 0]);
-                            const float a = HalfToFloat(halfS2[i * 4 + 3]);
-                            if (std::isfinite(r) && std::isfinite(a) && std::fabs(a - 1.0f) < 1e-2f) ++finiteS2;
+                        if (useGuide1x) {
+                            const uint32_t gOld1x = rtm.GetVulkanImageLayout(res1x.swapchainGuide.image);
+                            cbr::ReconstructionPass::TransitionImageLayout(
+                                cmdBuf, res1x.swapchainGuide.image, gOld1x, kVkImageLayoutTransferDstOptimal,
+                                kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+                                kVkAccessShaderReadBit, kVkAccessTransferWriteBit, res1x.swapchainGuide.aspectMask);
+                            const VkClearColorValueMin guideCol1x{ { 0.40f, 0.60f, 0.80f, 1.0f } };
+                            pfnCmdClearColorImage(cmdBuf, res1x.swapchainGuide.image, kVkImageLayoutTransferDstOptimal,
+                                                  &guideCol1x, 1, &colorRange1x);
+                            cbr::ReconstructionPass::TransitionImageLayout(
+                                cmdBuf, res1x.swapchainGuide.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+                                kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                                kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res1x.swapchainGuide.aspectMask);
                         }
-                        pfnUnmapMem(device, stagingMem);
-                        std::cout << "[INFO] Stage-2 Guided Present subtest (cbr_guided_present.spv): "
-                                  << finiteS2 << "/" << (kTargetW * kTargetH) << " valid pixels.\n";
-                        if (finiteS2 != static_cast<size_t>(kTargetW) * kTargetH) {
+
+                        pass.DispatchVulkanTonemapPresent(cmdBuf, static_cast<uint32_t>(pass1xS2), writtenIdx1x, useGuide1x, true /* encodeSrgb */);
+                        cbr::ReconstructionPass::TransitionImageLayout(
+                            cmdBuf, res1x.presentOut.image, 1 /* GENERAL */, kVkImageLayoutTransferSrcOptimal,
+                            kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+                            0x40 /* SHADER_WRITE */, kVkAccessTransferReadBit, kVkImageAspectColorBit);
+                        pfnCmdCopyImageToBuffer(cmdBuf, res1x.presentOut.image, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyRegion1x);
+                        cbr::ReconstructionPass::TransitionImageLayout(
+                            cmdBuf, res1x.presentOut.image, kVkImageLayoutTransferSrcOptimal, 1 /* GENERAL */,
+                            kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                            kVkAccessTransferReadBit, 0x40 /* SHADER_WRITE */, kVkImageAspectColorBit);
+                        pfnEndCmdBuf(cmdBuf);
+
+                        pfnQueueSubmit(queue, 1, &submitInfo, nullptr);
+                        pfnQueueWaitIdle(queue);
+
+                        void* mappedS2 = nullptr;
+                        if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mappedS2) == 0 && mappedS2) {
+                            const auto* halfS2 = static_cast<const uint16_t*>(mappedS2);
+                            size_t finiteS2 = 0;
+                            for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
+                                const float r = HalfToFloat(halfS2[i * 4 + 0]);
+                                const float g = HalfToFloat(halfS2[i * 4 + 1]);
+                                const float b = HalfToFloat(halfS2[i * 4 + 2]);
+                                const float a = HalfToFloat(halfS2[i * 4 + 3]);
+                                if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
+                                    (r > 0.05f || g > 0.05f || b > 0.05f) && std::fabs(a - 1.0f) < 1e-2f) {
+                                    ++finiteS2;
+                                }
+                            }
+                            pfnUnmapMem(device, stagingMem);
+                            std::cout << "[INFO] Stage-2 Guided Present subtest (cbr_guided_present.spv, hasGuide="
+                                      << (useGuide1x ? 1 : 0) << ", sharp=" << sharp1x << "): "
+                                      << finiteS2 << "/" << (kTargetW * kTargetH) << " valid pixels.\n";
+                            if (finiteS2 != static_cast<size_t>(kTargetW) * kTargetH) {
+                                failed = true;
+                            }
+                        } else {
                             failed = true;
                         }
-                    } else {
-                        failed = true;
                     }
+                    cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) { c.sharpeningStrength = 0.0f; });
                 }
             }
         }

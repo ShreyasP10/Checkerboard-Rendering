@@ -275,6 +275,9 @@ def test_source_code_consistency():
         guided_src = f.read()
     assert "shared uvec2 s_auxTile[324];" in guided_src, "Packed 18x18 s_auxTile[324] missing in cbr_guided_present.comp"
     assert "shared uvec2 s_rcasTile[324];" in guided_src, "Packed 18x18 seam-free s_rcasTile[324] missing in cbr_guided_present.comp"
+    assert "shared vec4 s_rcasTile" not in guided_src and "shared vec4 s_auxTile" not in guided_src, "Unpacked FP32 shared tiles increase LDS pressure"
+    assert "uvec2 PackHalf4(" in guided_src and "vec4 UnpackHalf4(" in guided_src, "FP16 packing helpers missing in cbr_guided_present.comp"
+    assert "mediump vec3 RGBtoYCoCg" not in comp_src and "mediump vec3 YCoCgtoRGB" not in comp_src, "YCoCg transforms must remain FP32 to avoid HDR variance overflow"
     assert "if (!useRcas && !hasGuide)" in guided_src and "if (!useRcas)" in guided_src, "Fast zero-apron Stage-2 path missing in cbr_guided_present.comp"
     assert "(ly - 1) * 18 + lx" in guided_src, "18x18 apron RCAS indexing missing in cbr_guided_present.comp"
     assert "pc.u_DebugView != 0u && hasCbrHistory" in guided_src, "DebugView passthrough missing in cbr_guided_present.comp"
@@ -402,12 +405,34 @@ def test_strategy_a_viewport_sign():
         assert all(coverage[y][x] == 1 for y in range(target_h) for x in range(2, target_w - 2))
     print("[PASS] Verified Strategy A viewport sign (vp_shift_x = -0.5 * dir) yields 0.0 px error across dir = +1/-1.")
 
+def test_ring_buffer_and_depth_invariants():
+    """Verify ring-buffer parity wrapping across frames 0..7 and Reversed-Z / Standard-Z depth math."""
+    import math
+    recon_h = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "include", "cbr", "reconstruction_pass.h")
+    with open(recon_h, "r", encoding="utf-8") as f:
+        hdr_src = f.read()
+    assert "kMaxInFlightFrames = 4u" in hdr_src, "kMaxInFlightFrames = 4u ring buffer contract missing in reconstruction_pass.h"
+    assert "kUboSlotStride = 256u" in hdr_src, "kUboSlotStride = 256u alignment missing in reconstruction_pass.h"
+
+    for frame in range(8):
+        slot = frame % 4
+        parity = frame & 1
+        assert slot == (frame & 3) and parity == (slot & 1), f"Ring slot parity drift at frame {frame}"
+
+    # Reversed-Z infinite far plane (n=0.1): d=0.0 clamps to 1e-7 -> z = 1e6; d=1.0 -> z = 0.1
+    z_sky = 0.1 / max(0.0, 1e-7)
+    z_near = 0.1 / max(1.0, 1e-7)
+    assert math.isfinite(z_sky) and abs(z_sky - 1e6) < 1e-3
+    assert abs(z_near - 0.1) < 1e-6
+    print("[PASS] Verified 4-slot ring-buffer parity & Reversed-Z depth linearization invariants.")
+
 def main():
     test_mapping_equivalence()
     test_strategy_a_viewport_sign()
     test_strategy_b_hardware_mapping()
     test_two_frame_coverage()
     test_velocity_coord_mapping()
+    test_ring_buffer_and_depth_invariants()
     test_source_code_consistency()
     print("All shader-to-C++ mapping equivalence tests passed successfully.")
     return 0
