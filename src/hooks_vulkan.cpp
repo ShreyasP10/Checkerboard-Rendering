@@ -336,8 +336,10 @@ struct MinimalVkPipelineSampleLocationsStateCreateInfoEXT {
     uint32_t                        sampleLocationsEnable;
     MinimalVkSampleLocationsInfoEXT sampleLocationsInfo;
 };
-static_assert(sizeof(MinimalVkPipelineSampleLocationsStateCreateInfoEXT) == (sizeof(void*) == 8 ? 56 : 36),
+static_assert(sizeof(MinimalVkPipelineSampleLocationsStateCreateInfoEXT) == (sizeof(void*) == 8 ? 64 : 40),
               "VkPipelineSampleLocationsStateCreateInfoEXT ABI size mismatch");
+static_assert(offsetof(MinimalVkPipelineSampleLocationsStateCreateInfoEXT, sampleLocationsInfo) == (sizeof(void*) == 8 ? 24 : 12),
+              "VkPipelineSampleLocationsStateCreateInfoEXT::sampleLocationsInfo ABI offset mismatch");
 
 struct MinimalVkPipelineMultisampleStateCreateInfo {
     uint32_t     sType;
