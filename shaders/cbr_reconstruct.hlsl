@@ -401,10 +401,12 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
     float previousDepth = currentDepth;
     float depthDelta = 0.0f;
     bool forceHistoryReset = (g_CameraReserved & 16u) != 0u;
+    bool needsHistory = (g_DebugView == 0u || g_DebugView == 2u);
+    bool isStatic = false;
 
     if (historyUVBad || g_FrameIndex == 0u || forceHistoryReset) {
         isDisoccluded = true; // First frame, forced cut/debug reset, bad velocity/UV, or sample moved outside screen space
-    } else {
+    } else if (needsHistory) {
         // Exact integer texel load: matches GLSL texelFetch(u_HistoryDepth, historyCoord, 0).r without UV rounding (Item M-02)
         int2 historyCoord = clamp(int2(historyUV * g_TargetResolution), int2(0, 0), targetSize - int2(1, 1));
         previousDepth = g_HistoryDepth.Load(int3(historyCoord, 0)).r;
@@ -421,9 +423,10 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         bool prevIsSky = (g_DepthMode == 1u) ? (previousDepth <= 1e-6f) : (previousDepth >= 1.0f - 1e-6f);
         float linScale = (depthBad || isnan(currentLinear)) ? 1.0f : clamp(1.0f + 0.0005f * currentLinear, 1.0f, 5.0f);
         float dynamicTolerance = g_DepthTolerance * linScale;
+        isStatic = dot(velocity, velocity) < 1e-9f && depthDelta < (0.05f * g_DepthTolerance);
         if (depthBad || currIsSky != prevIsSky || (!currIsSky && depthDelta > dynamicTolerance)) {
             isDisoccluded = true;
-        } else {
+        } else if (!isCurrentSampleActive || (isStatic && g_HistoryWeight > 0.0f) || g_DebugView == 2u) {
             historyColor = g_HistoryColor.SampleLevel(g_LinearClampSampler, historyUV, 0.0f);
             if (historyColor.a < 0.5f) {
                 isDisoccluded = true; // Cleared history buffer
@@ -434,12 +437,11 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
     // -------------------------------------------------------------------------
     // 4. Neighbourhood statistics & variance clipping (anti-ghosting)
     // Uses ONLY natively shaded neighbours: samples that do not exist this frame must not enter the statistics.
-    // Clamping is active on both static and moving geometry: static geometry subject to dynamic lighting,
-    // shadows, or moving occluders still requires history bounding to prevent temporal ghosting.
-    // Variance clipping is bypassed on strictly static geometry with sub-tolerance depth variance.
+    // Skipped for debug overlays and moving active pixels (which take 100% currentColor).
     // -------------------------------------------------------------------------
-    bool isStatic = dot(velocity, velocity) < 1e-9f && depthDelta < (0.05f * g_DepthTolerance);
-    if (!isDisoccluded && g_EnableColorClamping != 0u) {
+    bool needVarianceClamp = (g_DebugView == 0u) && !isDisoccluded && (g_EnableColorClamping != 0u) &&
+                             (!isCurrentSampleActive || (isStatic && g_HistoryWeight > 0.0f));
+    if (needVarianceClamp) {
         float3 colorMin = float3(1e6f, 1e6f, 1e6f);
         float3 colorMax = float3(-1e6f, -1e6f, -1e6f);
         float3 m1 = float3(0.0f, 0.0f, 0.0f);
@@ -580,8 +582,8 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         finalColor = fallback;
     }
 
-    // 5-tap RCAS contrast-adaptive sharpening (Section 5.6; bypassed when 0.0 or debug overlay active)
-    if (g_SharpeningStrength > 0.0f && g_DebugView == 0u) {
+    // 5-tap RCAS contrast-adaptive sharpening (Section 5.6; bypassed when 0.0, suppressed by Stage 2 via bit 5, or debug overlay active)
+    if (g_SharpeningStrength > 0.0f && g_DebugView == 0u && (g_CameraReserved & 32u) == 0u) {
         float3 rc0 = cardinalColor[0];
         float3 rc1 = cardinalColor[1];
         float3 rc2 = cardinalColor[2];
@@ -647,7 +649,11 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         CbrSample dbg;
         dbg.isActive = true;
         dbg.quarter = qCoord;
+#ifdef CBR_SINGLE_SAMPLE
         dbg.sampleIdx = 0;
+#else
+        dbg.sampleIdx = 1 - (pixelCoord.y & 1);
+#endif
         finalColor = FetchColor(dbg);
     } else if (g_DebugView == 5u) {
         // Spatial baseline resolve: average of 4 cardinal samples for reconstructed pixels

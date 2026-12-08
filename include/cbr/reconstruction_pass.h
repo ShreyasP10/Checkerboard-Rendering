@@ -185,7 +185,7 @@ public:
     void* GetDescriptorPool() const { return m_descriptorPool; }
     void* GetDescriptorSet(uint32_t index = 0) const {
         assert(index < 2u);
-        return m_descriptorSets[index < 2u ? index : 0u];
+        return m_descriptorSets[index < 2u ? index : 0u][0];
     }
     void* GetDX12RootSignature() const { return m_d3d12RootSignature; }
     void* GetDX12PipelineState() const { return m_d3d12PipelineState; }
@@ -213,6 +213,9 @@ private:
     std::atomic<bool>     m_forceStrategyA{ false };
     std::filesystem::path m_shaderDir;
 
+    static constexpr uint32_t kMaxInFlightFrames = 4u;
+    static constexpr size_t   kUboSlotStride = 256u;
+
     void* m_device{ nullptr };
     void* m_pipeline{ nullptr };
     void* m_presentPipeline{ nullptr };
@@ -220,8 +223,8 @@ private:
     void* m_pipelineLayout{ nullptr };
     void* m_descriptorSetLayout{ nullptr };
     void* m_descriptorPool{ nullptr };
-    void* m_descriptorSets[2]{ nullptr, nullptr };
-    void* m_presentDescriptorSets[2]{ nullptr, nullptr };
+    void* m_descriptorSets[2][kMaxInFlightFrames]{};
+    void* m_presentDescriptorSets[2][kMaxInFlightFrames]{};
 
     // Cached Vulkan device function pointers to avoid GetProcAddress overhead in render hot loop
     using PFN_CmdPipelineBarrier = void (*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, const void*, uint32_t, const void*, uint32_t, const void*);
@@ -277,8 +280,8 @@ private:
 
     // Vulkan & CPU reconstruction duration telemetry (Item M-05)
     void*                     m_vkPhysicalDevice{ nullptr };
-    void*                     m_vkQueryPools[2]{ nullptr, nullptr };
-    bool                      m_vkQueryRecorded[2][2]{ { false, false }, { false, false } };
+    void*                     m_vkQueryPools[kMaxInFlightFrames]{};
+    bool                      m_vkQueryRecorded[2][kMaxInFlightFrames]{};
     float                     m_vkTimestampPeriodNs{ 0.0f };
     std::atomic<float>        m_lastDispatchDurationMs{ 0.0f };
     std::atomic<float>        m_lastPresentDurationMs{ 0.0f };

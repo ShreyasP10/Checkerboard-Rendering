@@ -330,6 +330,15 @@ struct MinimalVkSampleLocationsInfoEXT {
     const MinimalVkSampleLocationEXT* pSampleLocations;
 };
 
+struct MinimalVkPipelineSampleLocationsStateCreateInfoEXT {
+    uint32_t                        sType;
+    const void*                     pNext;
+    uint32_t                        sampleLocationsEnable;
+    MinimalVkSampleLocationsInfoEXT sampleLocationsInfo;
+};
+static_assert(sizeof(MinimalVkPipelineSampleLocationsStateCreateInfoEXT) == (sizeof(void*) == 8 ? 56 : 36),
+              "VkPipelineSampleLocationsStateCreateInfoEXT ABI size mismatch");
+
 struct MinimalVkPipelineMultisampleStateCreateInfo {
     uint32_t     sType;
     const void*  pNext;
@@ -1381,9 +1390,11 @@ int Hooked_vkQueuePresentKHR(void* queue, const void* pPresentInfo) {
 
     int result = g_Original_vkQueuePresentKHR(queue, pPresentInfo);
 
-    try {
-        CBREngine::Get().OnPostPresent(presentTarget);
-    } catch (...) {
+    if (result >= 0) {
+        try {
+            CBREngine::Get().OnPostPresent(presentTarget);
+        } catch (...) {
+        }
     }
     return result;
 }
@@ -1455,6 +1466,13 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
     }
 
     if (result == 0) { // VK_SUCCESS
+        if (pSwapchain) {
+            void* createdSwapchain = nullptr;
+            std::memcpy(&createdSwapchain, pSwapchain, sizeof(createdSwapchain));
+            if (createdSwapchain) {
+                g_activeSwapchain.store(createdSwapchain, std::memory_order_release);
+            }
+        }
         if (hasValidInfo) {
             g_swapchainFormat.store(swpFmt, std::memory_order_release);
             g_swapchainUsage.store(swpUsage, std::memory_order_release);
@@ -1669,25 +1687,42 @@ void Hooked_vkDestroyDevice(void* device, const void* pAllocator) {
 
 void Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAllocator) {
     if (swapchain) {
+        std::vector<void*> retiredImages;
+        bool noRemainingSwapchains = false;
         {
             std::lock_guard<std::mutex> lock(g_swapchainMutex);
-            g_swapchainImages.erase(swapchain);
+            auto it = g_swapchainImages.find(swapchain);
+            if (it != g_swapchainImages.end()) {
+                retiredImages.swap(it->second);
+                g_swapchainImages.erase(it);
+            }
+            noRemainingSwapchains = g_swapchainImages.empty();
         }
-        void* activeSc = g_activeSwapchain.load();
-        if (activeSc == swapchain) {
-            g_activeSwapchain.store(nullptr);
-            g_activeImageIndex.store(0);
+        if (!retiredImages.empty()) {
+            std::lock_guard<std::mutex> attLock(g_attachmentMutex);
+            for (void* img : retiredImages) {
+                if (img) {
+                    g_images.erase(img);
+                }
+            }
         }
-        g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
-        // Preserve device-lifetime g_images/g_imageViews/g_framebuffers/g_renderPasses across swapchain
-        // recreations: RDR2 creates VkRenderPass and offscreen G-Buffer/HDR handles once per device and reuses
-        // them across Alt+Tab / fullscreen toggles. Individual vkDestroy* hooks and vkCreateDevice clear stale handles.
-        // Item M-08: Reset pass slot tracking metadata on swapchain destruction
-        ResetAllPassSlots();
-        g_diagF1Cap.Reset();
-        g_diag2xCap.Reset();
-        ResetNativeQuarterFrameState();
-        CBR_LOG_INFO("Vulkan swapchain %p destroyed; resources purged from tracking map.", swapchain);
+        void* activeSc = g_activeSwapchain.load(std::memory_order_acquire);
+        const bool isActiveSwapchain = (activeSc == swapchain);
+        if (isActiveSwapchain) {
+            g_activeSwapchain.store(nullptr, std::memory_order_release);
+            g_activeImageIndex.store(0, std::memory_order_release);
+        }
+        if (isActiveSwapchain || noRemainingSwapchains) {
+            g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
+            // Preserve device-lifetime offscreen handles across swapchain recreation; only reset
+            // frame/pass state when tearing down the active/last swapchain (not retired oldSwapchain).
+            ResetAllPassSlots();
+            g_diagF1Cap.Reset();
+            g_diag2xCap.Reset();
+            ResetNativeQuarterFrameState();
+        }
+        CBR_LOG_INFO("Vulkan swapchain %p destroyed (active=%d); %zu retired image(s) purged.",
+                     swapchain, isActiveSwapchain ? 1 : 0, retiredImages.size());
     }
     if (g_Original_vkDestroySwapchainKHR) {
         g_Original_vkDestroySwapchainKHR(device, swapchain, pAllocator);
@@ -2244,7 +2279,7 @@ inline void HandleSetViewportCommon(void* commandBuffer, uint32_t firstViewport,
     const bool isFullTarget = RenderTargetManager::Get().IsTargetInterceptCandidate(vpW, vpH, 0);
     const bool isQuarterExtent = (dims.msaaSamples == 2u && vpW == dims.quarterWidth && vpH == dims.quarterHeight);
 
-    if (viewportCount == 1 && isFullTarget && CanDownscaleCommandBuffer(commandBuffer)) {
+    if (firstViewport == 0u && viewportCount == 1 && isFullTarget && CanDownscaleCommandBuffer(commandBuffer)) {
         CBREngine::Get().MarkCandidatePassActive(commandBuffer);
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
@@ -2327,7 +2362,7 @@ inline void HandleSetScissorCommon(void* commandBuffer, uint32_t firstScissor, u
     const bool isFullTarget = RenderTargetManager::Get().IsTargetInterceptCandidate(
         pScissors[0].extent.width, pScissors[0].extent.height, 0);
 
-    if (scissorCount == 1 && isFullTarget && CanDownscaleCommandBuffer(commandBuffer)) {
+    if (firstScissor == 0u && scissorCount == 1 && isFullTarget && CanDownscaleCommandBuffer(commandBuffer)) {
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
             slot->savedScissor = pScissors[0];
@@ -2340,7 +2375,7 @@ inline void HandleSetScissorCommon(void* commandBuffer, uint32_t firstScissor, u
         return;
     }
 
-    if (scissorCount == 1 && isFullTarget) {
+    if (firstScissor == 0u && scissorCount == 1 && isFullTarget) {
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
             slot->savedScissor = pScissors[0];
@@ -3021,9 +3056,28 @@ inline void HandleBeginRenderingCommon(void* commandBuffer, const void* pRenderi
             if (!dynViews.empty()) {
                 resolved = ResolveAttachmentViews(dynViews, nullptr, nullptr);
             }
-            const bool hasHdrAndDepth = (resolved.colorImage != nullptr) &&
-                                        (resolved.depthImage != nullptr) &&
-                                        IsHdrColorFormat(static_cast<int32_t>(resolved.colorMeta.format));
+            if (info.colorAttachmentCount > 0u && info.colorAttachmentCount < 16u && info.pColorAttachments) {
+                MinimalVkRenderingAttachmentInfo firstColorAtt{};
+                std::memcpy(&firstColorAtt, &info.pColorAttachments[0], sizeof(firstColorAtt));
+                if (firstColorAtt.imageLayout != 0u) {
+                    resolved.colorFinalLayout = firstColorAtt.imageLayout;
+                    resolved.colorInitialLayout = firstColorAtt.imageLayout;
+                }
+                resolved.colorLoadOp = firstColorAtt.loadOp;
+                resolved.rpColorCount = info.colorAttachmentCount;
+            }
+            if (info.pDepthAttachment) {
+                MinimalVkRenderingAttachmentInfo depthAtt{};
+                std::memcpy(&depthAtt, info.pDepthAttachment, sizeof(depthAtt));
+                if (depthAtt.imageLayout != 0u) {
+                    resolved.depthFinalLayout = depthAtt.imageLayout;
+                }
+            }
+            resolved.rpHasDepth = (resolved.depthImage != nullptr);
+            resolved.rpHasHdrColor = (resolved.colorImage != nullptr) &&
+                                     IsHdrColorFormat(static_cast<int32_t>(resolved.colorMeta.format));
+            resolved.rpHasMsaa2x = (resolved.colorMeta.samples == 2u) || (resolved.depthMeta.samples == 2u);
+            const bool hasHdrAndDepth = resolved.rpHasHdrColor && resolved.rpHasDepth;
             q = PrepareCandidatePassBegin(commandBuffer, nullptr, nullptr, w, h, resolved, matching, hasHdrAndDepth);
             if (matching && w == dims.fullWidth && h == dims.fullHeight && resolved.colorIsSwapchain) {
                 TryConsumeNativeQuarterComposite(commandBuffer, resolved, w, h);
@@ -3620,7 +3674,7 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                 }
 
                 auto& rtm = RenderTargetManager::Get();
-                if (rtm.AreVulkanResourcesCreated()) {
+                if (rtm.AreVulkanResourcesCreated() && !CBREngine::Get().HasDispatchedThisFrame()) {
                     const auto& res = rtm.GetVulkanResources();
                     const auto dims = rtm.GetDimensions();
 
@@ -3642,6 +3696,9 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
 
                     // Step 2: Transition layouts and execute CBR reconstruction compute dispatch
                     CBREngine::Get().OnScenePassEnd(commandBuffer);
+                    if (!CBREngine::Get().HasDispatchedThisFrame()) {
+                        return;
+                    }
 
                     // Step 3: Upscale and blit reconstructed full-resolution output back ONLY into the offscreen 1x scene HDR attachment (Item C-04).
                     // Never blit to a swapchain backbuffer or multi-sampled image, and never emit PRESENT_SRC_KHR mid-frame.
@@ -3906,19 +3963,28 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
     }
 
     const auto psoConfig = ConfigManager::Get().GetConfig();
+    const bool wireStrategyBPso = (psoConfig.samplingStrategy == SamplingStrategy::StrategyB) &&
+                                  !ReconstructionPass::Get().IsForcingStrategyA();
     if (CBREngine::Get().IsEnabled() &&
-        g_sampleRateShadingActive.load(std::memory_order_acquire) &&
+        (g_sampleRateShadingActive.load(std::memory_order_acquire) || wireStrategyBPso) &&
         psoConfig.msaaSamples == 2u &&
         pCreateInfos && createInfoCount > 0u && createInfoCount <= 4096u) {
         constexpr uint32_t kVkStructureTypeGraphicsPipelineCreateInfo = 28u;
         constexpr uint32_t kVkStructureTypePipelineMultisampleStateCreateInfo = 24u;
         constexpr uint32_t kVkStructureTypePipelineDepthStencilStateCreateInfo = 25u;
         constexpr uint32_t kVkStructureTypePipelineColorBlendStateCreateInfo = 26u;
+        constexpr uint32_t kVkDynamicStateDepthWriteEnable = 1000267008u;
+        static constexpr MinimalVkSampleLocationEXT kDefaultStrategyBLocations[2] = {
+            { 0.75f, 0.75f }, { 0.25f, 0.25f }
+        };
         bool anyModified = false;
         uint32_t modCountBatch = 0u;
         uint32_t scopedOutBatch = 0u;
         std::vector<MinimalVkGraphicsPipelineCreateInfo> modInfos(createInfoCount);
         std::vector<MinimalVkPipelineMultisampleStateCreateInfo> modMs(createInfoCount);
+        std::vector<MinimalVkPipelineSampleLocationsStateCreateInfoEXT> modSampleLocs(createInfoCount);
+        std::vector<MinimalVkPipelineDynamicStateCreateInfo> modDynInfos(createInfoCount);
+        std::vector<std::vector<uint32_t>> modDynStates(createInfoCount);
 
         for (uint32_t i = 0u; i < createInfoCount; ++i) {
             modInfos[i] = pCreateInfos[i];
@@ -3929,6 +3995,8 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
                     modMs[i].rasterizationSamples == kVkSampleCount2Bit) {
                     g_pso2xTotalCount.fetch_add(1u, std::memory_order_relaxed);
                     bool dynamicViewport = false;
+                    bool dynamicDepthWrite = false;
+                    bool hasDynamicSampleLoc = false;
                     if (modInfos[i].pDynamicState != nullptr) {
                         MinimalVkPipelineDynamicStateCreateInfo dynInfo{};
                         std::memcpy(&dynInfo, modInfos[i].pDynamicState, sizeof(dynInfo));
@@ -3942,7 +4010,10 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
                                 std::memcpy(&dynState, &dynInfo.pDynamicStates[dIdx], sizeof(dynState));
                                 if (dynState == kVkDynamicStateViewport || dynState == kVkDynamicStateViewportWithCount) {
                                     dynamicViewport = true;
-                                    break;
+                                } else if (dynState == kVkDynamicStateDepthWriteEnable) {
+                                    dynamicDepthWrite = true;
+                                } else if (dynState == kVkDynamicStateSampleLocationsEXT) {
+                                    hasDynamicSampleLoc = true;
                                 }
                             }
                         }
@@ -3951,52 +4022,84 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
                         g_pso2xStaticViewportCount.fetch_add(1u, std::memory_order_relaxed);
                     }
 
-                    if (modMs[i].sampleShadingEnable == 0u || modMs[i].minSampleShading < 0.99f) {
-                        bool applySampleShading = true;
-                        if (psoConfig.scopeSampleRateShading) {
-                            bool depthWrites = false;
-                            if (modInfos[i].pDepthStencilState != nullptr) {
-                                MinimalVkPipelineDepthStencilStateCreateInfo ds{};
-                                std::memcpy(&ds, modInfos[i].pDepthStencilState, sizeof(ds));
-                                if (ds.sType == kVkStructureTypePipelineDepthStencilStateCreateInfo && ds.depthWriteEnable != 0u) {
-                                    depthWrites = true;
-                                }
-                            }
-                            bool mrtColors = false;
-                            if (modInfos[i].pColorBlendState != nullptr) {
-                                MinimalVkPipelineColorBlendStateCreateInfo cb{};
-                                std::memcpy(&cb, modInfos[i].pColorBlendState, sizeof(cb));
-                                if (cb.sType == kVkStructureTypePipelineColorBlendStateCreateInfo && cb.attachmentCount >= 2u) {
-                                    mrtColors = true;
-                                }
-                            }
-                            bool rpHdr2x = false;
-                            if (modInfos[i].renderPass != nullptr) {
-                                std::lock_guard<std::mutex> rpLock(g_attachmentMutex);
-                                auto rpIt = g_renderPasses.find(modInfos[i].renderPass);
-                                if (rpIt != g_renderPasses.end()) {
-                                    if (rpIt->second.colorCount >= 2u) {
-                                        mrtColors = true;
-                                    }
-                                    if (rpIt->second.hasHdrColor && rpIt->second.hasMsaa2x) {
-                                        rpHdr2x = true;
-                                    }
-                                }
-                            }
-                            const bool alphaToCoverage = (modMs[i].alphaToCoverageEnable != 0u);
-                            const bool hasInspectableState = (modInfos[i].pDepthStencilState != nullptr) ||
-                                                             (modInfos[i].pColorBlendState != nullptr) ||
-                                                             (modInfos[i].renderPass != nullptr);
-                            // Keep 2x per-sample shading active for deferred lighting pipelines targeting 2x HDR color (rpHdr2x),
-                            // while excluding auxiliary non-HDR single-target passes that do not write depth.
-                            if (hasInspectableState && !depthWrites && !mrtColors && !alphaToCoverage && !rpHdr2x) {
-                                applySampleShading = false;
-                                ++scopedOutBatch;
-                                g_pso2xExcludedCount.fetch_add(1u, std::memory_order_relaxed);
+                    bool isGeometryPipeline = true;
+                    if (psoConfig.scopeSampleRateShading) {
+                        bool depthWrites = dynamicDepthWrite;
+                        if (!depthWrites && modInfos[i].pDepthStencilState != nullptr) {
+                            MinimalVkPipelineDepthStencilStateCreateInfo ds{};
+                            std::memcpy(&ds, modInfos[i].pDepthStencilState, sizeof(ds));
+                            if (ds.sType == kVkStructureTypePipelineDepthStencilStateCreateInfo && ds.depthWriteEnable != 0u) {
+                                depthWrites = true;
                             }
                         }
+                        bool mrtColors = false;
+                        if (modInfos[i].pColorBlendState != nullptr) {
+                            MinimalVkPipelineColorBlendStateCreateInfo cb{};
+                            std::memcpy(&cb, modInfos[i].pColorBlendState, sizeof(cb));
+                            if (cb.sType == kVkStructureTypePipelineColorBlendStateCreateInfo && cb.attachmentCount >= 2u) {
+                                mrtColors = true;
+                            }
+                        }
+                        bool rpHdr2x = false;
+                        if (modInfos[i].renderPass != nullptr) {
+                            std::lock_guard<std::mutex> rpLock(g_attachmentMutex);
+                            auto rpIt = g_renderPasses.find(modInfos[i].renderPass);
+                            if (rpIt != g_renderPasses.end()) {
+                                if (rpIt->second.colorCount >= 2u) {
+                                    mrtColors = true;
+                                }
+                                if (rpIt->second.hasHdrColor && rpIt->second.hasMsaa2x) {
+                                    rpHdr2x = true;
+                                }
+                            }
+                        }
+                        const bool alphaToCoverage = (modMs[i].alphaToCoverageEnable != 0u);
+                        const bool hasInspectableState = (modInfos[i].pDepthStencilState != nullptr) ||
+                                                         (modInfos[i].pColorBlendState != nullptr) ||
+                                                         (modInfos[i].renderPass != nullptr);
+                        if (hasInspectableState && !depthWrites && !mrtColors && !alphaToCoverage && !rpHdr2x) {
+                            isGeometryPipeline = false;
+                            ++scopedOutBatch;
+                            g_pso2xExcludedCount.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
 
-                        if (applySampleShading) {
+                    if (wireStrategyBPso && isGeometryPipeline) {
+                        modSampleLocs[i].sType = kVkStructureTypePipelineSampleLocationsStateCreateInfoEXT;
+                        modSampleLocs[i].pNext = modMs[i].pNext;
+                        modSampleLocs[i].sampleLocationsEnable = 1u;
+                        modSampleLocs[i].sampleLocationsInfo.sType = kVkStructureTypeSampleLocationsInfoEXT;
+                        modSampleLocs[i].sampleLocationsInfo.pNext = nullptr;
+                        modSampleLocs[i].sampleLocationsInfo.sampleLocationsPerPixel = kVkSampleCount2Bit;
+                        modSampleLocs[i].sampleLocationsInfo.sampleLocationGridSize = { 1u, 1u };
+                        modSampleLocs[i].sampleLocationsInfo.sampleLocationsCount = 2u;
+                        modSampleLocs[i].sampleLocationsInfo.pSampleLocations = kDefaultStrategyBLocations;
+                        modMs[i].pNext = &modSampleLocs[i];
+                        modInfos[i].pMultisampleState = &modMs[i];
+                        if (!hasDynamicSampleLoc) {
+                            constexpr uint32_t kVkStructureTypePipelineDynamicStateCreateInfo = 27u;
+                            if (modInfos[i].pDynamicState != nullptr) {
+                                std::memcpy(&modDynInfos[i], modInfos[i].pDynamicState, sizeof(modDynInfos[i]));
+                                if (modDynInfos[i].sType == kVkStructureTypePipelineDynamicStateCreateInfo &&
+                                    modDynInfos[i].dynamicStateCount > 0u && modDynInfos[i].dynamicStateCount <= 64u &&
+                                    modDynInfos[i].pDynamicStates != nullptr) {
+                                    modDynStates[i].assign(modDynInfos[i].pDynamicStates,
+                                                           modDynInfos[i].pDynamicStates + modDynInfos[i].dynamicStateCount);
+                                }
+                            } else {
+                                modDynInfos[i].sType = kVkStructureTypePipelineDynamicStateCreateInfo;
+                            }
+                            modDynStates[i].push_back(kVkDynamicStateSampleLocationsEXT);
+                            modDynInfos[i].dynamicStateCount = static_cast<uint32_t>(modDynStates[i].size());
+                            modDynInfos[i].pDynamicStates = modDynStates[i].data();
+                            modInfos[i].pDynamicState = &modDynInfos[i];
+                        }
+                        anyModified = true;
+                    }
+
+                    if (g_sampleRateShadingActive.load(std::memory_order_acquire) &&
+                        (modMs[i].sampleShadingEnable == 0u || modMs[i].minSampleShading < 0.99f)) {
+                        if (isGeometryPipeline) {
                             modMs[i].sampleShadingEnable = 1u;
                             modMs[i].minSampleShading = 1.0f;
                             modInfos[i].pMultisampleState = &modMs[i];

@@ -102,11 +102,13 @@ void LogRageSettingsDiagnostics(const CBRConfig& cfg) {
         const std::string prefix = "<" + tag + " ";
         const size_t p0 = xml.find(prefix);
         if (p0 == std::string::npos) return {};
+        const size_t tagEnd = xml.find('>', p0);
+        if (tagEnd == std::string::npos) return {};
         const size_t valPos = xml.find("value=\"", p0);
-        if (valPos == std::string::npos || valPos - p0 > 64u) return {};
+        if (valPos == std::string::npos || valPos >= tagEnd) return {};
         const size_t start = valPos + 7u;
         const size_t end = xml.find('"', start);
-        if (end == std::string::npos) return {};
+        if (end == std::string::npos || end >= tagEnd) return {};
         return xml.substr(start, end - start);
     };
 

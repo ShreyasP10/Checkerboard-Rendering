@@ -93,6 +93,7 @@ jobs:
             throw "Windows SDK dxc.exe not found under C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe"
           }
           Write-Host "Compiling HLSL SM 6.0 DXIL with $dxc"
+          Split-Path -Path $dxc -Parent | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & $dxc -T cs_6_0 -E CSMain shaders/cbr_reconstruct.hlsl -Fo shaders/cbr_reconstruct.dxil
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $dxc -T cs_6_0 -E CSMain -D CBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.hlsl -Fo shaders/cbr_reconstruct_1x.dxil

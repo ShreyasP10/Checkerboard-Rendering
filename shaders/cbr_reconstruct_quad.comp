@@ -345,10 +345,12 @@ void ResolvePixel(
     float previousDepth = currentDepth;
     float depthDelta = 0.0;
     bool forceHistoryReset = (cam.u_CameraReserved & 16u) != 0u;
+    bool needsHistory = (pc.u_DebugView == 0u || pc.u_DebugView == 2u);
+    bool isStatic = false;
 
     if (historyUVBad || pc.u_FrameIndex == 0u || forceHistoryReset) {
         isDisoccluded = true;
-    } else {
+    } else if (needsHistory) {
         ivec2 historyCoord = clamp(ivec2(historyUV * pc.u_TargetResolution), ivec2(0), targetSize - ivec2(1));
         previousDepth = texelFetch(u_HistoryDepth, historyCoord, 0).r;
         float prevLin = LinearizeDepth(previousDepth);
@@ -364,16 +366,18 @@ void ResolvePixel(
         bool prevIsSky = (pc.u_DepthMode == 1u) ? (previousDepth <= 1e-6) : (previousDepth >= 1.0 - 1e-6);
         float linScale = (depthBad || isnan(currentLinear)) ? 1.0 : clamp(1.0 + 0.0005 * currentLinear, 1.0, 5.0);
         float dynamicTolerance = pc.u_DepthTolerance * linScale;
+        isStatic = dot(velocity, velocity) < 1e-9 && depthDelta < (0.05 * pc.u_DepthTolerance);
         if (depthBad || currIsSky != prevIsSky || (!currIsSky && depthDelta > dynamicTolerance)) {
             isDisoccluded = true;
-        } else {
+        } else if (!isCurrentSampleActive || (isStatic && pc.u_HistoryWeight > 0.0) || pc.u_DebugView == 2u) {
             historyColor = textureLod(u_HistoryColor, historyUV, 0.0);
             if (historyColor.a < 0.5) isDisoccluded = true;
         }
     }
 
-    const bool isStatic = dot(velocity, velocity) < 1e-9 && depthDelta < (0.05 * pc.u_DepthTolerance);
-    if (!isDisoccluded && pc.u_EnableColorClamping != 0u) {
+    bool needVarianceClamp = (pc.u_DebugView == 0u) && !isDisoccluded && (pc.u_EnableColorClamping != 0u) &&
+                             (!isCurrentSampleActive || (isStatic && pc.u_HistoryWeight > 0.0));
+    if (needVarianceClamp) {
         vec3 colorMin = vec3(1e6);
         vec3 colorMax = vec3(-1e6);
         vec3 m1 = vec3(0.0);
@@ -496,8 +500,8 @@ void ResolvePixel(
         finalColor = fallback;
     }
 
-    // 5-tap RCAS contrast-adaptive sharpening (Section 5.6; bypassed when 0.0 or debug overlay active)
-    if (cam.u_SharpeningStrength > 0.0 && pc.u_DebugView == 0u) {
+    // 5-tap RCAS contrast-adaptive sharpening (Section 5.6; bypassed when 0.0, suppressed by Stage 2 via bit 5, or debug overlay active)
+    if (cam.u_SharpeningStrength > 0.0 && pc.u_DebugView == 0u && (cam.u_CameraReserved & 32u) == 0u) {
         vec3 rc0 = cardinalColor[0];
         vec3 rc1 = cardinalColor[1];
         vec3 rc2 = cardinalColor[2];
@@ -555,7 +559,11 @@ void ResolvePixel(
         CbrSample dbg;
         dbg.isActive = true;
         dbg.quarter = qCoord;
+#ifdef CBR_SINGLE_SAMPLE
         dbg.sampleIdx = 0;
+#else
+        dbg.sampleIdx = 1 - (pixelCoord.y & 1);
+#endif
         finalColor = FetchColor(dbg);
     } else if (pc.u_DebugView == 5u) {
         finalColor = isCurrentSampleActive ? currentColor : (cardinalColor[0] + cardinalColor[1] + cardinalColor[2] + cardinalColor[3]) * 0.25;

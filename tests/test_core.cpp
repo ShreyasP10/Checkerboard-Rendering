@@ -781,6 +781,11 @@ static void TestRenderTargets() {
     CHECK(!RenderTargetManager::ValidateImageTransfer(smallHeightColor, singleSampleColor, true)); // srcHeight < dstHeight rejected (VUID-00244)
     CHECK(!RenderTargetManager::ValidateImageTransfer(singleSampleColor, depthMetaDst, true)); // color -> depth blit disallowed
 
+    // Odd extent initialization must round up to even (matching OnSwapchainRecreated)
+    r.Initialize(1919, 1079);
+    CHECK(r.GetDimensions().fullWidth == 1920 && r.GetDimensions().fullHeight == 1080);
+    r.Initialize(3840, 2160);
+
     // DX12 resource lifecycle sanity checks (Item H-02)
     CHECK(!r.AreDX12ResourcesCreated());
     CHECK(!r.CreateDX12Resources(nullptr));

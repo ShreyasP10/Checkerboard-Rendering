@@ -79,6 +79,8 @@ private:
     std::thread              m_workerThread;
     std::atomic<bool>        m_running{ false };
     std::atomic<bool>        m_flushRequested{ false };
+    uint64_t                 m_flushSeq{ 0 };
+    uint64_t                 m_flushCompletedSeq{ 0 };
     bool                     m_initialized{ false };
     bool                     m_disabled{ false };
     LogLevel                 m_minLevel{ LogLevel::Info };

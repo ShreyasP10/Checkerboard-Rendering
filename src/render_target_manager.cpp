@@ -326,6 +326,14 @@ void RenderTargetManager::Initialize(uint32_t width, uint32_t height) {
         CBR_LOG_ERROR("RenderTargetManager::Initialize rejected invalid %ux%u (must be 2..16384).", width, height);
         return;
     }
+    const uint32_t evenW = MakeEvenUp(width);
+    const uint32_t evenH = MakeEvenUp(height);
+    if (evenW != width || evenH != height) {
+        CBR_LOG_INFO("RenderTargetManager::Initialize rounded odd extent (%ux%u) to even (%ux%u) for 2x MSAA symmetry.",
+                     width, height, evenW, evenH);
+    }
+    width = evenW;
+    height = evenH;
     TargetDimensions dims{};
     dims.fullWidth = width;
     dims.fullHeight = height;

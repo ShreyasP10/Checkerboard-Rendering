@@ -44,7 +44,7 @@ void DefaultTelemetryHudCallback(const OverlayMetrics& metrics) {
         s_lastOutputFrame.store(metrics.currentFrame, std::memory_order_relaxed);
         const double frameMs = s_smoothedFrameMs.load(std::memory_order_relaxed);
         const double fps = (frameMs > 0.01) ? (1000.0 / frameMs) : 0.0;
-        const std::string text = UIOverlay::Get().GetFormattedTelemetry();
+        const std::string text = UIOverlay::Get().FormatTelemetry(metrics);
 #if defined(_WIN32)
         char perfLine[192];
         std::snprintf(perfLine, sizeof(perfLine),
@@ -241,11 +241,12 @@ void UIOverlay::RegisterHudRenderCallback(HudRenderCallback callback) {
     m_hudCallback.store(callback, std::memory_order_release);
 }
 
-std::string UIOverlay::GetFormattedTelemetry() const {
-    const auto m = GetCurrentMetrics();
-    const auto& config = ConfigManager::Get().GetConfig();
+std::string UIOverlay::FormatTelemetry(const OverlayMetrics& m) const {
+    const auto config = ConfigManager::Get().GetConfig();
     const uint32_t msaa = RenderTargetManager::Get().GetDimensions().msaaSamples;
-    const char* activeLabel = (msaa == 1u) ? "ACTIVE (1x Spatial EASU+RCAS; No CBR)" : "ACTIVE (Checkerboard 2x MSAA)";
+    const char* activeLabel = !m.isHooked
+        ? "STANDBY (Awaiting graphics hook)"
+        : ((msaa == 1u) ? "ACTIVE (1x Spatial EASU+RCAS; No CBR)" : "ACTIVE (Checkerboard 2x MSAA)");
     static constexpr const char* kModeNames[8] = {
         "Normal", "CheckerboardMask", "DisocclusionHeatmap",
         "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr", "SampleDiff"
@@ -279,6 +280,10 @@ std::string UIOverlay::GetFormattedTelemetry() const {
                   config.mipLodBias,
                   (config.colorSpace == ColorSpace::RGB) ? "RGB" : ((config.colorSpace == ColorSpace::ICtCp) ? "ICtCp" : "YCoCg"));
     return std::string(buf);
+}
+
+std::string UIOverlay::GetFormattedTelemetry() const {
+    return FormatTelemetry(GetCurrentMetrics());
 }
 
 void UIOverlay::Render() {

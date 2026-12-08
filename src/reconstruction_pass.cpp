@@ -1033,30 +1033,34 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     auto pfnCreateDescriptorPool = reinterpret_cast<PFN_vkCreateDescriptorPool>(resolveDeviceFunc("vkCreateDescriptorPool"));
     auto pfnAllocateDescriptorSets = reinterpret_cast<PFN_vkAllocateDescriptorSets>(resolveDeviceFunc("vkAllocateDescriptorSets"));
     void* descriptorPool = nullptr;
-    void* descriptorSets[4] = { nullptr, nullptr, nullptr, nullptr };
+    constexpr uint32_t kTotalDescriptorSets = 4u * kMaxInFlightFrames;
+    void* descriptorSets[kTotalDescriptorSets]{};
 
     if (descriptorSetLayout && pfnCreateDescriptorPool && pfnAllocateDescriptorSets) {
         MinimalVkDescriptorPoolSize poolSizes[3]{};
         poolSizes[0].type = kVkDescriptorTypeCombinedImageSampler;
-        poolSizes[0].descriptorCount = 20; // 5 samplers * 4 sets
+        poolSizes[0].descriptorCount = 5u * kTotalDescriptorSets;
         poolSizes[1].type = kVkDescriptorTypeStorageImage;
-        poolSizes[1].descriptorCount = 8;  // 2 storage images * 4 sets
+        poolSizes[1].descriptorCount = 2u * kTotalDescriptorSets;
         poolSizes[2].type = kVkDescriptorTypeUniformBuffer;
-        poolSizes[2].descriptorCount = 4;  // 1 camera UBO * 4 sets
+        poolSizes[2].descriptorCount = kTotalDescriptorSets;
 
         MinimalVkDescriptorPoolCreateInfo poolInfo{};
         poolInfo.sType = kVkStructureTypeDescriptorPoolCreateInfo;
-        poolInfo.maxSets = 4; // Separate ping-pong Pass-1 sets + Pass-2 composite sets
+        poolInfo.maxSets = kTotalDescriptorSets; // 2 ping-pong sets x 4 in-flight UBO slots (Pass 1 + Pass 2)
         poolInfo.poolSizeCount = 3;
         poolInfo.pPoolSizes = poolSizes;
 
         res = pfnCreateDescriptorPool(m_device, &poolInfo, nullptr, &descriptorPool);
         if (res == 0 && descriptorPool) {
-            void* layouts[4] = { descriptorSetLayout, descriptorSetLayout, descriptorSetLayout, descriptorSetLayout };
+            void* layouts[kTotalDescriptorSets]{};
+            for (uint32_t i = 0u; i < kTotalDescriptorSets; ++i) {
+                layouts[i] = descriptorSetLayout;
+            }
             MinimalVkDescriptorSetAllocateInfo allocInfo{};
             allocInfo.sType = kVkStructureTypeDescriptorSetAllocateInfo;
             allocInfo.descriptorPool = descriptorPool;
-            allocInfo.descriptorSetCount = 4;
+            allocInfo.descriptorSetCount = kTotalDescriptorSets;
             allocInfo.pSetLayouts = layouts;
 
             res = pfnAllocateDescriptorSets(m_device, &allocInfo, descriptorSets);
@@ -1067,10 +1071,12 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     }
 
     m_descriptorPool = descriptorPool;
-    m_descriptorSets[0] = descriptorSets[0];
-    m_descriptorSets[1] = descriptorSets[1];
-    m_presentDescriptorSets[0] = descriptorSets[2];
-    m_presentDescriptorSets[1] = descriptorSets[3];
+    for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+        m_descriptorSets[0][s] = descriptorSets[s];
+        m_descriptorSets[1][s] = descriptorSets[kMaxInFlightFrames + s];
+        m_presentDescriptorSets[0][s] = descriptorSets[2u * kMaxInFlightFrames + s];
+        m_presentDescriptorSets[1][s] = descriptorSets[3u * kMaxInFlightFrames + s];
+    }
 
     // Cache Vulkan device function pointers to avoid GetProcAddress overhead in render hot loop
     m_pfnCmdPipelineBarrier = reinterpret_cast<PFN_CmdPipelineBarrier>(resolveDeviceFunc("vkCmdPipelineBarrier"));
@@ -1104,7 +1110,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             }
             MinimalVkBufferCreateInfo bufInfo{};
             bufInfo.sType = kVkStructureTypeBufferCreateInfo;
-            bufInfo.size = 256;
+            bufInfo.size = static_cast<uint64_t>(kMaxInFlightFrames * kUboSlotStride);
             bufInfo.usage = kVkBufferUsageUniformBufferBit;
             bufInfo.sharingMode = 0;
 
@@ -1142,9 +1148,12 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             if (pfnAllocMem(m_device, &allocInfo, nullptr, &uboMem) == 0 && uboMem) {
                 if (pfnBindBufMem(m_device, uboBuf, uboMem, 0) == 0) {
                     void* mapped = nullptr;
-                    if (pfnMapMem(m_device, uboMem, 0, sizeof(CBRCameraUniforms), 0, &mapped) == 0 && mapped) {
-                        const CBRCameraUniforms initial = BuildCameraUniforms();
-                        std::memcpy(mapped, &initial, sizeof(initial));
+                    const size_t totalUboBytes = kMaxInFlightFrames * kUboSlotStride;
+                    if (pfnMapMem(m_device, uboMem, 0, totalUboBytes, 0, &mapped) == 0 && mapped) {
+                        const CBRCameraUniforms initial = BuildCameraUniforms(false);
+                        for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+                            std::memcpy(static_cast<char*>(mapped) + s * kUboSlotStride, &initial, sizeof(initial));
+                        }
                         outBuf = uboBuf;
                         outMem = uboMem;
                         outMapped = mapped;
@@ -1207,7 +1216,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         qpInfo.sType = kVkStructureTypeQueryPoolCreateInfo;
         qpInfo.queryType = kVkQueryTypeTimestamp;
         qpInfo.queryCount = 4; // 0..1 = Stage 1 reconstruction, 2..3 = Stage 2 guided present
-        for (int q = 0; q < 2; ++q) {
+        for (uint32_t q = 0u; q < kMaxInFlightFrames; ++q) {
             m_vkQueryRecorded[0][q] = false;
             m_vkQueryRecorded[1][q] = false;
             void* qp = nullptr;
@@ -1218,7 +1227,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     }
 
     CBR_LOG_INFO("Vulkan CBR reconstruction compute pipeline created successfully! (Pipeline: %p, Layout: %p, Descriptors: %p, Pool: %p, Sets: %p / %p)",
-        m_pipeline, m_pipelineLayout, m_descriptorSetLayout, m_descriptorPool, m_descriptorSets[0], m_descriptorSets[1]);
+        m_pipeline, m_pipelineLayout, m_descriptorSetLayout, m_descriptorPool, m_descriptorSets[0][0], m_descriptorSets[1][0]);
     return true;
 }
 
@@ -1272,7 +1281,7 @@ void ReconstructionPass::DestroyVulkanPipeline() {
     destroyHostVisibleUbo(m_cameraUboBuffer, m_cameraUboMemory, m_cameraUboMapped);
     destroyHostVisibleUbo(m_presentCameraUboBuffer, m_presentCameraUboMemory, m_presentCameraUboMapped);
 
-    for (int q = 0; q < 2; ++q) {
+    for (uint32_t q = 0u; q < kMaxInFlightFrames; ++q) {
         if (m_vkQueryPools[q] && pfnDestroyQueryPool) {
             pfnDestroyQueryPool(m_device, m_vkQueryPools[q], nullptr);
         }
@@ -1285,10 +1294,12 @@ void ReconstructionPass::DestroyVulkanPipeline() {
     if (m_descriptorPool && pfnDestroyDescriptorPool) {
         pfnDestroyDescriptorPool(m_device, m_descriptorPool, nullptr);
         m_descriptorPool = nullptr;
-        m_descriptorSets[0] = nullptr;
-        m_descriptorSets[1] = nullptr;
-        m_presentDescriptorSets[0] = nullptr;
-        m_presentDescriptorSets[1] = nullptr;
+        for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+            m_descriptorSets[0][s] = nullptr;
+            m_descriptorSets[1][s] = nullptr;
+            m_presentDescriptorSets[0][s] = nullptr;
+            m_presentDescriptorSets[1][s] = nullptr;
+        }
     }
     if (m_ownsPresentPipeline && m_presentPipeline && pfnDestroyPipeline) {
         pfnDestroyPipeline(m_device, m_presentPipeline, nullptr);
@@ -1675,11 +1686,21 @@ void ReconstructionPass::Shutdown() {
     m_pipelineLayout = nullptr;
     m_descriptorSetLayout = nullptr;
     m_descriptorPool = nullptr;
-    m_descriptorSets[0] = nullptr;
-    m_descriptorSets[1] = nullptr;
+    for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+        m_descriptorSets[0][s] = nullptr;
+        m_descriptorSets[1][s] = nullptr;
+        m_presentDescriptorSets[0][s] = nullptr;
+        m_presentDescriptorSets[1][s] = nullptr;
+        m_vkQueryPools[s] = nullptr;
+        m_vkQueryRecorded[0][s] = false;
+        m_vkQueryRecorded[1][s] = false;
+    }
     m_cameraUboBuffer = nullptr;
     m_cameraUboMemory = nullptr;
     m_cameraUboMapped = nullptr;
+    m_presentCameraUboBuffer = nullptr;
+    m_presentCameraUboMemory = nullptr;
+    m_presentCameraUboMapped = nullptr;
     m_d3d12Device = nullptr;
     m_d3d12RootSignature = nullptr;
     m_d3d12PipelineState = nullptr;
@@ -1713,8 +1734,7 @@ bool ReconstructionPass::UpdateVulkanDescriptors(void* quarterColorView, void* q
                                                 void* velocityView,
                                                 void* outputImageView, void* outputDepthView,
                                                 void* linearSampler, void* pointSampler) {
-    void* targetSet = m_descriptorSets[0] ? m_descriptorSets[0] : nullptr;
-    if (!m_device || !targetSet) return false;
+    if (!m_device || !m_descriptorSets[0][0]) return false;
 
     void* vulkanModule = GetVulkanLoaderModule();
     if (!vulkanModule) return false;
@@ -1737,62 +1757,47 @@ bool ReconstructionPass::UpdateVulkanDescriptors(void* quarterColorView, void* q
     if (!pfnUpdateDescriptorSets) return false;
 
     MinimalVkDescriptorImageInfo imageInfos[7]{};
-    imageInfos[0].sampler = pointSampler;
-    imageInfos[0].imageView = quarterColorView;
-    imageInfos[0].imageLayout = kVkImageLayoutShaderReadOnlyOptimal;
+    imageInfos[0] = { pointSampler, quarterColorView, kVkImageLayoutShaderReadOnlyOptimal };
+    imageInfos[1] = { pointSampler, quarterDepthView, kVkImageLayoutShaderReadOnlyOptimal };
+    imageInfos[2] = { linearSampler, historyColorView, kVkImageLayoutShaderReadOnlyOptimal };
+    imageInfos[3] = { pointSampler, historyDepthView, kVkImageLayoutShaderReadOnlyOptimal };
+    imageInfos[4] = { pointSampler, velocityView, kVkImageLayoutShaderReadOnlyOptimal };
+    imageInfos[5] = { nullptr, outputImageView, kVkImageLayoutGeneral };
+    imageInfos[6] = { nullptr, outputDepthView, kVkImageLayoutGeneral };
 
-    imageInfos[1].sampler = pointSampler;
-    imageInfos[1].imageView = quarterDepthView;
-    imageInfos[1].imageLayout = kVkImageLayoutShaderReadOnlyOptimal;
-
-    imageInfos[2].sampler = linearSampler;
-    imageInfos[2].imageView = historyColorView;
-    imageInfos[2].imageLayout = kVkImageLayoutShaderReadOnlyOptimal;
-
-    imageInfos[3].sampler = pointSampler;
-    imageInfos[3].imageView = historyDepthView;
-    imageInfos[3].imageLayout = kVkImageLayoutShaderReadOnlyOptimal;
-
-    imageInfos[4].sampler = pointSampler;
-    imageInfos[4].imageView = velocityView;
-    imageInfos[4].imageLayout = kVkImageLayoutShaderReadOnlyOptimal;
-
-    imageInfos[5].sampler = nullptr;
-    imageInfos[5].imageView = outputImageView;
-    imageInfos[5].imageLayout = kVkImageLayoutGeneral;
-
-    imageInfos[6].sampler = nullptr;
-    imageInfos[6].imageView = outputDepthView;
-    imageInfos[6].imageLayout = kVkImageLayoutGeneral;
-
-    MinimalVkDescriptorBufferInfo uboInfo{};
-    uboInfo.buffer = m_cameraUboBuffer;
-    uboInfo.offset = 0;
-    uboInfo.range = sizeof(CBRCameraUniforms);
-
-    MinimalVkWriteDescriptorSet writes[8]{};
-    for (uint32_t i = 0; i < 7; ++i) {
-        writes[i].sType = kVkStructureTypeWriteDescriptorSet;
-        writes[i].dstSet = targetSet;
-        writes[i].dstBinding = i;
-        writes[i].dstArrayElement = 0;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = (i < 5) ? kVkDescriptorTypeCombinedImageSampler : kVkDescriptorTypeStorageImage;
-        writes[i].pImageInfo = &imageInfos[i];
+    MinimalVkDescriptorBufferInfo uboInfos[kMaxInFlightFrames]{};
+    std::vector<MinimalVkWriteDescriptorSet> writes;
+    writes.reserve(8u * kMaxInFlightFrames);
+    for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+        void* targetSet = m_descriptorSets[0][s];
+        if (!targetSet) continue;
+        for (uint32_t i = 0u; i < 7u; ++i) {
+            MinimalVkWriteDescriptorSet w{};
+            w.sType = kVkStructureTypeWriteDescriptorSet;
+            w.dstSet = targetSet;
+            w.dstBinding = i;
+            w.descriptorCount = 1u;
+            w.descriptorType = (i < 5u) ? kVkDescriptorTypeCombinedImageSampler : kVkDescriptorTypeStorageImage;
+            w.pImageInfo = &imageInfos[i];
+            writes.push_back(w);
+        }
+        if (m_cameraUboBuffer) {
+            uboInfos[s].buffer = m_cameraUboBuffer;
+            uboInfos[s].offset = static_cast<uint64_t>(s * kUboSlotStride);
+            uboInfos[s].range = sizeof(CBRCameraUniforms);
+            MinimalVkWriteDescriptorSet w{};
+            w.sType = kVkStructureTypeWriteDescriptorSet;
+            w.dstSet = targetSet;
+            w.dstBinding = 7u;
+            w.descriptorCount = 1u;
+            w.descriptorType = kVkDescriptorTypeUniformBuffer;
+            w.pBufferInfo = &uboInfos[s];
+            writes.push_back(w);
+        }
     }
-    uint32_t writeCount = 7;
-    if (m_cameraUboBuffer) {
-        writes[7].sType = kVkStructureTypeWriteDescriptorSet;
-        writes[7].dstSet = targetSet;
-        writes[7].dstBinding = 7;
-        writes[7].dstArrayElement = 0;
-        writes[7].descriptorCount = 1;
-        writes[7].descriptorType = kVkDescriptorTypeUniformBuffer;
-        writes[7].pBufferInfo = &uboInfo;
-        writeCount = 8;
+    if (!writes.empty()) {
+        pfnUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     }
-
-    pfnUpdateDescriptorSets(m_device, writeCount, writes, 0, nullptr);
     m_descriptorsBound.store(true);
     CBR_LOG_INFO("ReconstructionPass: Vulkan descriptors successfully updated with active image views.");
     return true;
@@ -1806,7 +1811,7 @@ bool ReconstructionPass::UpdateVulkanPingPongDescriptors(void* quarterColorView,
                                                         void* linearSampler, void* pointSampler) {
     (void)outputImageView;
     (void)outputDepthView;
-    if (!m_device || !m_descriptorSets[0] || !m_descriptorSets[1]) return false;
+    if (!m_device || !m_descriptorSets[0][0] || !m_descriptorSets[1][0]) return false;
     if (!quarterColorView || !quarterDepthView || !velocityView ||
         !historyColorViewA || !historyDepthViewA ||
         !historyColorViewB || !historyDepthViewB) {
@@ -1834,75 +1839,74 @@ bool ReconstructionPass::UpdateVulkanPingPongDescriptors(void* quarterColorView,
     auto pfnUpdateDescriptorSets = reinterpret_cast<PFN_vkUpdateDescriptorSets>(resolveDeviceFunc("vkUpdateDescriptorSets"));
     if (!pfnUpdateDescriptorSets) return false;
 
-    // Set 0: Reads History A (bindings 2,3), writes directly to History B (bindings 5,6) (Item C-02)
-    MinimalVkDescriptorImageInfo imageInfos0[7]{};
-    imageInfos0[0] = { pointSampler, quarterColorView, kVkImageLayoutShaderReadOnlyOptimal };
-    imageInfos0[1] = { pointSampler, quarterDepthView, kVkImageLayoutShaderReadOnlyOptimal };
-    imageInfos0[2] = { linearSampler, historyColorViewA, kVkImageLayoutShaderReadOnlyOptimal };
-    imageInfos0[3] = { pointSampler, historyDepthViewA, kVkImageLayoutShaderReadOnlyOptimal };
-    imageInfos0[4] = { pointSampler, velocityView, kVkImageLayoutShaderReadOnlyOptimal };
-    imageInfos0[5] = { nullptr, historyColorViewB, kVkImageLayoutGeneral };
-    imageInfos0[6] = { nullptr, historyDepthViewB, kVkImageLayoutGeneral };
+    auto appendPingPongWrites = [&](void* const sets[2][kMaxInFlightFrames],
+                                    const MinimalVkDescriptorImageInfo (&img0)[7],
+                                    const MinimalVkDescriptorImageInfo (&img1)[7],
+                                    void* uboBuf,
+                                    MinimalVkDescriptorBufferInfo (&uboInfos)[kMaxInFlightFrames],
+                                    std::vector<MinimalVkWriteDescriptorSet>& outWrites) {
+        for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+            uboInfos[s].buffer = uboBuf;
+            uboInfos[s].offset = static_cast<uint64_t>(s * kUboSlotStride);
+            uboInfos[s].range = sizeof(CBRCameraUniforms);
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                void* dstSet = sets[p][s];
+                if (!dstSet) continue;
+                const auto& infos = (p == 0u) ? img0 : img1;
+                for (uint32_t i = 0u; i < 7u; ++i) {
+                    MinimalVkWriteDescriptorSet w{};
+                    w.sType = kVkStructureTypeWriteDescriptorSet;
+                    w.dstSet = dstSet;
+                    w.dstBinding = i;
+                    w.descriptorCount = 1u;
+                    w.descriptorType = (i < 5u) ? kVkDescriptorTypeCombinedImageSampler : kVkDescriptorTypeStorageImage;
+                    w.pImageInfo = &infos[i];
+                    outWrites.push_back(w);
+                }
+                if (uboBuf) {
+                    MinimalVkWriteDescriptorSet w{};
+                    w.sType = kVkStructureTypeWriteDescriptorSet;
+                    w.dstSet = dstSet;
+                    w.dstBinding = 7u;
+                    w.descriptorCount = 1u;
+                    w.descriptorType = kVkDescriptorTypeUniformBuffer;
+                    w.pBufferInfo = &uboInfos[s];
+                    outWrites.push_back(w);
+                }
+            }
+        }
+    };
 
-    // Set 1: Reads History B (bindings 2,3), writes directly to History A (bindings 5,6) (Item C-02)
-    MinimalVkDescriptorImageInfo imageInfos1[7]{};
-    imageInfos1[0] = { pointSampler, quarterColorView, kVkImageLayoutShaderReadOnlyOptimal };
-    imageInfos1[1] = { pointSampler, quarterDepthView, kVkImageLayoutShaderReadOnlyOptimal };
-    imageInfos1[2] = { linearSampler, historyColorViewB, kVkImageLayoutShaderReadOnlyOptimal };
-    imageInfos1[3] = { pointSampler, historyDepthViewB, kVkImageLayoutShaderReadOnlyOptimal };
-    imageInfos1[4] = { pointSampler, velocityView, kVkImageLayoutShaderReadOnlyOptimal };
-    imageInfos1[5] = { nullptr, historyColorViewA, kVkImageLayoutGeneral };
-    imageInfos1[6] = { nullptr, historyDepthViewA, kVkImageLayoutGeneral };
-
-    MinimalVkDescriptorBufferInfo uboInfo{};
-    uboInfo.buffer = m_cameraUboBuffer;
-    uboInfo.offset = 0;
-    uboInfo.range = sizeof(CBRCameraUniforms);
-
-    MinimalVkWriteDescriptorSet writes[16]{};
-    for (uint32_t i = 0; i < 7; ++i) {
-        writes[i].sType = kVkStructureTypeWriteDescriptorSet;
-        writes[i].dstSet = m_descriptorSets[0];
-        writes[i].dstBinding = i;
-        writes[i].dstArrayElement = 0;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = (i < 5) ? kVkDescriptorTypeCombinedImageSampler : kVkDescriptorTypeStorageImage;
-        writes[i].pImageInfo = &imageInfos0[i];
-
-        writes[i + 7].sType = kVkStructureTypeWriteDescriptorSet;
-        writes[i + 7].dstSet = m_descriptorSets[1];
-        writes[i + 7].dstBinding = i;
-        writes[i + 7].dstArrayElement = 0;
-        writes[i + 7].descriptorCount = 1;
-        writes[i + 7].descriptorType = (i < 5) ? kVkDescriptorTypeCombinedImageSampler : kVkDescriptorTypeStorageImage;
-        writes[i + 7].pImageInfo = &imageInfos1[i];
+    MinimalVkDescriptorImageInfo imageInfos0[7]{
+        { pointSampler, quarterColorView, kVkImageLayoutShaderReadOnlyOptimal },
+        { pointSampler, quarterDepthView, kVkImageLayoutShaderReadOnlyOptimal },
+        { linearSampler, historyColorViewA, kVkImageLayoutShaderReadOnlyOptimal },
+        { pointSampler, historyDepthViewA, kVkImageLayoutShaderReadOnlyOptimal },
+        { pointSampler, velocityView, kVkImageLayoutShaderReadOnlyOptimal },
+        { nullptr, historyColorViewB, kVkImageLayoutGeneral },
+        { nullptr, historyDepthViewB, kVkImageLayoutGeneral }
+    };
+    MinimalVkDescriptorImageInfo imageInfos1[7]{
+        { pointSampler, quarterColorView, kVkImageLayoutShaderReadOnlyOptimal },
+        { pointSampler, quarterDepthView, kVkImageLayoutShaderReadOnlyOptimal },
+        { linearSampler, historyColorViewB, kVkImageLayoutShaderReadOnlyOptimal },
+        { pointSampler, historyDepthViewB, kVkImageLayoutShaderReadOnlyOptimal },
+        { pointSampler, velocityView, kVkImageLayoutShaderReadOnlyOptimal },
+        { nullptr, historyColorViewA, kVkImageLayoutGeneral },
+        { nullptr, historyDepthViewA, kVkImageLayoutGeneral }
+    };
+    MinimalVkDescriptorBufferInfo stage1UboInfos[kMaxInFlightFrames]{};
+    std::vector<MinimalVkWriteDescriptorSet> writes;
+    writes.reserve(16u * kMaxInFlightFrames);
+    appendPingPongWrites(m_descriptorSets, imageInfos0, imageInfos1, m_cameraUboBuffer, stage1UboInfos, writes);
+    if (!writes.empty()) {
+        pfnUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     }
-    uint32_t writeCount = 14;
-    if (m_cameraUboBuffer) {
-        writes[14].sType = kVkStructureTypeWriteDescriptorSet;
-        writes[14].dstSet = m_descriptorSets[0];
-        writes[14].dstBinding = 7;
-        writes[14].dstArrayElement = 0;
-        writes[14].descriptorCount = 1;
-        writes[14].descriptorType = kVkDescriptorTypeUniformBuffer;
-        writes[14].pBufferInfo = &uboInfo;
-
-        writes[15].sType = kVkStructureTypeWriteDescriptorSet;
-        writes[15].dstSet = m_descriptorSets[1];
-        writes[15].dstBinding = 7;
-        writes[15].dstArrayElement = 0;
-        writes[15].descriptorCount = 1;
-        writes[15].descriptorType = kVkDescriptorTypeUniformBuffer;
-        writes[15].pBufferInfo = &uboInfo;
-        writeCount = 16;
-    }
-
-    pfnUpdateDescriptorSets(m_device, writeCount, writes, 0, nullptr);
     m_descriptorsBound.store(true);
 
-    // Update dedicated Pass-2 Guided Tonemap Present descriptor sets (Set 0 writes History A, Set 1 writes History B)
+    // Update dedicated Pass-2 Guided Tonemap Present descriptor sets (Set 0 reads History A, Set 1 reads History B)
     bool presentBound = false;
-    if (m_presentDescriptorSets[0] && m_presentDescriptorSets[1] &&
+    if (m_presentDescriptorSets[0][0] && m_presentDescriptorSets[1][0] &&
         RenderTargetManager::Get().AreVulkanResourcesCreated()) {
         const auto& rtmRes = RenderTargetManager::Get().GetVulkanResources();
         if (rtmRes.swapchainGuide.view && rtmRes.presentOut.view) {
@@ -1930,52 +1934,21 @@ bool ReconstructionPass::UpdateVulkanPingPongDescriptors(void* quarterColorView,
                 { nullptr,      rtmRes.presentOut.view, kVkImageLayoutGeneral },
                 { nullptr,      historyDepthViewA, kVkImageLayoutGeneral }
             };
-            MinimalVkDescriptorBufferInfo presentUboInfo{};
-            presentUboInfo.buffer = m_presentCameraUboBuffer ? m_presentCameraUboBuffer : m_cameraUboBuffer;
-            presentUboInfo.offset = 0;
-            presentUboInfo.range = sizeof(CBRCameraUniforms);
-
-            MinimalVkWriteDescriptorSet pWrites[16]{};
-            for (uint32_t i = 0; i < 7; ++i) {
-                pWrites[i].sType = kVkStructureTypeWriteDescriptorSet;
-                pWrites[i].dstSet = m_presentDescriptorSets[0];
-                pWrites[i].dstBinding = i;
-                pWrites[i].descriptorCount = 1;
-                pWrites[i].descriptorType = (i < 5) ? kVkDescriptorTypeCombinedImageSampler : kVkDescriptorTypeStorageImage;
-                pWrites[i].pImageInfo = &pInfos0[i];
-
-                pWrites[i + 7].sType = kVkStructureTypeWriteDescriptorSet;
-                pWrites[i + 7].dstSet = m_presentDescriptorSets[1];
-                pWrites[i + 7].dstBinding = i;
-                pWrites[i + 7].descriptorCount = 1;
-                pWrites[i + 7].descriptorType = (i < 5) ? kVkDescriptorTypeCombinedImageSampler : kVkDescriptorTypeStorageImage;
-                pWrites[i + 7].pImageInfo = &pInfos1[i];
+            void* presUboBuf = m_presentCameraUboBuffer ? m_presentCameraUboBuffer : m_cameraUboBuffer;
+            MinimalVkDescriptorBufferInfo stage2UboInfos[kMaxInFlightFrames]{};
+            std::vector<MinimalVkWriteDescriptorSet> pWrites;
+            pWrites.reserve(16u * kMaxInFlightFrames);
+            appendPingPongWrites(m_presentDescriptorSets, pInfos0, pInfos1, presUboBuf, stage2UboInfos, pWrites);
+            if (!pWrites.empty()) {
+                pfnUpdateDescriptorSets(m_device, static_cast<uint32_t>(pWrites.size()), pWrites.data(), 0, nullptr);
             }
-            uint32_t pWriteCount = 14;
-            if (presentUboInfo.buffer) {
-                pWrites[14].sType = kVkStructureTypeWriteDescriptorSet;
-                pWrites[14].dstSet = m_presentDescriptorSets[0];
-                pWrites[14].dstBinding = 7;
-                pWrites[14].descriptorCount = 1;
-                pWrites[14].descriptorType = kVkDescriptorTypeUniformBuffer;
-                pWrites[14].pBufferInfo = &presentUboInfo;
-
-                pWrites[15].sType = kVkStructureTypeWriteDescriptorSet;
-                pWrites[15].dstSet = m_presentDescriptorSets[1];
-                pWrites[15].dstBinding = 7;
-                pWrites[15].descriptorCount = 1;
-                pWrites[15].descriptorType = kVkDescriptorTypeUniformBuffer;
-                pWrites[15].pBufferInfo = &presentUboInfo;
-                pWriteCount = 16;
-            }
-            pfnUpdateDescriptorSets(m_device, pWriteCount, pWrites, 0, nullptr);
             presentBound = true;
         }
     }
     m_presentDescriptorsBound.store(presentBound, std::memory_order_release);
 
-    CBR_LOG_INFO("ReconstructionPass: Dual ping-pong Vulkan descriptor sets (Set 0 & 1) updated (presentComposite=%d).",
-                 presentBound ? 1 : 0);
+    CBR_LOG_INFO("ReconstructionPass: Dual ping-pong Vulkan descriptor sets (Set 0 & 1 x %u slots) updated (presentComposite=%d).",
+                 kMaxInFlightFrames, presentBound ? 1 : 0);
     return true;
 }
 
@@ -2470,12 +2443,14 @@ bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
         return false;
     }
 
+    const uint32_t uboSlot = frameIndex % kMaxInFlightFrames;
     if (m_cameraUboMapped) {
         CBRCameraUniforms camUniforms = BuildCameraUniforms();
         if (suppressRcas) {
             camUniforms.sharpeningStrength = 0.0f;
+            camUniforms.reservedPad |= 32u;
         }
-        std::memcpy(m_cameraUboMapped, &camUniforms, sizeof(camUniforms));
+        std::memcpy(static_cast<char*>(m_cameraUboMapped) + uboSlot * kUboSlotStride, &camUniforms, sizeof(camUniforms));
     }
 
     const ReconstructionPushConstants pushConstants = BuildReconstructionPushConstants(frameIndex);
@@ -2536,7 +2511,7 @@ bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
 
     pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipeline);
 
-    void* activeSet = m_descriptorSets[activeSetIdx] ? m_descriptorSets[activeSetIdx] : m_descriptorSets[0];
+    void* activeSet = m_descriptorSets[activeSetIdx][uboSlot] ? m_descriptorSets[activeSetIdx][uboSlot] : m_descriptorSets[0][0];
 
     if (activeSet && pfnCmdBindDescriptorSets) {
         const void* const descriptorSets[] = { activeSet };
@@ -2615,7 +2590,7 @@ void ReconstructionPass::RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint3
     const uint32_t firstQuery = sIdx * 2u;
     std::atomic<float>& targetDurationMs = (sIdx == 0u) ? m_lastDispatchDurationMs : m_lastPresentDurationMs;
 
-    const uint32_t qpIdx = frameIndex & 1u;
+    const uint32_t qpIdx = frameIndex % kMaxInFlightFrames;
     void* activeQueryPool = m_vkQueryPools[qpIdx];
     bool gpuTimestampReady = false;
     if (activeQueryPool && m_vkQueryRecorded[sIdx][qpIdx] && pfnGetQueryPoolResults && m_vkTimestampPeriodNs > 0.0f) {
@@ -2669,7 +2644,7 @@ bool ReconstructionPass::ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer
 
     const auto& res = RenderTargetManager::Get().GetVulkanResources();
     const auto dims = RenderTargetManager::Get().GetDimensions();
-    if (!res.quarterColor.image || !res.presentOut.image || !m_presentDescriptorSets[0] ||
+    if (!res.quarterColor.image || !res.presentOut.image || !m_presentDescriptorSets[0][0] ||
         dims.quarterWidth == 0u || dims.quarterHeight == 0u || dims.fullWidth == 0u || dims.fullHeight == 0u) {
         return false;
     }
@@ -2812,10 +2787,12 @@ bool ReconstructionPass::ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer
         postXfer, postXferCount);
 
     // Standalone Compute Dispatch (cbr_guided_present.spv): 12-tap EASU in 12x12 LDS + Guided Tonemap + 18x18 LDS 5-tap RCAS
-    if (m_presentCameraUboMapped) {
+    const uint32_t uboSlot = frameIndex % kMaxInFlightFrames;
+    void* presentUboBase = m_presentCameraUboMapped ? m_presentCameraUboMapped : m_cameraUboMapped;
+    if (presentUboBase) {
         CBRCameraUniforms camUniforms = BuildCameraUniforms(false);
         camUniforms.reservedPad = 1u | (hasGuide ? 2u : 0u) | (encodeSrgb ? 4u : 0u);
-        std::memcpy(m_presentCameraUboMapped, &camUniforms, sizeof(camUniforms));
+        std::memcpy(static_cast<char*>(presentUboBase) + uboSlot * kUboSlotStride, &camUniforms, sizeof(camUniforms));
     }
 
     const ReconstructionPushConstants pushConstants = BuildReconstructionPushConstants(frameIndex);
@@ -2823,7 +2800,8 @@ bool ReconstructionPass::ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer
     const uint32_t groupCountY = (dims.fullHeight + kWorkgroupSizeY - 1u) / kWorkgroupSizeY;
 
     pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_presentPipeline);
-    const void* const descriptorSets[] = { m_presentDescriptorSets[0] };
+    void* activePresentSet = m_presentDescriptorSets[0][uboSlot] ? m_presentDescriptorSets[0][uboSlot] : m_presentDescriptorSets[0][0];
+    const void* const descriptorSets[] = { activePresentSet };
     pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipelineLayout, 0, 1, descriptorSets, 0, nullptr);
     pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
     RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY, 1u);
@@ -2887,7 +2865,7 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     const auto& res = RenderTargetManager::Get().GetVulkanResources();
     const auto dims = RenderTargetManager::Get().GetDimensions();
     if (!res.quarterColor.image || !res.quarterDepth.image || !res.velocity.image || !res.presentOut.image ||
-        !m_presentDescriptorSets[0] || dims.msaaSamples != 2u ||
+        !m_presentDescriptorSets[0][0] || dims.msaaSamples != 2u ||
         dims.quarterWidth == 0u || dims.quarterHeight == 0u || dims.fullWidth == 0u || dims.fullHeight == 0u) {
         return false;
     }
@@ -3165,10 +3143,12 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
                             midStage, 3u);
 
     // Stage 2: Guided Present Composite (bind 1920x1080 Sony CBR history + graded guide -> presentOut)
-    if (m_presentCameraUboMapped) {
+    const uint32_t uboSlot = frameIndex % kMaxInFlightFrames;
+    void* presentUboBase = m_presentCameraUboMapped ? m_presentCameraUboMapped : m_cameraUboMapped;
+    if (presentUboBase) {
         CBRCameraUniforms camUniforms = BuildCameraUniforms(false);
         camUniforms.reservedPad = 1u | (hasGuide ? 2u : 0u) | (encodeSrgb ? 4u : 0u) | 8u /* hasCbrHistory */;
-        std::memcpy(m_presentCameraUboMapped, &camUniforms, sizeof(camUniforms));
+        std::memcpy(static_cast<char*>(presentUboBase) + uboSlot * kUboSlotStride, &camUniforms, sizeof(camUniforms));
     }
 
     const ReconstructionPushConstants pushConstants = BuildReconstructionPushConstants(frameIndex);
@@ -3176,7 +3156,7 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     const uint32_t groupCountY = (dims.fullHeight + kWorkgroupSizeY - 1u) / kWorkgroupSizeY;
 
     pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_presentPipeline);
-    void* activePresentSet = m_presentDescriptorSets[justWrittenIdx] ? m_presentDescriptorSets[justWrittenIdx] : m_presentDescriptorSets[0];
+    void* activePresentSet = m_presentDescriptorSets[justWrittenIdx][uboSlot] ? m_presentDescriptorSets[justWrittenIdx][uboSlot] : m_presentDescriptorSets[0][0];
     const void* const descriptorSets[] = { activePresentSet };
     pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipelineLayout, 0, 1, descriptorSets, 0, nullptr);
     pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
@@ -3254,18 +3234,20 @@ void ReconstructionPass::DispatchVulkanTonemapPresent(void* vkCommandBuffer, uin
 
     const uint32_t writtenIdx = justWrittenHistoryIdx & 1u;
     const uint32_t otherIdx = 1u - writtenIdx;
-    void* activeSet = m_presentDescriptorSets[writtenIdx];
+    const uint32_t uboSlot = frameIndex % kMaxInFlightFrames;
+    void* activeSet = m_presentDescriptorSets[writtenIdx][uboSlot] ? m_presentDescriptorSets[writtenIdx][uboSlot] : m_presentDescriptorSets[writtenIdx][0];
     if (!activeSet) {
         return;
     }
 
-    if (m_presentCameraUboMapped) {
+    void* presentUboBase = m_presentCameraUboMapped ? m_presentCameraUboMapped : m_cameraUboMapped;
+    if (presentUboBase) {
         const bool hasCbrHistory = m_descriptorsBound.load(std::memory_order_acquire) &&
                                    (res.historyColor[writtenIdx].view != nullptr);
         CBRCameraUniforms camUniforms = BuildCameraUniforms(false);
         camUniforms.reservedPad = 1u | (hasGuide ? 2u : 0u) | (encodeSrgb ? 4u : 0u) |
                                 (hasCbrHistory ? 8u : 0u);
-        std::memcpy(m_presentCameraUboMapped, &camUniforms, sizeof(camUniforms));
+        std::memcpy(static_cast<char*>(presentUboBase) + uboSlot * kUboSlotStride, &camUniforms, sizeof(camUniforms));
     }
 
     TransitionTextureForCompute(vkCommandBuffer, res.quarterColor,             kVkImageLayoutShaderReadOnlyOptimal, kVkAccessShaderReadBit);

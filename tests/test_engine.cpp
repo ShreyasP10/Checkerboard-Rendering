@@ -240,6 +240,16 @@ static void RunVulkanTests() {
     e.OnPrePresent(&g_b, nullptr); // re-enabled main target runs full Render()
     CHECK(s_customHudRendered);
     ui.SetVisible(false);
+
+    // FormatTelemetry must honor passed-in metrics snapshot & differentiate STANDBY vs ACTIVE hook state
+    OverlayMetrics standbyM{};
+    standbyM.cbrEnabled = true;
+    standbyM.isHooked = false;
+    standbyM.lastReconDurationMs = 1.25f;
+    CHECK(ui.FormatTelemetry(standbyM).find("STANDBY") != std::string::npos);
+    OverlayMetrics activeM = standbyM;
+    activeM.isHooked = true;
+    CHECK(ui.FormatTelemetry(activeM).find("ACTIVE") != std::string::npos);
 }
 
 static void RunAutoTests() {

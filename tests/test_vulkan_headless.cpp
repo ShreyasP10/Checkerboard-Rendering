@@ -1085,57 +1085,66 @@ int main() {
     }
     if (!failed && std::filesystem::exists(spvDir / "cbr_guided_present.spv")) {
         const uint32_t justWritten2x = rtm.GetCurrentHistoryIndex() & 1u;
-        pfnResetCmdBuf(cmdBuf, 0);
-        VkCommandBufferBeginInfoMin beginInfoS2{};
-        beginInfoS2.sType = kVkStructureTypeCommandBufferBeginInfo;
-        beginInfoS2.flags = kVkCommandBufferUsageOneTimeSubmitBit;
-        pfnBeginCmdBuf(cmdBuf, &beginInfoS2);
+        for (int s2Pass = 0; s2Pass < 2 && !failed; ++s2Pass) {
+            const float sharpVal = (s2Pass == 0) ? 0.0f : 0.25f;
+            const uint32_t s2FrameIdx = 2u + static_cast<uint32_t>(s2Pass);
+            cbr::ConfigManager::Get().Modify([sharpVal](cbr::CBRConfig& c) {
+                c.sharpeningStrength = sharpVal;
+            });
+            pfnResetCmdBuf(cmdBuf, 0);
+            VkCommandBufferBeginInfoMin beginInfoS2{};
+            beginInfoS2.sType = kVkStructureTypeCommandBufferBeginInfo;
+            beginInfoS2.flags = kVkCommandBufferUsageOneTimeSubmitBit;
+            pfnBeginCmdBuf(cmdBuf, &beginInfoS2);
 
-        pass.DispatchVulkanTonemapPresent(cmdBuf, 2u, justWritten2x, false /* hasGuide */, true /* encodeSrgb */);
-        cbr::ReconstructionPass::TransitionImageLayout(
-            cmdBuf, res.presentOut.image, 1 /* GENERAL */, kVkImageLayoutTransferSrcOptimal,
-            kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
-            0x40 /* SHADER_WRITE */, kVkAccessTransferReadBit, res.presentOut.aspectMask);
-        VkBufferImageCopyMin copyS2{};
-        copyS2.imageSubresource = { kVkImageAspectColorBit, 0, 0, 1 };
-        copyS2.imageExtent = { kTargetW, kTargetH, 1 };
-        pfnCmdCopyImageToBuffer(cmdBuf, res.presentOut.image, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyS2);
-        cbr::ReconstructionPass::TransitionImageLayout(
-            cmdBuf, res.presentOut.image, kVkImageLayoutTransferSrcOptimal, 1 /* GENERAL */,
-            kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
-            kVkAccessTransferReadBit, 0x40 /* SHADER_WRITE */, res.presentOut.aspectMask);
-        pfnEndCmdBuf(cmdBuf);
+            pass.DispatchVulkanTonemapPresent(cmdBuf, s2FrameIdx, justWritten2x, false /* hasGuide */, true /* encodeSrgb */);
+            cbr::ReconstructionPass::TransitionImageLayout(
+                cmdBuf, res.presentOut.image, 1 /* GENERAL */, kVkImageLayoutTransferSrcOptimal,
+                kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+                0x40 /* SHADER_WRITE */, kVkAccessTransferReadBit, res.presentOut.aspectMask);
+            VkBufferImageCopyMin copyS2{};
+            copyS2.imageSubresource = { kVkImageAspectColorBit, 0, 0, 1 };
+            copyS2.imageExtent = { kTargetW, kTargetH, 1 };
+            pfnCmdCopyImageToBuffer(cmdBuf, res.presentOut.image, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1, &copyS2);
+            cbr::ReconstructionPass::TransitionImageLayout(
+                cmdBuf, res.presentOut.image, kVkImageLayoutTransferSrcOptimal, 1 /* GENERAL */,
+                kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                kVkAccessTransferReadBit, 0x40 /* SHADER_WRITE */, res.presentOut.aspectMask);
+            pfnEndCmdBuf(cmdBuf);
 
-        VkSubmitInfoMin submitS2{};
-        submitS2.sType = kVkStructureTypeSubmitInfo;
-        submitS2.commandBufferCount = 1;
-        submitS2.pCommandBuffers = &cmdBuf;
-        pfnQueueSubmit(queue, 1, &submitS2, nullptr);
-        pfnQueueWaitIdle(queue);
+            VkSubmitInfoMin submitS2{};
+            submitS2.sType = kVkStructureTypeSubmitInfo;
+            submitS2.commandBufferCount = 1;
+            submitS2.pCommandBuffers = &cmdBuf;
+            pfnQueueSubmit(queue, 1, &submitS2, nullptr);
+            pfnQueueWaitIdle(queue);
 
-        void* mapped2xS2 = nullptr;
-        if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mapped2xS2) == 0 && mapped2xS2) {
-            const auto* half2x = static_cast<const uint16_t*>(mapped2xS2);
-            size_t valid2xS2 = 0;
-            for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
-                const float r = HalfToFloat(half2x[i * 4 + 0]);
-                const float g = HalfToFloat(half2x[i * 4 + 1]);
-                const float b = HalfToFloat(half2x[i * 4 + 2]);
-                const float a = HalfToFloat(half2x[i * 4 + 3]);
-                if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
-                    (r > 0.05f || g > 0.05f || b > 0.05f) && std::fabs(a - 1.0f) < 1e-2f) {
-                    ++valid2xS2;
+            void* mapped2xS2 = nullptr;
+            if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mapped2xS2) == 0 && mapped2xS2) {
+                const auto* half2x = static_cast<const uint16_t*>(mapped2xS2);
+                size_t valid2xS2 = 0;
+                for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
+                    const float r = HalfToFloat(half2x[i * 4 + 0]);
+                    const float g = HalfToFloat(half2x[i * 4 + 1]);
+                    const float b = HalfToFloat(half2x[i * 4 + 2]);
+                    const float a = HalfToFloat(half2x[i * 4 + 3]);
+                    if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
+                        (r > 0.05f || g > 0.05f || b > 0.05f) && std::fabs(a - 1.0f) < 1e-2f) {
+                        ++valid2xS2;
+                    }
                 }
-            }
-            pfnUnmapMem(device, stagingMem);
-            std::cout << "[INFO] 2x MSAA Stage 1 + Stage 2 subtest (cbr_guided_present.spv): "
-                      << valid2xS2 << "/" << (kTargetW * kTargetH) << " valid non-zero pixels.\n";
-            if (valid2xS2 != static_cast<size_t>(kTargetW) * kTargetH) {
+                pfnUnmapMem(device, stagingMem);
+                std::cout << "[INFO] 2x MSAA Stage 1 + Stage 2 subtest (sharp=" << sharpVal
+                          << ", cbr_guided_present.spv): "
+                          << valid2xS2 << "/" << (kTargetW * kTargetH) << " valid non-zero pixels.\n";
+                if (valid2xS2 != static_cast<size_t>(kTargetW) * kTargetH) {
+                    failed = true;
+                }
+            } else {
                 failed = true;
             }
-        } else {
-            failed = true;
         }
+        cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) { c.sharpeningStrength = 0.0f; });
     }
 
     // Subtest: Reversed-Z Skybox (d=0.0) & +Inf/NaN Velocity Disocclusion + Odd-Frame Parity-Preserving Edge

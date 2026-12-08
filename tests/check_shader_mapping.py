@@ -274,11 +274,18 @@ def test_source_code_consistency():
     with open(guided_path, "r", encoding="utf-8") as f:
         guided_src = f.read()
     assert "shared uvec2 s_auxTile[324];" in guided_src, "Packed 18x18 s_auxTile[324] missing in cbr_guided_present.comp"
-    assert "shared vec4 s_rcasTile[324];" in guided_src, "18x18 seam-free s_rcasTile[324] missing in cbr_guided_present.comp"
+    assert "shared uvec2 s_rcasTile[324];" in guided_src, "Packed 18x18 seam-free s_rcasTile[324] missing in cbr_guided_present.comp"
+    assert "if (!useRcas && !hasGuide)" in guided_src and "if (!useRcas)" in guided_src, "Fast zero-apron Stage-2 path missing in cbr_guided_present.comp"
     assert "(ly - 1) * 18 + lx" in guided_src, "18x18 apron RCAS indexing missing in cbr_guided_present.comp"
     assert "pc.u_DebugView != 0u && hasCbrHistory" in guided_src, "DebugView passthrough missing in cbr_guided_present.comp"
     assert "pc.u_DebugView == 5u" in guided_src, "DebugView == 5 Filmic tonemap missing in cbr_guided_present.comp"
     assert "rawRatio" in guided_src and "chromaDelta" in guided_src, "Guided HDR-to-SDR ratio + chroma transfer missing"
+    assert "1 - (pixelCoord.y & 1)" in comp_src and "1 - (pixelCoord.y & 1)" in quad_src and "1 - (pixelCoord.y & 1)" in hlsl_src, (
+        "DebugView == 4 alternating sampleIdx missing across Stage-1 shaders"
+    )
+    assert "(cam.u_CameraReserved & 32u) == 0u" in comp_src and "(cam.u_CameraReserved & 32u) == 0u" in quad_src and "(g_CameraReserved & 32u) == 0u" in hlsl_src, (
+        "Stage-1 RCAS suppression bit (32u) missing across Stage-1 shaders"
+    )
     assert "-0.5f" in header_src, "Strategy A -0.5f viewport shift sign missing from checkerboard_mapping.h"
 
     print("[PASS] Verified source code consistency across GLSL, HLSL, and C++ header.")
