@@ -193,47 +193,6 @@ long __stdcall Hooked_D3D12Present1(void* swapChain, unsigned int syncInterval, 
     return result;
 }
 
-long __stdcall Hooked_D3D12CommandListReset(void* commandList, void* pAllocator, void* pInitialState) {
-    if (commandList) {
-        ReleaseDX12Slot(commandList);
-    }
-    return g_Original_D3D12CommandListReset
-        ? g_Original_D3D12CommandListReset(commandList, pAllocator, pInitialState)
-        : kHResultFail;
-}
-
-long __stdcall Hooked_D3D12ResizeBuffers(void* swapChain, unsigned int bufferCount, unsigned int width, unsigned int height, unsigned int newFormat, unsigned int swapChainFlags) {
-    if (!g_Original_D3D12ResizeBuffers) {
-        return kHResultFail;
-    }
-
-    CBR_LOG_INFO("DXGI SwapChain ResizeBuffers intercepted (%ux%u).", width, height);
-    if (kDx12AttachmentCaptureReady) {
-        RenderTargetManager::Get().DestroyDX12Resources();
-    }
-
-    long result = g_Original_D3D12ResizeBuffers(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
-
-    if (result >= 0) { // S_OK
-        try {
-            unsigned int resolvedW = width;
-            unsigned int resolvedH = height;
-            if ((resolvedW == 0u || resolvedH == 0u) && swapChain) {
-                MinimalDxgiSwapChainDesc desc{};
-                typedef long (__stdcall *PFN_GetDesc)(void*, MinimalDxgiSwapChainDesc*);
-                void** scVmt = *reinterpret_cast<void***>(swapChain);
-                if (scVmt && scVmt[12] && reinterpret_cast<PFN_GetDesc>(scVmt[12])(swapChain, &desc) >= 0) {
-                    if (desc.BufferDesc.Width > 0u) resolvedW = desc.BufferDesc.Width;
-                    if (desc.BufferDesc.Height > 0u) resolvedH = desc.BufferDesc.Height;
-                }
-            }
-            CBREngine::Get().OnSwapchainRecreated(resolvedW, resolvedH);
-        } catch (...) {
-        }
-    }
-    return result;
-}
-
 #if defined(_WIN32)
 struct MinimalDxgiRational {
     unsigned int Numerator;
@@ -265,6 +224,51 @@ struct MinimalDxgiSwapChainDesc {
     unsigned int          Flags;
 };
 
+long __stdcall Hooked_D3D12CommandListReset(void* commandList, void* pAllocator, void* pInitialState) {
+    if (commandList) {
+        ReleaseDX12Slot(commandList);
+    }
+    return g_Original_D3D12CommandListReset
+        ? g_Original_D3D12CommandListReset(commandList, pAllocator, pInitialState)
+        : kHResultFail;
+}
+#endif
+
+long __stdcall Hooked_D3D12ResizeBuffers(void* swapChain, unsigned int bufferCount, unsigned int width, unsigned int height, unsigned int newFormat, unsigned int swapChainFlags) {
+    if (!g_Original_D3D12ResizeBuffers) {
+        return kHResultFail;
+    }
+
+    CBR_LOG_INFO("DXGI SwapChain ResizeBuffers intercepted (%ux%u).", width, height);
+    if (kDx12AttachmentCaptureReady) {
+        RenderTargetManager::Get().DestroyDX12Resources();
+    }
+
+    long result = g_Original_D3D12ResizeBuffers(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
+
+    if (result >= 0) { // S_OK
+        try {
+            unsigned int resolvedW = width;
+            unsigned int resolvedH = height;
+#if defined(_WIN32)
+            if ((resolvedW == 0u || resolvedH == 0u) && swapChain) {
+                MinimalDxgiSwapChainDesc desc{};
+                typedef long (__stdcall *PFN_GetDesc)(void*, MinimalDxgiSwapChainDesc*);
+                void** scVmt = *reinterpret_cast<void***>(swapChain);
+                if (scVmt && scVmt[12] && reinterpret_cast<PFN_GetDesc>(scVmt[12])(swapChain, &desc) >= 0) {
+                    if (desc.BufferDesc.Width > 0u) resolvedW = desc.BufferDesc.Width;
+                    if (desc.BufferDesc.Height > 0u) resolvedH = desc.BufferDesc.Height;
+                }
+            }
+#endif
+            CBREngine::Get().OnSwapchainRecreated(resolvedW, resolvedH);
+        } catch (...) {
+        }
+    }
+    return result;
+}
+
+#if defined(_WIN32)
 struct MinimalD3D12CommandQueueDesc {
     unsigned int Type;
     int          Priority;
