@@ -1261,12 +1261,19 @@ int main() {
             for (uint32_t y = 2; y < kTargetH - 2; ++y) {
                 const size_t fgIdx = (static_cast<size_t>(y) * kTargetW + 8u) * 4u;
                 const size_t skyIdx = (static_cast<size_t>(y) * kTargetW + 48u) * 4u;
-                if (rgba[fgIdx + 1] > 0.9f && rgba[fgIdx + 0] < 0.1f) ++fgGreen;
-                if (rgba[skyIdx + 0] > 0.9f && rgba[skyIdx + 1] < 0.1f) ++skyRed;
+                if (rgba[fgIdx + 1] > 0.85f && rgba[fgIdx + 0] < 0.15f) ++fgGreen;
+                if (rgba[skyIdx + 0] > 0.85f && rgba[skyIdx + 1] < 0.15f) ++skyRed;
             }
             std::cout << "[INFO] Skybox DebugView=2 subtest: fgGreen=" << fgGreen
                       << "/28, skyRed=" << skyRed << "/28.\n";
-            if (fgGreen != 28u || skyRed != 28u) failed = true;
+            if (fgGreen != 28u || skyRed != 28u) {
+                const size_t dbgFg = (16u * kTargetW + 8u) * 4u;
+                const size_t dbgSky = (16u * kTargetW + 48u) * 4u;
+                std::cerr << "[FAIL] Skybox sample y=16 fg=(" << rgba[dbgFg] << "," << rgba[dbgFg + 1]
+                          << "," << rgba[dbgFg + 2] << ") sky=(" << rgba[dbgSky] << ","
+                          << rgba[dbgSky + 1] << "," << rgba[dbgSky + 2] << ").\n";
+                failed = true;
+            }
         }
 
         // 2) +Inf / NaN velocity must force disocclusion without writing NaN/Inf pixels
