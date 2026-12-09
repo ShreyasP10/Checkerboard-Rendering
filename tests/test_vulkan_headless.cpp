@@ -1752,7 +1752,7 @@ int main() {
                                             if (zcUseGuide && x == (kTargetW / 2u) && y >= 2u && y < kTargetH - 2u) {
                                                 if ((y & 1u) == 0u && g > r + 0.03f && g > b + 0.03f) {
                                                     ++zcEvenEdgeChroma;
-                                                } else if ((y & 1u) == 1u && std::fabs(g - r) < 0.03f) {
+                                                } else if ((y & 1u) == 1u && g < r && g < b && g < 0.30f) {
                                                     ++zcOddEdgeNeutral;
                                                 }
                                             }
