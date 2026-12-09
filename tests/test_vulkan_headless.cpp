@@ -1643,7 +1643,7 @@ int main() {
                                 fbPass.sType = kVkStructureTypeRenderPassBeginInfo;
                                 fbPass.renderPass = renderPass;
                                 fbPass.framebuffer = framebuffer;
-                                fbPass.renderArea = { { 0, 0 }, { kQuarterW, kQuarterH } };
+                                fbPass.renderArea = { 0, 0, kQuarterW, kQuarterH };
                                 fbPass.clearValueCount = 2;
                                 fbPass.pClearValues = blackClear;
                                 pfnCmdBeginRenderPass(cmdBuf, &fbPass, kVkSubpassContentsInline);
@@ -1653,16 +1653,30 @@ int main() {
                             }
 
                             VkClearValueMin zcClear[2]{};
-                            zcClear[0].color = { { 0.25f, 0.85f, 0.45f, 1.0f } };
+                            if (zcFrame == 10u) {
+                                zcClear[0].color = { { 0.25f, 0.85f, 0.45f, 1.0f } };
+                            } else {
+                                zcClear[0].color = { { 0.05f, 0.05f, 0.05f, 1.0f } };
+                            }
                             zcClear[1].depthStencil = { 0.40f, 0u };
                             VkRenderPassBeginInfoMin zcBeginRp{};
                             zcBeginRp.sType = kVkStructureTypeRenderPassBeginInfo;
                             zcBeginRp.renderPass = zcRp;
                             zcBeginRp.framebuffer = zcFb;
-                            zcBeginRp.renderArea = { { 0, 0 }, { kQuarterW, kQuarterH } };
+                            zcBeginRp.renderArea = { 0, 0, kQuarterW, kQuarterH };
                             zcBeginRp.clearValueCount = 2;
                             zcBeginRp.pClearValues = zcClear;
                             pfnCmdBeginRenderPass(cmdBuf, &zcBeginRp, kVkSubpassContentsInline);
+                            if (zcFrame == 11u && pfnCmdClearAttachments) {
+                                VkClearAttachmentMin edgeCol{};
+                                edgeCol.aspectMask = kVkImageAspectColorBit;
+                                edgeCol.colorAttachment = 0;
+                                edgeCol.clearValue.color = { { 0.12f, 0.90f, 0.12f, 1.0f } };
+                                VkClearRectMin edgeRect{};
+                                edgeRect.rect = { static_cast<int32_t>(kQuarterW / 2u), 0, kQuarterW / 2u, kQuarterH };
+                                edgeRect.layerCount = 1;
+                                pfnCmdClearAttachments(cmdBuf, 1, &edgeCol, 1, &edgeRect);
+                            }
                             pfnCmdEndRenderPass(cmdBuf);
 
                             cbr::ReconstructionPass::TransitionImageLayout(
@@ -1671,7 +1685,7 @@ int main() {
                                 (zcFrame == 10u) ? kVkPipelineStageTopOfPipeBit : 0x00000400u /* COLOR_ATTACHMENT_OUTPUT */,
                                 kVkPipelineStageTransferBit,
                                 (zcFrame == 10u) ? 0u : 0x00000180u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
-                            const VkClearColorValueMin swpClearCol{ { 0.18f, 0.22f, 0.28f, 1.0f } };
+                            const VkClearColorValueMin swpClearCol{ { 0.35f, 0.35f, 0.35f, 1.0f } };
                             const VkImageSubresourceRangeMin swpRange{ kVkImageAspectColorBit, 0u, 1u, 0u, 1u };
                             pfnCmdClearColorImage(cmdBuf, zcSwpImg, kVkImageLayoutTransferDstOptimal, &swpClearCol, 1u, &swpRange);
                             cbr::ReconstructionPass::TransitionImageLayout(
@@ -1679,13 +1693,14 @@ int main() {
                                 kVkPipelineStageTransferBit, 0x00000400u /* COLOR_ATTACHMENT_OUTPUT */,
                                 kVkAccessTransferWriteBit, 0x00000180u /* COLOR_ATTACHMENT_RW */, kVkImageAspectColorBit);
 
+                            const bool zcUseGuide = (zcFrame == 11u);
                             if (!pass.ExecuteNativeQuarter2xCbrComposite(
                                     cmdBuf, zcFrame,
                                     zcColImg, kVkImageAspectColorBit, kVkImageLayoutColorAttachmentOptimal,
                                     zcDepImg, kVkImageAspectDepthBit, kVkImageLayoutDepthStencilAttachmentOptimal,
                                     nullptr, 0u, 0u,
                                     zcSwpImg, kVkImageLayoutColorAttachmentOptimal,
-                                    true /* hasGuide */, false /* linear */,
+                                    zcUseGuide, false /* linear */,
                                     false /* velResolve */, false /* velBlit */,
                                     kVkImageAspectDepthBit,
                                     kVkFormatR16G16B16A16Sfloat, kVkFormatD32Sfloat,
@@ -1694,20 +1709,18 @@ int main() {
                                 failed = true;
                             }
 
-                            if (zcFrame == 11u) {
-                                cbr::ReconstructionPass::TransitionImageLayout(
-                                    cmdBuf, zcSwpImg, kVkImageLayoutColorAttachmentOptimal, kVkImageLayoutTransferSrcOptimal,
-                                    0x00000400u, kVkPipelineStageTransferBit,
-                                    0x00000180u, kVkAccessTransferReadBit, kVkImageAspectColorBit);
-                                VkBufferImageCopyMin zcCopy{};
-                                zcCopy.imageSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
-                                zcCopy.imageExtent = { kTargetW, kTargetH, 1u };
-                                pfnCmdCopyImageToBuffer(cmdBuf, zcSwpImg, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1u, &zcCopy);
-                                cbr::ReconstructionPass::TransitionImageLayout(
-                                    cmdBuf, zcSwpImg, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutColorAttachmentOptimal,
-                                    kVkPipelineStageTransferBit, 0x00000400u,
-                                    kVkAccessTransferReadBit, 0x00000180u, kVkImageAspectColorBit);
-                            }
+                            cbr::ReconstructionPass::TransitionImageLayout(
+                                cmdBuf, zcSwpImg, kVkImageLayoutColorAttachmentOptimal, kVkImageLayoutTransferSrcOptimal,
+                                0x00000400u, kVkPipelineStageTransferBit,
+                                0x00000180u, kVkAccessTransferReadBit, kVkImageAspectColorBit);
+                            VkBufferImageCopyMin zcCopy{};
+                            zcCopy.imageSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+                            zcCopy.imageExtent = { kTargetW, kTargetH, 1u };
+                            pfnCmdCopyImageToBuffer(cmdBuf, zcSwpImg, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1u, &zcCopy);
+                            cbr::ReconstructionPass::TransitionImageLayout(
+                                cmdBuf, zcSwpImg, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutColorAttachmentOptimal,
+                                kVkPipelineStageTransferBit, 0x00000400u,
+                                kVkAccessTransferReadBit, 0x00000180u, kVkImageAspectColorBit);
                             pfnEndCmdBuf(cmdBuf);
 
                             VkSubmitInfoMin zcSub{};
@@ -1716,31 +1729,43 @@ int main() {
                             zcSub.pCommandBuffers = &cmdBuf;
                             pfnQueueSubmit(queue, 1u, &zcSub, nullptr);
                             pfnQueueWaitIdle(queue);
-                        }
 
-                        if (!failed) {
-                            void* mZc = nullptr;
-                            if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mZc) == 0 && mZc) {
-                                const auto* hZc = static_cast<const uint16_t*>(mZc);
-                                size_t zcValid = 0u;
-                                for (uint32_t pi = 0u; pi < kTargetW * kTargetH; ++pi) {
-                                    const float r = HalfToFloat(hZc[pi * 4u + 0u]);
-                                    const float g = HalfToFloat(hZc[pi * 4u + 1u]);
-                                    const float b = HalfToFloat(hZc[pi * 4u + 2u]);
-                                    const float a = HalfToFloat(hZc[pi * 4u + 3u]);
-                                    if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
-                                        g > 0.30f && std::fabs(a - 1.0f) < 1e-2f) {
-                                        ++zcValid;
+                            if (!failed) {
+                                void* mZc = nullptr;
+                                if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mZc) == 0 && mZc) {
+                                    const auto* hZc = static_cast<const uint16_t*>(mZc);
+                                    size_t zcValid = 0u;
+                                    size_t zcEdgeChroma = 0u;
+                                    for (uint32_t y = 0u; y < kTargetH; ++y) {
+                                        for (uint32_t x = 0u; x < kTargetW; ++x) {
+                                            const size_t pi = static_cast<size_t>(y) * kTargetW + x;
+                                            const float r = HalfToFloat(hZc[pi * 4u + 0u]);
+                                            const float g = HalfToFloat(hZc[pi * 4u + 1u]);
+                                            const float b = HalfToFloat(hZc[pi * 4u + 2u]);
+                                            const float a = HalfToFloat(hZc[pi * 4u + 3u]);
+                                            if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
+                                                std::fabs(a - 1.0f) < 1e-2f &&
+                                                (!zcUseGuide ? (g > 0.35f && g > r && g > b) : true)) {
+                                                ++zcValid;
+                                            }
+                                            if (zcUseGuide && x == (kTargetW / 2u) && y >= 2u && y < kTargetH - 2u) {
+                                                if (g > r + 0.03f && g > b + 0.03f) {
+                                                    ++zcEdgeChroma;
+                                                }
+                                            }
+                                        }
                                     }
-                                }
-                                pfnUnmapMem(device, stagingMem);
-                                std::cout << "[INFO] Zero-Copy ExecuteNativeQuarter2xCbrComposite subtest (no TRANSFER_SRC on inputs): "
-                                          << zcValid << "/" << (kTargetW * kTargetH) << " valid pixels.\n";
-                                if (zcValid != static_cast<size_t>(kTargetW) * kTargetH) {
+                                    pfnUnmapMem(device, stagingMem);
+                                    std::cout << "[INFO] Zero-Copy Frame " << zcFrame << " (hasGuide=" << (zcUseGuide ? 1 : 0)
+                                              << ", no TRANSFER_SRC): valid=" << zcValid << "/" << (kTargetW * kTargetH)
+                                              << ", edgeChroma=" << zcEdgeChroma << "/" << (kTargetH - 4u) << ".\n";
+                                    if (zcValid != static_cast<size_t>(kTargetW) * kTargetH ||
+                                        (zcUseGuide && zcEdgeChroma < (kTargetH - 4u))) {
+                                        failed = true;
+                                    }
+                                } else {
                                     failed = true;
                                 }
-                            } else {
-                                failed = true;
                             }
                         }
                     }
