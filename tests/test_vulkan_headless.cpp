@@ -1735,7 +1735,8 @@ int main() {
                                 if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mZc) == 0 && mZc) {
                                     const auto* hZc = static_cast<const uint16_t*>(mZc);
                                     size_t zcValid = 0u;
-                                    size_t zcEdgeChroma = 0u;
+                                    size_t zcEvenEdgeChroma = 0u;
+                                    size_t zcOddEdgeNeutral = 0u;
                                     for (uint32_t y = 0u; y < kTargetH; ++y) {
                                         for (uint32_t x = 0u; x < kTargetW; ++x) {
                                             const size_t pi = static_cast<size_t>(y) * kTargetW + x;
@@ -1749,18 +1750,22 @@ int main() {
                                                 ++zcValid;
                                             }
                                             if (zcUseGuide && x == (kTargetW / 2u) && y >= 2u && y < kTargetH - 2u) {
-                                                if (g > r + 0.03f && g > b + 0.03f) {
-                                                    ++zcEdgeChroma;
+                                                if ((y & 1u) == 0u && g > r + 0.03f && g > b + 0.03f) {
+                                                    ++zcEvenEdgeChroma;
+                                                } else if ((y & 1u) == 1u && std::fabs(g - r) < 0.03f) {
+                                                    ++zcOddEdgeNeutral;
                                                 }
                                             }
                                         }
                                     }
                                     pfnUnmapMem(device, stagingMem);
+                                    const size_t expectedHalfEdge = (kTargetH - 4u) / 2u;
                                     std::cout << "[INFO] Zero-Copy Frame " << zcFrame << " (hasGuide=" << (zcUseGuide ? 1 : 0)
                                               << ", no TRANSFER_SRC): valid=" << zcValid << "/" << (kTargetW * kTargetH)
-                                              << ", edgeChroma=" << zcEdgeChroma << "/" << (kTargetH - 4u) << ".\n";
+                                              << ", evenEdgeChroma=" << zcEvenEdgeChroma << "/" << expectedHalfEdge
+                                              << ", oddEdgeNeutral=" << zcOddEdgeNeutral << "/" << expectedHalfEdge << ".\n";
                                     if (zcValid != static_cast<size_t>(kTargetW) * kTargetH ||
-                                        (zcUseGuide && zcEdgeChroma < (kTargetH - 4u))) {
+                                        (zcUseGuide && (zcEvenEdgeChroma != expectedHalfEdge || zcOddEdgeNeutral != expectedHalfEdge))) {
                                         failed = true;
                                     }
                                 } else {
