@@ -283,6 +283,27 @@ struct MinimalVkImageSubresourceRange {
     uint32_t layerCount;
 };
 
+struct MinimalVkComponentMappingLocal {
+    uint32_t r;
+    uint32_t g;
+    uint32_t b;
+    uint32_t a;
+};
+
+struct MinimalVkImageViewCreateInfoLocal {
+    uint32_t                       sType;
+    const void*                    pNext;
+    uint32_t                       flags;
+    void*                          image;
+    uint32_t                       viewType;
+    uint32_t                       format;
+    MinimalVkComponentMappingLocal components;
+    MinimalVkImageSubresourceRange subresourceRange;
+};
+#if defined(_WIN64) || defined(__x86_64__) || defined(_M_X64)
+static_assert(sizeof(MinimalVkImageViewCreateInfoLocal) == 80, "VkImageViewCreateInfo ABI size mismatch");
+#endif
+
 struct MinimalVkImageMemoryBarrier {
     uint32_t                       sType;
     const void*                    pNext;
@@ -357,6 +378,8 @@ typedef int   (*PFN_vkCreatePipelineLayout)(void* device, const MinimalVkPipelin
 typedef void  (*PFN_vkDestroyPipelineLayout)(void* device, void* pipelineLayout, const void* pAllocator);
 typedef int   (*PFN_vkCreateComputePipelines)(void* device, void* pipelineCache, uint32_t createInfoCount, const MinimalVkComputePipelineCreateInfo* pCreateInfos, const void* pAllocator, void** pPipelines);
 typedef void  (*PFN_vkDestroyPipeline)(void* device, void* pipeline, const void* pAllocator);
+typedef int   (*PFN_vkCreateImageViewLocal)(void* device, const MinimalVkImageViewCreateInfoLocal* pCreateInfo, const void* pAllocator, void** pView);
+typedef void  (*PFN_vkDestroyImageViewLocal)(void* device, void* imageView, const void* pAllocator);
 typedef void  (*PFN_vkCmdBindPipeline)(void* commandBuffer, uint32_t pipelineBindPoint, void* pipeline);
 typedef void  (*PFN_vkCmdBindDescriptorSets)(void* commandBuffer, uint32_t pipelineBindPoint, void* layout, uint32_t firstSet, uint32_t descriptorSetCount, const void** pDescriptorSets, uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets);
 typedef void  (*PFN_vkCmdPushConstants)(void* commandBuffer, void* layout, uint32_t stageFlags, uint32_t offset, uint32_t size, const void* pValues);
@@ -769,6 +792,8 @@ CBRCameraUniforms ReconstructionPass::BuildCameraUniforms(bool consumeHistoryRes
     const auto cfg = ConfigManager::Get().GetConfig();
     u.sharpeningStrength = std::clamp(cfg.sharpeningStrength, 0.0f, 1.0f);
     u.enableCameraFallback = cfg.enableCameraMotionFallback ? 1u : 0u;
+    u.velocityScaleX = std::isfinite(cfg.velocityScaleX) ? std::clamp(cfg.velocityScaleX, -4.0f, 4.0f) : 1.0f;
+    u.velocityScaleY = std::isfinite(cfg.velocityScaleY) ? std::clamp(cfg.velocityScaleY, -4.0f, 4.0f) : 1.0f;
     std::lock_guard<std::mutex> lock(m_cameraMutex);
     if (m_hasCameraMatrices) {
         std::memcpy(u.currViewProjInv, m_currViewProjInv, sizeof(u.currViewProjInv));
@@ -786,6 +811,193 @@ CBRCameraUniforms ReconstructionPass::BuildCameraUniforms(bool consumeHistoryRes
     return u;
 }
 
+void* ReconstructionPass::ResolveVulkanDeviceProc(const char* name) const {
+    void* vulkanModule = GetVulkanLoaderModule();
+    auto rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
+    if (rawResolver && m_device) {
+        if (void* p = rawResolver(m_device, name)) return p;
+    }
+    if (vulkanModule && m_device) {
+        auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));
+        if (pfnGetDeviceProcAddr) {
+            if (void* p = pfnGetDeviceProcAddr(m_device, name)) return p;
+        }
+    }
+    return vulkanModule ? GetVulkanLoaderSymbol(vulkanModule, name) : nullptr;
+}
+
+void* ReconstructionPass::GetOrCreateCachedVulkanImageView(void* image, uint32_t format, uint32_t aspectMask) {
+    if (!m_device || !image || format == 0u || aspectMask == 0u) {
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_zeroCopyViewMutex);
+        for (const auto& entry : m_zeroCopyViews) {
+            if (entry.image == image && entry.format == format && entry.aspectMask == aspectMask && entry.view != nullptr) {
+                return entry.view;
+            }
+        }
+    }
+    if (!m_pfnCreateImageView) {
+        m_pfnCreateImageView = reinterpret_cast<PFN_CreateImageView>(ResolveVulkanDeviceProc("vkCreateImageView"));
+    }
+    if (!m_pfnDestroyImageView) {
+        m_pfnDestroyImageView = reinterpret_cast<PFN_DestroyImageView>(ResolveVulkanDeviceProc("vkDestroyImageView"));
+    }
+    if (!m_pfnCreateImageView) {
+        return nullptr;
+    }
+
+    constexpr uint32_t kVkStructureTypeImageViewCreateInfo = 15u;
+    constexpr uint32_t kVkImageViewType2D = 1u;
+    MinimalVkImageViewCreateInfoLocal viewInfo{};
+    viewInfo.sType = kVkStructureTypeImageViewCreateInfo;
+    viewInfo.viewType = kVkImageViewType2D;
+    viewInfo.image = image;
+    viewInfo.format = format;
+    viewInfo.subresourceRange.aspectMask = aspectMask;
+    viewInfo.subresourceRange.baseMipLevel = 0u;
+    viewInfo.subresourceRange.levelCount = 1u;
+    viewInfo.subresourceRange.baseArrayLayer = 0u;
+    viewInfo.subresourceRange.layerCount = 1u;
+
+    void* createdView = nullptr;
+    const int vkRes = m_pfnCreateImageView(m_device, &viewInfo, nullptr, &createdView);
+    if (vkRes != 0 || !createdView) {
+        return nullptr;
+    }
+
+    void* duplicateView = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_zeroCopyViewMutex);
+        for (const auto& entry : m_zeroCopyViews) {
+            if (entry.image == image && entry.format == format && entry.aspectMask == aspectMask && entry.view != nullptr) {
+                duplicateView = createdView;
+                createdView = entry.view;
+                break;
+            }
+        }
+        if (!duplicateView) {
+            m_zeroCopyViews.push_back({ image, format, aspectMask, createdView });
+        }
+    }
+    if (duplicateView && m_pfnDestroyImageView) {
+        m_pfnDestroyImageView(m_device, duplicateView, nullptr);
+    }
+    return createdView;
+}
+
+void ReconstructionPass::InvalidateCachedVulkanImageViews(void* vkImage) {
+    if (!vkImage) return;
+    std::vector<void*> toDestroy;
+    {
+        std::lock_guard<std::mutex> lock(m_zeroCopyViewMutex);
+        for (auto it = m_zeroCopyViews.begin(); it != m_zeroCopyViews.end();) {
+            if (it->image == vkImage) {
+                if (it->view) {
+                    toDestroy.push_back(it->view);
+                }
+                it = m_zeroCopyViews.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (void* view : toDestroy) {
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+                    if (m_boundStage1QuarterColorView[p][s] == view) {
+                        m_boundStage1QuarterColorView[p][s] = nullptr;
+                    }
+                    if (m_boundStage1QuarterDepthView[p][s] == view) {
+                        m_boundStage1QuarterDepthView[p][s] = nullptr;
+                    }
+                }
+            }
+        }
+    }
+    if (!toDestroy.empty() && m_device) {
+        if (!m_pfnDestroyImageView) {
+            m_pfnDestroyImageView = reinterpret_cast<PFN_DestroyImageView>(ResolveVulkanDeviceProc("vkDestroyImageView"));
+        }
+        if (m_pfnDestroyImageView) {
+            for (void* view : toDestroy) {
+                m_pfnDestroyImageView(m_device, view, nullptr);
+            }
+        }
+    }
+}
+
+void ReconstructionPass::ClearCachedVulkanImageViews() {
+    std::vector<CachedZeroCopyImageView> localViews;
+    {
+        std::lock_guard<std::mutex> lock(m_zeroCopyViewMutex);
+        localViews.swap(m_zeroCopyViews);
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+                m_boundStage1QuarterColorView[p][s] = nullptr;
+                m_boundStage1QuarterDepthView[p][s] = nullptr;
+            }
+        }
+    }
+    if (!localViews.empty() && m_device) {
+        if (!m_pfnDestroyImageView) {
+            m_pfnDestroyImageView = reinterpret_cast<PFN_DestroyImageView>(ResolveVulkanDeviceProc("vkDestroyImageView"));
+        }
+        if (m_pfnDestroyImageView) {
+            for (const auto& entry : localViews) {
+                if (entry.view) {
+                    m_pfnDestroyImageView(m_device, entry.view, nullptr);
+                }
+            }
+        }
+    }
+}
+
+bool ReconstructionPass::BindStage1QuarterViewsForSlot(uint32_t readIdx, uint32_t uboSlot,
+                                                       void* quarterColorView, void* quarterDepthView) {
+    const uint32_t p = readIdx & 1u;
+    const uint32_t s = uboSlot % kMaxInFlightFrames;
+    void* dstSet = m_descriptorSets[p][s];
+    if (!dstSet || !m_device || !quarterColorView || !quarterDepthView) {
+        return false;
+    }
+    if (m_boundStage1QuarterColorView[p][s] == quarterColorView &&
+        m_boundStage1QuarterDepthView[p][s] == quarterDepthView) {
+        return true;
+    }
+    if (!RenderTargetManager::Get().AreVulkanResourcesCreated()) {
+        return false;
+    }
+    void* pointSampler = RenderTargetManager::Get().GetVulkanResources().pointSampler;
+    if (!pointSampler) {
+        return false;
+    }
+    if (!m_pfnUpdateDescriptorSets) {
+        m_pfnUpdateDescriptorSets = reinterpret_cast<PFN_UpdateDescriptorSets>(ResolveVulkanDeviceProc("vkUpdateDescriptorSets"));
+    }
+    if (!m_pfnUpdateDescriptorSets) {
+        return false;
+    }
+
+    const MinimalVkDescriptorImageInfo imgInfos[2] = {
+        { pointSampler, quarterColorView, kVkImageLayoutShaderReadOnlyOptimal },
+        { pointSampler, quarterDepthView, kVkImageLayoutShaderReadOnlyOptimal }
+    };
+    MinimalVkWriteDescriptorSet writes[2]{};
+    for (uint32_t b = 0u; b < 2u; ++b) {
+        writes[b].sType = kVkStructureTypeWriteDescriptorSet;
+        writes[b].dstSet = dstSet;
+        writes[b].dstBinding = b;
+        writes[b].descriptorCount = 1u;
+        writes[b].descriptorType = kVkDescriptorTypeCombinedImageSampler;
+        writes[b].pImageInfo = &imgInfos[b];
+    }
+    m_pfnUpdateDescriptorSets(m_device, 2u, writes, 0u, nullptr);
+    m_boundStage1QuarterColorView[p][s] = quarterColorView;
+    m_boundStage1QuarterDepthView[p][s] = quarterDepthView;
+    return true;
+}
+
 bool ReconstructionPass::CreateVulkanPipeline() {
     if (!m_device) {
         return false;
@@ -797,18 +1009,8 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         return false;
     }
 
-    auto rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
-    auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));
     auto resolveDeviceFunc = [&](const char* name) -> void* {
-        if (rawResolver && m_device) {
-            void* p = rawResolver(m_device, name);
-            if (p) return p;
-        }
-        if (pfnGetDeviceProcAddr && m_device) {
-            void* p = pfnGetDeviceProcAddr(m_device, name);
-            if (p) return p;
-        }
-        return GetVulkanLoaderSymbol(vulkanModule, name);
+        return ResolveVulkanDeviceProc(name);
     };
 
     auto pfnCreateShaderModule = reinterpret_cast<PFN_vkCreateShaderModule>(resolveDeviceFunc("vkCreateShaderModule"));
@@ -821,85 +1023,19 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         return false;
     }
 
-    // Candidate search locations for cbr_reconstruct.spv (or cbr_reconstruct_1x.spv when MsaaSamples == 1)
-    const bool useSingleSample = (RenderTargetManager::Get().GetDimensions().msaaSamples == 1u);
-    const std::string primarySpv = useSingleSample ? "cbr_reconstruct_1x.spv" : "cbr_reconstruct.spv";
-    const std::string fallbackSpv = "cbr_reconstruct.spv";
-
-    std::vector<std::filesystem::path> searchPaths;
-    const auto modDir = GetCurrentModuleDirectory();
-
-    if (useSingleSample) {
-        if (!m_shaderDir.empty()) {
-            searchPaths.push_back(m_shaderDir / primarySpv);
-        }
-        if (!modDir.empty()) {
-            searchPaths.push_back(modDir / "shaders" / primarySpv);
-            searchPaths.push_back(modDir / primarySpv);
-        }
-        searchPaths.push_back(std::string("shaders/") + primarySpv);
-        searchPaths.push_back(std::string("shaders/spv/") + primarySpv);
-        searchPaths.push_back(std::string("package/rdr2-cbr/shaders/") + primarySpv);
-    }
-
-    if (!m_shaderDir.empty()) {
-        searchPaths.push_back(m_shaderDir / fallbackSpv);
-    }
-    if (!modDir.empty()) {
-        searchPaths.push_back(modDir / "shaders" / fallbackSpv);
-        searchPaths.push_back(modDir / fallbackSpv);
-    }
-    searchPaths.push_back("shaders/cbr_reconstruct.spv");
-    searchPaths.push_back("shaders/spv/cbr_reconstruct.spv");
-    searchPaths.push_back("package/rdr2-cbr/shaders/cbr_reconstruct.spv");
-
-    std::vector<uint32_t> spvBytecode;
-    std::filesystem::path resolvedShaderPath;
-    for (const auto& path : searchPaths) {
-        std::error_code ec;
-        if (std::filesystem::exists(path, ec)) {
-            spvBytecode = LoadSpvFile(path);
-            if (!spvBytecode.empty()) {
-                resolvedShaderPath = path;
-                break;
-            }
-        }
-    }
-
-    if (spvBytecode.empty()) {
-        static std::atomic<bool> s_loggedMissing{ false };
-        if (!s_loggedMissing.exchange(true)) {
-            CBR_LOG_WARN("SPIR-V shader binary 'cbr_reconstruct.spv' not found in search paths. Pipeline compilation deferred.");
-        }
-        return false;
-    }
-
-    CBR_LOG_INFO("Loading CBR SPIR-V shader from: %s (%zu bytes)", resolvedShaderPath.string().c_str(), spvBytecode.size() * sizeof(uint32_t));
-
-    MinimalVkShaderModuleCreateInfo smInfo{};
-    smInfo.sType = kVkStructureTypeShaderModuleCreateInfo;
-    smInfo.codeSize = spvBytecode.size() * sizeof(uint32_t);
-    smInfo.pCode = spvBytecode.data();
-
-    void* shaderModule = nullptr;
-    int res = pfnCreateShaderModule(m_device, &smInfo, nullptr, &shaderModule);
-    if (res != 0 || !shaderModule) {
-        CBR_LOG_ERROR("vkCreateShaderModule failed with error code: %d", res);
-        return false;
-    }
+    auto pfnCreateDescriptorSetLayout = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(resolveDeviceFunc("vkCreateDescriptorSetLayout"));
+    auto pfnDestroyDescriptorSetLayout = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(resolveDeviceFunc("vkDestroyDescriptorSetLayout"));
+    auto pfnDestroyPipelineLayout = reinterpret_cast<PFN_vkDestroyPipelineLayout>(resolveDeviceFunc("vkDestroyPipelineLayout"));
 
     MinimalVkPushConstantRange pcRange{};
     pcRange.stageFlags = kVkShaderStageComputeBit;
     pcRange.offset = 0;
     pcRange.size = sizeof(ReconstructionPushConstants);
 
-    auto pfnCreateDescriptorSetLayout = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(resolveDeviceFunc("vkCreateDescriptorSetLayout"));
-    auto pfnDestroyDescriptorSetLayout = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(resolveDeviceFunc("vkDestroyDescriptorSetLayout"));
-
     // 8 bindings matching cbr_reconstruct.comp (set = 0):
     // Bindings 0..4: combined image samplers
     // Bindings 5..6: storage images (OutputImage, OutputDepth)
-    // Binding  7:    CBRCameraData uniform buffer (matrices & sharpening)
+    // Binding  7:    CBRCameraData uniform buffer (matrices, sharpening, velocityScale)
     MinimalVkDescriptorSetLayoutBinding dsBindings[8]{};
     for (uint32_t i = 0; i < 5; ++i) {
         dsBindings[i].binding = i;
@@ -925,10 +1061,9 @@ bool ReconstructionPass::CreateVulkanPipeline() {
 
     void* descriptorSetLayout = nullptr;
     if (pfnCreateDescriptorSetLayout) {
-        res = pfnCreateDescriptorSetLayout(m_device, &dsLayoutInfo, nullptr, &descriptorSetLayout);
-        if (res != 0 || !descriptorSetLayout) {
-            CBR_LOG_ERROR("vkCreateDescriptorSetLayout failed with error code: %d", res);
-            pfnDestroyShaderModule(m_device, shaderModule, nullptr);
+        const int dsRes = pfnCreateDescriptorSetLayout(m_device, &dsLayoutInfo, nullptr, &descriptorSetLayout);
+        if (dsRes != 0 || !descriptorSetLayout) {
+            CBR_LOG_ERROR("vkCreateDescriptorSetLayout failed with error code: %d", dsRes);
             return false;
         }
     }
@@ -941,39 +1076,105 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     layoutInfo.pPushConstantRanges = &pcRange;
 
     void* pipelineLayout = nullptr;
-    res = pfnCreatePipelineLayout(m_device, &layoutInfo, nullptr, &pipelineLayout);
+    int res = pfnCreatePipelineLayout(m_device, &layoutInfo, nullptr, &pipelineLayout);
     if (res != 0 || !pipelineLayout) {
         CBR_LOG_ERROR("vkCreatePipelineLayout failed with error code: %d", res);
         if (descriptorSetLayout && pfnDestroyDescriptorSetLayout) {
             pfnDestroyDescriptorSetLayout(m_device, descriptorSetLayout, nullptr);
         }
-        pfnDestroyShaderModule(m_device, shaderModule, nullptr);
         return false;
     }
 
-    // Pass kEnableICtCp specialization constant (id=0) so heavy pow(0.25) ICtCp transforms are dead-stripped
-    // by the driver SPIR-V compiler whenever YCoCg or RGB clamping is configured.
+    const auto modDir = GetCurrentModuleDirectory();
+    auto appendSearchPaths = [&](std::vector<std::filesystem::path>& dstPaths, const std::string& filename) {
+        if (!m_shaderDir.empty()) {
+            dstPaths.push_back(m_shaderDir / filename);
+        }
+        if (!modDir.empty()) {
+            dstPaths.push_back(modDir / "shaders" / filename);
+            dstPaths.push_back(modDir / filename);
+        }
+        dstPaths.push_back(std::string("shaders/") + filename);
+        dstPaths.push_back(std::string("shaders/spv/") + filename);
+        dstPaths.push_back(std::string("package/rdr2-cbr/shaders/") + filename);
+    };
+
+    auto tryBuildPipeline = [&](const std::vector<std::filesystem::path>& candidates,
+                                const MinimalVkSpecializationInfo* specPtr,
+                                void*& outPipeline,
+                                std::filesystem::path& outResolvedPath,
+                                size_t& outByteSize) -> bool {
+        for (const auto& spvPath : candidates) {
+            std::error_code ec;
+            if (!std::filesystem::exists(spvPath, ec)) continue;
+            const std::vector<uint32_t> spvBytes = LoadSpvFile(spvPath);
+            if (spvBytes.empty()) continue;
+
+            MinimalVkShaderModuleCreateInfo smCreate{};
+            smCreate.sType = kVkStructureTypeShaderModuleCreateInfo;
+            smCreate.codeSize = spvBytes.size() * sizeof(uint32_t);
+            smCreate.pCode = spvBytes.data();
+
+            void* smHandle = nullptr;
+            const int smRes = pfnCreateShaderModule(m_device, &smCreate, nullptr, &smHandle);
+            if (smRes != 0 || !smHandle) {
+                CBR_LOG_WARN("vkCreateShaderModule failed for %s (code=%d); trying next candidate.",
+                             spvPath.string().c_str(), smRes);
+                continue;
+            }
+
+            MinimalVkComputePipelineCreateInfo cpInfo{};
+            cpInfo.sType = kVkStructureTypeComputePipelineCreateInfo;
+            cpInfo.stage.sType = kVkStructureTypePipelineShaderStageCreateInfo;
+            cpInfo.stage.stage = kVkShaderStageComputeBit;
+            cpInfo.stage.module = smHandle;
+            cpInfo.stage.pName = "main";
+            cpInfo.stage.pSpecializationInfo = specPtr;
+            cpInfo.layout = pipelineLayout;
+            cpInfo.basePipelineIndex = -1;
+
+            void* createdPipe = nullptr;
+            const int cpRes = pfnCreateComputePipelines(m_device, nullptr, 1, &cpInfo, nullptr, &createdPipe);
+            pfnDestroyShaderModule(m_device, smHandle, nullptr);
+            if (cpRes == 0 && createdPipe) {
+                outPipeline = createdPipe;
+                outResolvedPath = spvPath;
+                outByteSize = spvBytes.size() * sizeof(uint32_t);
+                return true;
+            }
+            CBR_LOG_WARN("vkCreateComputePipelines failed for %s (code=%d); trying fallback.",
+                         spvPath.string().c_str(), cpRes);
+        }
+        return false;
+    };
+
+    const bool useSingleSample = (RenderTargetManager::Get().GetDimensions().msaaSamples == 1u);
+    const bool useFp16 = m_vulkanFloat16Enabled.load(std::memory_order_acquire);
+
+    std::vector<std::filesystem::path> searchPaths;
+    if (useFp16) {
+        if (useSingleSample) {
+            appendSearchPaths(searchPaths, "cbr_reconstruct_1x_fp16.spv");
+        }
+        appendSearchPaths(searchPaths, "cbr_reconstruct_fp16.spv");
+    }
+    if (useSingleSample) {
+        appendSearchPaths(searchPaths, "cbr_reconstruct_1x.spv");
+    }
+    appendSearchPaths(searchPaths, "cbr_reconstruct.spv");
+
     const uint32_t enableICtCp = (ConfigManager::Get().GetConfig().colorSpace == ColorSpace::ICtCp) ? 1u : 0u;
     const MinimalVkSpecializationMapEntry specEntry{ 0u, 0u, sizeof(uint32_t) };
     const MinimalVkSpecializationInfo specInfo{ 1u, &specEntry, sizeof(enableICtCp), &enableICtCp };
 
-    MinimalVkComputePipelineCreateInfo pipelineInfo{};
-    pipelineInfo.sType = kVkStructureTypeComputePipelineCreateInfo;
-    pipelineInfo.stage.sType = kVkStructureTypePipelineShaderStageCreateInfo;
-    pipelineInfo.stage.stage = kVkShaderStageComputeBit;
-    pipelineInfo.stage.module = shaderModule;
-    pipelineInfo.stage.pName = "main";
-    pipelineInfo.stage.pSpecializationInfo = &specInfo;
-    pipelineInfo.layout = pipelineLayout;
-    pipelineInfo.basePipelineIndex = -1;
-
     void* pipeline = nullptr;
-    res = pfnCreateComputePipelines(m_device, nullptr, 1, &pipelineInfo, nullptr, &pipeline);
-    pfnDestroyShaderModule(m_device, shaderModule, nullptr);
-
-    if (res != 0 || !pipeline) {
-        CBR_LOG_ERROR("vkCreateComputePipelines failed with error code: %d", res);
-        auto pfnDestroyPipelineLayout = reinterpret_cast<PFN_vkDestroyPipelineLayout>(resolveDeviceFunc("vkDestroyPipelineLayout"));
+    std::filesystem::path resolvedShaderPath;
+    size_t resolvedByteSize = 0u;
+    if (!tryBuildPipeline(searchPaths, &specInfo, pipeline, resolvedShaderPath, resolvedByteSize)) {
+        static std::atomic<bool> s_loggedMissing{ false };
+        if (!s_loggedMissing.exchange(true)) {
+            CBR_LOG_WARN("SPIR-V shader binary 'cbr_reconstruct.spv' not found or failed compilation. Pipeline creation deferred.");
+        }
         if (pfnDestroyPipelineLayout) pfnDestroyPipelineLayout(m_device, pipelineLayout, nullptr);
         if (descriptorSetLayout && pfnDestroyDescriptorSetLayout) {
             pfnDestroyDescriptorSetLayout(m_device, descriptorSetLayout, nullptr);
@@ -985,48 +1186,27 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     m_pipelineLayout = pipelineLayout;
     m_descriptorSetLayout = descriptorSetLayout;
 
-    CBR_LOG_INFO("Loaded Stage-1 Reconstruction SPIR-V shader (kEnableICtCp=%u, MsaaSamples=%u).",
-                 enableICtCp, RenderTargetManager::Get().GetDimensions().msaaSamples);
+    CBR_LOG_INFO("Loaded Stage-1 Reconstruction SPIR-V shader from: %s (%zu bytes, kEnableICtCp=%u, MsaaSamples=%u, fp16Device=%d).",
+                 resolvedShaderPath.string().c_str(), resolvedByteSize,
+                 enableICtCp, RenderTargetManager::Get().GetDimensions().msaaSamples, useFp16 ? 1 : 0);
 
-    // Stage-2 Guided Present Composite pipeline (standalone cbr_guided_present.spv for both 1x and 2x modes)
+    // Stage-2 Guided Present Composite pipeline (prefers FP16 when device enables shaderFloat16, falls back cleanly to FP32)
     {
         std::vector<std::filesystem::path> presentPaths;
-        if (!m_shaderDir.empty()) presentPaths.push_back(m_shaderDir / "cbr_guided_present.spv");
-        if (!modDir.empty()) {
-            presentPaths.push_back(modDir / "shaders" / "cbr_guided_present.spv");
-            presentPaths.push_back(modDir / "cbr_guided_present.spv");
+        if (useFp16) {
+            appendSearchPaths(presentPaths, "cbr_guided_present_fp16.spv");
         }
-        presentPaths.push_back("shaders/cbr_guided_present.spv");
-        presentPaths.push_back("shaders/spv/cbr_guided_present.spv");
-        presentPaths.push_back("package/rdr2-cbr/shaders/cbr_guided_present.spv");
+        appendSearchPaths(presentPaths, "cbr_guided_present.spv");
 
-        for (const auto& pPath : presentPaths) {
-            std::error_code ec;
-            if (!std::filesystem::exists(pPath, ec)) continue;
-            const std::vector<uint32_t> pSpv = LoadSpvFile(pPath);
-            if (pSpv.empty()) continue;
-
-            MinimalVkShaderModuleCreateInfo pSmInfo{};
-            pSmInfo.sType = kVkStructureTypeShaderModuleCreateInfo;
-            pSmInfo.codeSize = pSpv.size() * sizeof(uint32_t);
-            pSmInfo.pCode = pSpv.data();
-            void* pSm = nullptr;
-            if (pfnCreateShaderModule(m_device, &pSmInfo, nullptr, &pSm) == 0 && pSm) {
-                MinimalVkComputePipelineCreateInfo pPipeInfo = pipelineInfo;
-                pPipeInfo.stage.module = pSm;
-                pPipeInfo.stage.pSpecializationInfo = nullptr;
-                void* pPipe = nullptr;
-                if (pfnCreateComputePipelines(m_device, nullptr, 1, &pPipeInfo, nullptr, &pPipe) == 0 && pPipe) {
-                    m_presentPipeline = pPipe;
-                    m_ownsPresentPipeline = true;
-                    CBR_LOG_INFO("Loaded Stage-2 Guided Present SPIR-V shader: %s (%zu bytes)",
-                                 pPath.string().c_str(), pSpv.size() * sizeof(uint32_t));
-                }
-                pfnDestroyShaderModule(m_device, pSm, nullptr);
-            }
-            if (m_presentPipeline) break;
-        }
-        if (!m_presentPipeline) {
+        void* pPipe = nullptr;
+        std::filesystem::path resolvedPresentPath;
+        size_t resolvedPresentBytes = 0u;
+        if (tryBuildPipeline(presentPaths, nullptr, pPipe, resolvedPresentPath, resolvedPresentBytes)) {
+            m_presentPipeline = pPipe;
+            m_ownsPresentPipeline = true;
+            CBR_LOG_INFO("Loaded Stage-2 Guided Present SPIR-V shader: %s (%zu bytes)",
+                         resolvedPresentPath.string().c_str(), resolvedPresentBytes);
+        } else {
             CBR_LOG_WARN("Stage-2 shader 'cbr_guided_present.spv' not found; guided present composite unavailable.");
         }
     }
@@ -1254,6 +1434,10 @@ void ReconstructionPass::DestroyVulkanPipeline() {
     if (m_device && pfnDeviceWaitIdle) {
         pfnDeviceWaitIdle(m_device);
     }
+    ClearCachedVulkanImageViews();
+    m_pfnCreateImageView = nullptr;
+    m_pfnDestroyImageView = nullptr;
+    m_pfnUpdateDescriptorSets = nullptr;
 
     auto pfnDestroyPipeline = reinterpret_cast<PFN_vkDestroyPipeline>(resolveDeviceFunc("vkDestroyPipeline"));
     auto pfnDestroyPipelineLayout = reinterpret_cast<PFN_vkDestroyPipelineLayout>(resolveDeviceFunc("vkDestroyPipelineLayout"));
@@ -1798,6 +1982,13 @@ bool ReconstructionPass::UpdateVulkanDescriptors(void* quarterColorView, void* q
     if (!writes.empty()) {
         pfnUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     }
+    m_pfnUpdateDescriptorSets = reinterpret_cast<PFN_UpdateDescriptorSets>(pfnUpdateDescriptorSets);
+    for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+        m_boundStage1QuarterColorView[0][s] = quarterColorView;
+        m_boundStage1QuarterColorView[1][s] = quarterColorView;
+        m_boundStage1QuarterDepthView[0][s] = quarterDepthView;
+        m_boundStage1QuarterDepthView[1][s] = quarterDepthView;
+    }
     m_descriptorsBound.store(true);
     CBR_LOG_INFO("ReconstructionPass: Vulkan descriptors successfully updated with active image views.");
     return true;
@@ -1901,6 +2092,13 @@ bool ReconstructionPass::UpdateVulkanPingPongDescriptors(void* quarterColorView,
     appendPingPongWrites(m_descriptorSets, imageInfos0, imageInfos1, m_cameraUboBuffer, stage1UboInfos, writes);
     if (!writes.empty()) {
         pfnUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+    m_pfnUpdateDescriptorSets = reinterpret_cast<PFN_UpdateDescriptorSets>(pfnUpdateDescriptorSets);
+    for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+        m_boundStage1QuarterColorView[0][s] = quarterColorView;
+        m_boundStage1QuarterColorView[1][s] = quarterColorView;
+        m_boundStage1QuarterDepthView[0][s] = quarterDepthView;
+        m_boundStage1QuarterDepthView[1][s] = quarterDepthView;
     }
     m_descriptorsBound.store(true);
 
@@ -2399,6 +2597,11 @@ static void TransitionTextureForCompute(void* vkCommandBuffer,
 }
 
 bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameIndex, bool suppressRcas) {
+    return DispatchVulkanInternal(vkCommandBuffer, frameIndex, suppressRcas, nullptr, nullptr);
+}
+
+bool ReconstructionPass::DispatchVulkanInternal(void* vkCommandBuffer, uint32_t frameIndex, bool suppressRcas,
+                                                void* overrideQuarterColorView, void* overrideQuarterDepthView) {
     if (!m_initialized.load() || !vkCommandBuffer) {
         return false;
     }
@@ -2465,6 +2668,7 @@ bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
     const uint32_t writeIdx = 1u - activeSetIdx;
     const uint32_t readIdx  = activeSetIdx;
 
+    const bool usingZeroCopy = (overrideQuarterColorView != nullptr && overrideQuarterDepthView != nullptr);
     if (RenderTargetManager::Get().AreVulkanResourcesCreated()) {
         const auto& res = RenderTargetManager::Get().GetVulkanResources();
         const VulkanTextureResource* list[] = {
@@ -2485,7 +2689,7 @@ bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
         VulkanImageTransition batch[7]{};
         size_t batchCount = 0u;
         uint32_t combinedSrcStage = 0u;
-        for (size_t i = 0u; i < 7u; ++i) {
+        for (size_t i = usingZeroCopy ? 2u : 0u; i < 7u; ++i) {
             const VulkanTextureResource* tex = list[i];
             if (!tex->image) continue;
             const uint32_t oldLayout = RenderTargetManager::Get().GetVulkanImageLayout(tex->image);
@@ -2510,6 +2714,13 @@ bool ReconstructionPass::DispatchVulkan(void* vkCommandBuffer, uint32_t frameInd
     }
 
     pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipeline);
+
+    if (RenderTargetManager::Get().AreVulkanResourcesCreated()) {
+        const auto& rtmRes = RenderTargetManager::Get().GetVulkanResources();
+        void* targetQColor = overrideQuarterColorView ? overrideQuarterColorView : rtmRes.quarterColor.view;
+        void* targetQDepth = overrideQuarterDepthView ? overrideQuarterDepthView : rtmRes.quarterDepth.view;
+        BindStage1QuarterViewsForSlot(readIdx, uboSlot, targetQColor, targetQDepth);
+    }
 
     void* activeSet = m_descriptorSets[activeSetIdx][uboSlot] ? m_descriptorSets[activeSetIdx][uboSlot] : m_descriptorSets[0][0];
 
@@ -2851,7 +3062,10 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
                                                              void* swapchainImage, uint32_t swapchainInitialLayout,
                                                              bool hasGuide, bool encodeSrgb,
                                                              bool velocityNeedsResolve, bool velocityNeedsBlit,
-                                                             uint32_t gameDepthBarrierAspect) {
+                                                             uint32_t gameDepthBarrierAspect,
+                                                             uint32_t gameColorFormat,
+                                                             uint32_t gameDepthFormat,
+                                                             bool allowZeroCopy) {
     if (!m_initialized.load() || !vkCommandBuffer || !m_pipeline || !m_presentPipeline || !m_pipelineLayout ||
         !m_descriptorsBound.load(std::memory_order_acquire) ||
         !m_presentDescriptorsBound.load(std::memory_order_acquire) ||
@@ -2913,35 +3127,48 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
         gameVelocityImage = nullptr;
     }
 
-    // Batched Barrier #1: Capture 960x540 2x MSAA color + depth + velocity + optional swapchainGuide
-    const uint32_t qColorOld = RenderTargetManager::Get().GetVulkanImageLayout(res.quarterColor.image);
-    const uint32_t qDepthOld = RenderTargetManager::Get().GetVulkanImageLayout(res.quarterDepth.image);
-    const uint32_t velOld    = RenderTargetManager::Get().GetVulkanImageLayout(res.velocity.image);
-    const uint32_t guideOld  = hasGuide ? RenderTargetManager::Get().GetVulkanImageLayout(res.swapchainGuide.image) : 0u;
-    VulkanImageTransition preXfer[8]{};
-    size_t preXferCount = 0u;
-    preXfer[preXferCount++] = {
-        gameColorImage, colorLayout, kVkImageLayoutTransferSrcOptimal,
-        kVkAccessColorAttachmentWriteBit | kVkAccessShaderReadBit, kVkAccessTransferReadBit, colorAspect
-    };
-    preXfer[preXferCount++] = {
-        res.quarterColor.image, qColorOld, kVkImageLayoutTransferDstOptimal,
-        0u, kVkAccessTransferWriteBit, res.quarterColor.aspectMask
-    };
     const uint32_t gameDepthBarrier = (gameDepthBarrierAspect != 0u)
         ? gameDepthBarrierAspect
         : RenderTargetManager::GetBarrierDepthAspect(res.quarterDepth.format, depthAspect);
     const uint32_t qDepthBarrier = (res.quarterDepth.barrierAspectMask != 0u)
         ? res.quarterDepth.barrierAspectMask
         : res.quarterDepth.aspectMask;
-    preXfer[preXferCount++] = {
-        gameDepthImage, depthLayout, kVkImageLayoutTransferSrcOptimal,
-        kVkAccessDepthStencilReadWriteBits | kVkAccessShaderReadBit, kVkAccessTransferReadBit, gameDepthBarrier
-    };
-    preXfer[preXferCount++] = {
-        res.quarterDepth.image, qDepthOld, kVkImageLayoutTransferDstOptimal,
-        0u, kVkAccessTransferWriteBit, qDepthBarrier
-    };
+
+    void* zcColorView = nullptr;
+    void* zcDepthView = nullptr;
+    bool zeroCopyActive = false;
+    if (allowZeroCopy && gameColorFormat != 0u && gameDepthFormat != 0u &&
+        colorLayout != 0u && depthLayout != 0u) {
+        zcColorView = GetOrCreateCachedVulkanImageView(gameColorImage, gameColorFormat, kVkImageAspectColorBit);
+        zcDepthView = GetOrCreateCachedVulkanImageView(gameDepthImage, gameDepthFormat, 2u /* VK_IMAGE_ASPECT_DEPTH_BIT */);
+        zeroCopyActive = (zcColorView != nullptr && zcDepthView != nullptr);
+    }
+
+    // Batched Barrier #1: Capture transfer inputs (zero-copy skips 2x MSAA color/depth copies completely)
+    const uint32_t qColorOld = RenderTargetManager::Get().GetVulkanImageLayout(res.quarterColor.image);
+    const uint32_t qDepthOld = RenderTargetManager::Get().GetVulkanImageLayout(res.quarterDepth.image);
+    const uint32_t velOld    = RenderTargetManager::Get().GetVulkanImageLayout(res.velocity.image);
+    const uint32_t guideOld  = hasGuide ? RenderTargetManager::Get().GetVulkanImageLayout(res.swapchainGuide.image) : 0u;
+    VulkanImageTransition preXfer[8]{};
+    size_t preXferCount = 0u;
+    if (!zeroCopyActive) {
+        preXfer[preXferCount++] = {
+            gameColorImage, colorLayout, kVkImageLayoutTransferSrcOptimal,
+            kVkAccessColorAttachmentWriteBit | kVkAccessShaderReadBit, kVkAccessTransferReadBit, colorAspect
+        };
+        preXfer[preXferCount++] = {
+            res.quarterColor.image, qColorOld, kVkImageLayoutTransferDstOptimal,
+            0u, kVkAccessTransferWriteBit, res.quarterColor.aspectMask
+        };
+        preXfer[preXferCount++] = {
+            gameDepthImage, depthLayout, kVkImageLayoutTransferSrcOptimal,
+            kVkAccessDepthStencilReadWriteBits | kVkAccessShaderReadBit, kVkAccessTransferReadBit, gameDepthBarrier
+        };
+        preXfer[preXferCount++] = {
+            res.quarterDepth.image, qDepthOld, kVkImageLayoutTransferDstOptimal,
+            0u, kVkAccessTransferWriteBit, qDepthBarrier
+        };
+    }
     if (gameVelocityImage) {
         preXfer[preXferCount++] = {
             gameVelocityImage, velocityLayout, kVkImageLayoutTransferSrcOptimal,
@@ -2964,34 +3191,42 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
             0u, kVkAccessTransferWriteBit, res.swapchainGuide.aspectMask
         };
     }
-    TransitionImageBarriers(
-        vkCommandBuffer,
-        kVkPipelineStageColorAttachmentOutputBit | kVkPipelineStageDepthStencilTestsBits |
-        kVkPipelineStageFragmentShaderBit | kVkPipelineStageComputeShaderBit,
-        kVkPipelineStageTransferBit,
-        preXfer, preXferCount);
+    if (preXferCount > 0u) {
+        const uint32_t preXferSrcStages = zeroCopyActive
+            ? ((gameVelocityImage ? (kVkPipelineStageColorAttachmentOutputBit | kVkPipelineStageFragmentShaderBit | kVkPipelineStageComputeShaderBit) : 0u) |
+               (hasGuide ? kVkPipelineStageColorAttachmentOutputBit : 0u))
+            : (kVkPipelineStageColorAttachmentOutputBit | kVkPipelineStageDepthStencilTestsBits |
+               kVkPipelineStageFragmentShaderBit | kVkPipelineStageComputeShaderBit);
+        TransitionImageBarriers(
+            vkCommandBuffer,
+            preXferSrcStages ? preXferSrcStages : kVkPipelineStageTopOfPipeBit,
+            kVkPipelineStageTransferBit,
+            preXfer, preXferCount);
+    }
 
-    // 1. Copy 2x MSAA quarter color
-    MinimalVkImageCopy cRegion{};
-    cRegion.srcSubresource = { colorAspect, 0u, 0u, 1u };
-    cRegion.dstSubresource = { res.quarterColor.aspectMask, 0u, 0u, 1u };
-    cRegion.extent = { dims.quarterWidth, dims.quarterHeight, 1u };
-    pfnCmdCopyImage(vkCommandBuffer,
-                    gameColorImage, kVkImageLayoutTransferSrcOptimal,
-                    res.quarterColor.image, kVkImageLayoutTransferDstOptimal,
-                    1u, &cRegion);
+    if (!zeroCopyActive) {
+        // 1. Copy 2x MSAA quarter color
+        MinimalVkImageCopy cRegion{};
+        cRegion.srcSubresource = { colorAspect, 0u, 0u, 1u };
+        cRegion.dstSubresource = { res.quarterColor.aspectMask, 0u, 0u, 1u };
+        cRegion.extent = { dims.quarterWidth, dims.quarterHeight, 1u };
+        pfnCmdCopyImage(vkCommandBuffer,
+                        gameColorImage, kVkImageLayoutTransferSrcOptimal,
+                        res.quarterColor.image, kVkImageLayoutTransferDstOptimal,
+                        1u, &cRegion);
 
-    // 2. Copy 2x MSAA quarter depth
-    const uint32_t srcDepthCopyAspect = (depthAspect & 2u) ? 2u : depthAspect;
-    const uint32_t dstDepthCopyAspect = (res.quarterDepth.aspectMask & 2u) ? 2u : res.quarterDepth.aspectMask;
-    MinimalVkImageCopy dRegion{};
-    dRegion.srcSubresource = { srcDepthCopyAspect, 0u, 0u, 1u };
-    dRegion.dstSubresource = { dstDepthCopyAspect, 0u, 0u, 1u };
-    dRegion.extent = { dims.quarterWidth, dims.quarterHeight, 1u };
-    pfnCmdCopyImage(vkCommandBuffer,
-                    gameDepthImage, kVkImageLayoutTransferSrcOptimal,
-                    res.quarterDepth.image, kVkImageLayoutTransferDstOptimal,
-                    1u, &dRegion);
+        // 2. Copy 2x MSAA quarter depth
+        const uint32_t srcDepthCopyAspect = (depthAspect & 2u) ? 2u : depthAspect;
+        const uint32_t dstDepthCopyAspect = (res.quarterDepth.aspectMask & 2u) ? 2u : res.quarterDepth.aspectMask;
+        MinimalVkImageCopy dRegion{};
+        dRegion.srcSubresource = { srcDepthCopyAspect, 0u, 0u, 1u };
+        dRegion.dstSubresource = { dstDepthCopyAspect, 0u, 0u, 1u };
+        dRegion.extent = { dims.quarterWidth, dims.quarterHeight, 1u };
+        pfnCmdCopyImage(vkCommandBuffer,
+                        gameDepthImage, kVkImageLayoutTransferSrcOptimal,
+                        res.quarterDepth.image, kVkImageLayoutTransferDstOptimal,
+                        1u, &dRegion);
+    }
 
     // 3. Copy, blit, or MSAA-resolve RDR2 velocity buffer (or zero clear so camera fallback runs cleanly)
     if (gameVelocityImage) {
@@ -3044,7 +3279,9 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
                         1u, &gBlit, kVkFilterLinear);
     }
 
-    // Batched Barrier #2: Post-transfer -> compute read + restore game resources + swapchain -> TRANSFER_DST
+    // Batched Barrier #2:
+    //   - Fallback: post-transfer -> compute read + restore game color/depth + swapchain -> TRANSFER_DST
+    //   - Zero-Copy: transition game color/depth -> SHADER_READ_ONLY_OPTIMAL + velocity/guide/swapchain
     uint32_t restoreColorStage = kVkPipelineStageColorAttachmentOutputBit;
     uint32_t restoreColorAccess = kVkAccessColorAttachmentWriteBit;
     StageAccessForLayout(colorLayout, colorAspect, restoreColorStage, restoreColorAccess);
@@ -3055,22 +3292,33 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
 
     VulkanImageTransition postXfer[8]{};
     size_t postXferCount = 0u;
-    postXfer[postXferCount++] = {
-        gameColorImage, kVkImageLayoutTransferSrcOptimal, colorLayout,
-        kVkAccessTransferReadBit, restoreColorAccess, colorAspect
-    };
-    postXfer[postXferCount++] = {
-        res.quarterColor.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
-        kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.quarterColor.aspectMask
-    };
-    postXfer[postXferCount++] = {
-        gameDepthImage, kVkImageLayoutTransferSrcOptimal, depthLayout,
-        kVkAccessTransferReadBit, restoreDepthAccess, gameDepthBarrier
-    };
-    postXfer[postXferCount++] = {
-        res.quarterDepth.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
-        kVkAccessTransferWriteBit, kVkAccessShaderReadBit, qDepthBarrier
-    };
+    if (zeroCopyActive) {
+        postXfer[postXferCount++] = {
+            gameColorImage, colorLayout, kVkImageLayoutShaderReadOnlyOptimal,
+            restoreColorAccess, kVkAccessShaderReadBit, colorAspect
+        };
+        postXfer[postXferCount++] = {
+            gameDepthImage, depthLayout, kVkImageLayoutShaderReadOnlyOptimal,
+            restoreDepthAccess, kVkAccessShaderReadBit, gameDepthBarrier
+        };
+    } else {
+        postXfer[postXferCount++] = {
+            gameColorImage, kVkImageLayoutTransferSrcOptimal, colorLayout,
+            kVkAccessTransferReadBit, restoreColorAccess, colorAspect
+        };
+        postXfer[postXferCount++] = {
+            res.quarterColor.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+            kVkAccessTransferWriteBit, kVkAccessShaderReadBit, res.quarterColor.aspectMask
+        };
+        postXfer[postXferCount++] = {
+            gameDepthImage, kVkImageLayoutTransferSrcOptimal, depthLayout,
+            kVkAccessTransferReadBit, restoreDepthAccess, gameDepthBarrier
+        };
+        postXfer[postXferCount++] = {
+            res.quarterDepth.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+            kVkAccessTransferWriteBit, kVkAccessShaderReadBit, qDepthBarrier
+        };
+    }
     uint32_t restoreVelStage = 0u;
     if (gameVelocityImage) {
         restoreVelStage = kVkPipelineStageColorAttachmentOutputBit;
@@ -3102,10 +3350,18 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
             kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit, kVkAccessTransferWriteBit, kVkImageAspectColorBit
         };
     }
+    const uint32_t postXferSrcStage = zeroCopyActive
+        ? (((gameVelocityImage || pfnCmdClearColorImage || hasGuide) ? kVkPipelineStageTransferBit : 0u) |
+           (hasGuide ? 0u : kVkPipelineStageColorAttachmentOutputBit) |
+           restoreColorStage | restoreDepthStage)
+        : (kVkPipelineStageTransferBit | (hasGuide ? 0u : kVkPipelineStageColorAttachmentOutputBit));
+    const uint32_t postXferDstStage = zeroCopyActive
+        ? (kVkPipelineStageComputeShaderBit | kVkPipelineStageTransferBit | restoreVelStage)
+        : (kVkPipelineStageComputeShaderBit | kVkPipelineStageTransferBit | restoreColorStage | restoreDepthStage | restoreVelStage);
     TransitionImageBarriers(
         vkCommandBuffer,
-        kVkPipelineStageTransferBit | (hasGuide ? 0u : kVkPipelineStageColorAttachmentOutputBit),
-        kVkPipelineStageComputeShaderBit | kVkPipelineStageTransferBit | restoreColorStage | restoreDepthStage | restoreVelStage,
+        postXferSrcStage ? postXferSrcStage : kVkPipelineStageTopOfPipeBit,
+        postXferDstStage,
         postXfer, postXferCount);
 
     if (presOutOld != kVkImageLayoutGeneral) {
@@ -3118,29 +3374,56 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
 
     // Stage 1: True 2-frame Sony Checkerboard Temporal Resolve (960x540 2x MSAA -> 1920x1080 historyColor[writeIdx])
     // Suppress Stage-1 RCAS so u_HistoryColor preserves raw reconstructed HDR for temporal feedback and Stage 2.
-    if (!DispatchVulkan(vkCommandBuffer, frameIndex, true /* suppressRcas */)) {
+    if (!DispatchVulkanInternal(vkCommandBuffer, frameIndex, true /* suppressRcas */,
+                                zeroCopyActive ? zcColorView : nullptr,
+                                zeroCopyActive ? zcDepthView : nullptr)) {
+        if (zeroCopyActive) {
+            const VulkanImageTransition errRestore[2] = {
+                { gameColorImage, kVkImageLayoutShaderReadOnlyOptimal, colorLayout,
+                  0u, restoreColorAccess, colorAspect },
+                { gameDepthImage, kVkImageLayoutShaderReadOnlyOptimal, depthLayout,
+                  0u, restoreDepthAccess, gameDepthBarrier }
+            };
+            TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageTopOfPipeBit,
+                                    restoreColorStage | restoreDepthStage, errRestore, 2u);
+        }
         return false;
     }
     RenderTargetManager::Get().SwapHistoryBuffers();
     const uint32_t justWrittenIdx = RenderTargetManager::Get().GetCurrentHistoryIndex() & 1u;
     const uint32_t otherIdx = 1u - justWrittenIdx;
 
-    // Stage 1 -> Stage 2 barrier: flush Stage 1 storage writes to sampled read + ensure unused historyDepth slot is GENERAL
+    // Stage 1 -> Stage 2 barrier: flush Stage 1 storage writes + restore zero-copy game color/depth back to original layouts
     const uint32_t hColOld = RenderTargetManager::Get().GetVulkanImageLayout(res.historyColor[justWrittenIdx].image);
     const uint32_t hDepOld = RenderTargetManager::Get().GetVulkanImageLayout(res.historyDepth[justWrittenIdx].image);
     const uint32_t oDepOld = RenderTargetManager::Get().GetVulkanImageLayout(res.historyDepth[otherIdx].image);
-    const VulkanImageTransition midStage[3] = {
+    VulkanImageTransition midStage[5] = {
         { res.historyColor[justWrittenIdx].image, hColOld, kVkImageLayoutShaderReadOnlyOptimal,
           kVkAccessShaderWriteBit, kVkAccessShaderReadBit, res.historyColor[justWrittenIdx].aspectMask },
         { res.historyDepth[justWrittenIdx].image, hDepOld, kVkImageLayoutShaderReadOnlyOptimal,
           kVkAccessShaderWriteBit, kVkAccessShaderReadBit, res.historyDepth[justWrittenIdx].aspectMask },
         { res.historyDepth[otherIdx].image, oDepOld, kVkImageLayoutGeneral,
-          0u, kVkAccessShaderWriteBit, res.historyDepth[otherIdx].aspectMask }
+          0u, kVkAccessShaderWriteBit, res.historyDepth[otherIdx].aspectMask },
+        {},
+        {}
     };
+    size_t midCount = 3u;
+    uint32_t midDstStage = kVkPipelineStageComputeShaderBit;
+    if (zeroCopyActive) {
+        midStage[midCount++] = {
+            gameColorImage, kVkImageLayoutShaderReadOnlyOptimal, colorLayout,
+            kVkAccessShaderReadBit, restoreColorAccess, colorAspect
+        };
+        midStage[midCount++] = {
+            gameDepthImage, kVkImageLayoutShaderReadOnlyOptimal, depthLayout,
+            kVkAccessShaderReadBit, restoreDepthAccess, gameDepthBarrier
+        };
+        midDstStage |= restoreColorStage | restoreDepthStage;
+    }
     TransitionImageBarriers(vkCommandBuffer,
                             kVkPipelineStageComputeShaderBit,
-                            kVkPipelineStageComputeShaderBit,
-                            midStage, 3u);
+                            midDstStage,
+                            midStage, midCount);
 
     // Stage 2: Guided Present Composite (bind 1920x1080 Sony CBR history + graded guide -> presentOut)
     const uint32_t uboSlot = frameIndex % kMaxInFlightFrames;

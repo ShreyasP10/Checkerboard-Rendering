@@ -1,4 +1,14 @@
 #version 450 core
+#ifdef CBR_USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define CBR_F16         float16_t
+#define CBR_F16V3       f16vec3
+#define CBR_F16_C(x)    float16_t(x)
+#else
+#define CBR_F16         float
+#define CBR_F16V3       vec3
+#define CBR_F16_C(x)    (x)
+#endif
 
 /**
  * RDR2 Checkerboard Rendering Mod (CBR) - Reconstruction Compute Shader
@@ -50,6 +60,8 @@ layout(std140, set = 0, binding = 7) uniform CBRCameraData {
     uint  u_EnableCameraFallback;
     uint  u_HasCameraMatrices;
     uint  u_CameraReserved;        // bit 4 (16u) = one-shot forceHistoryReset
+    vec2  u_VelocityScale;
+    vec2  u_VelocityPad;
 } cam;
 
 // =============================================================================
@@ -128,6 +140,40 @@ vec3 ICtCptoRGB(vec3 ictcp) {
 }
 
 layout(constant_id = 0) const uint kEnableICtCp = 0u;
+
+CBR_F16V3 ClampColorF16(vec3 c) {
+    return CBR_F16V3(clamp(c, vec3(-65000.0), vec3(65000.0)));
+}
+
+CBR_F16V3 RGBtoYCoCg16(CBR_F16V3 rgb) {
+    CBR_F16 Y  = dot(rgb, CBR_F16V3(CBR_F16_C(0.25),  CBR_F16_C(0.50), CBR_F16_C(0.25)));
+    CBR_F16 Co = dot(rgb, CBR_F16V3(CBR_F16_C(0.50),  CBR_F16_C(0.00), CBR_F16_C(-0.50)));
+    CBR_F16 Cg = dot(rgb, CBR_F16V3(CBR_F16_C(-0.25), CBR_F16_C(0.50), CBR_F16_C(-0.25)));
+    return CBR_F16V3(Y, Co, Cg);
+}
+
+CBR_F16V3 YCoCgtoRGB16(CBR_F16V3 ycocg) {
+    CBR_F16 Y  = ycocg.x;
+    CBR_F16 Co = ycocg.y;
+    CBR_F16 Cg = ycocg.z;
+    CBR_F16 R  = Y + Co - Cg;
+    CBR_F16 G  = Y + Cg;
+    CBR_F16 B  = Y - Co - Cg;
+    return max(CBR_F16V3(CBR_F16_C(0.0)), CBR_F16V3(R, G, B));
+}
+
+CBR_F16V3 ToClampSpace16(vec3 rgb) {
+    CBR_F16V3 c16 = ClampColorF16(rgb);
+    if (pc.u_ColorSpace == 0u) return RGBtoYCoCg16(c16);
+    if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return ClampColorF16(RGBtoICtCp(rgb));
+    return c16;
+}
+
+vec3 FromClampSpace16(CBR_F16V3 c) {
+    if (pc.u_ColorSpace == 0u) return vec3(YCoCgtoRGB16(c));
+    if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return ICtCptoRGB(vec3(c));
+    return vec3(c);
+}
 
 vec3 ToClampSpace(vec3 rgb)  {
     if (pc.u_ColorSpace == 0u) return RGBtoYCoCg(rgb);
@@ -406,15 +452,17 @@ void main() {
         }
     }
 
-    // Point-sample quarter-resolution velocity buffer (targetSize >> 1) with clamped coordinates (Item C-05)
-    ivec2 velCoord = clamp(motionCoord >> 1, ivec2(0), max((targetSize >> 1) - ivec2(1), ivec2(0)));
+    // Point-sample quarter-resolution velocity buffer aligned to Strategy A shifted rasterization grid
+    ivec2 velCoord = MapPixelToSample(motionCoord, frameParity).quarter;
     ivec2 velOff = velCoord - qOrigin;
     vec2 rawVel = (velOff.x >= 0 && velOff.x < 10 && velOff.y >= 0 && velOff.y < 10)
         ? s_qVel[uint(velOff.y * 10 + velOff.x)]
         : texelFetch(u_Velocity, velCoord, 0).xy;
     // Check finiteness BEFORE clamping so +/-Inf/NaN velocities force disocclusion instead of clamping to +/-0.5.
     bool velFinite = !isinf(rawVel.x) && !isnan(rawVel.x) && !isinf(rawVel.y) && !isnan(rawVel.y);
-    vec2 velocity = velFinite ? clamp(rawVel, vec2(-0.5), vec2(0.5)) : vec2(0.0);
+    vec2 scaledVel = velFinite ? (rawVel * cam.u_VelocityScale) : vec2(0.0);
+    velFinite = velFinite && !isinf(scaledVel.x) && !isnan(scaledVel.x) && !isinf(scaledVel.y) && !isnan(scaledVel.y);
+    vec2 velocity = velFinite ? clamp(scaledVel, vec2(-0.5), vec2(0.5)) : vec2(0.0);
     bool velocityBad = !velFinite || isinf(uv.x) || isnan(uv.x) || isinf(uv.y) || isnan(uv.y);
     // Camera-only depth unprojection fallback (Section 5.4) when velocity is zeroed/unbound or fallback is active
     bool velZero = dot(velocity, velocity) < 1e-12;
@@ -495,8 +543,8 @@ void main() {
     bool needVarianceClamp = (pc.u_DebugView == 0u) && !isDisoccluded && (pc.u_EnableColorClamping != 0u) &&
                              (!isCurrentSampleActive || (isStatic && pc.u_HistoryWeight > 0.0));
     if (needVarianceClamp) {
-        vec3 colorMin = vec3(1e6);
-        vec3 colorMax = vec3(-1e6);
+        CBR_F16V3 colorMin = CBR_F16V3(CBR_F16_C(65000.0));
+        CBR_F16V3 colorMax = CBR_F16V3(CBR_F16_C(-65000.0));
         vec3 m1 = vec3(0.0);
         vec3 m2 = vec3(0.0);
         float n = 0.0;
@@ -526,13 +574,16 @@ void main() {
                 rawCol = FetchColor(MapPixelToSample(nc, frameParity));
             }
             if (any(isnan(rawCol)) || any(isinf(rawCol))) continue;
-            vec3 c = ToClampSpace(rawCol);
+            CBR_F16V3 c16 = ToClampSpace16(rawCol);
+            vec3 c = vec3(c16);
             
-            colorMin = min(colorMin, c);
-            colorMax = max(colorMax, c);
-            // Karis inverse-luma weighting: damp extreme specular highlights to prevent variance box inflation
-            float luma = (pc.u_ColorSpace == 1u) ? max(0.0, dot(c, vec3(0.299, 0.587, 0.114))) : max(0.0, c.x);
-            float hdrWeight = 1.0 / (1.0 + luma);
+            colorMin = min(colorMin, c16);
+            colorMax = max(colorMax, c16);
+            // Karis inverse-luma weighting: keep moment accumulation in FP32 to prevent m2 HDR overflow
+            CBR_F16 luma16 = (pc.u_ColorSpace == 1u)
+                ? max(CBR_F16_C(0.0), dot(c16, CBR_F16V3(CBR_F16_C(0.299), CBR_F16_C(0.587), CBR_F16_C(0.114))))
+                : max(CBR_F16_C(0.0), c16.x);
+            float hdrWeight = 1.0 / (1.0 + float(luma16));
             m1 += c * hdrWeight;
             m2 += (c * c) * hdrWeight;
             n += hdrWeight;
@@ -546,13 +597,15 @@ void main() {
             // Enforce floor to avoid shadow collapse in SDR while dynamically scaling with mean in HDR (Section 5.7)
             vec3 stdDev = max(rawStdDev, max(vec3(0.005), abs(mean) * 0.01));
             const float gamma = isStatic ? 2.0 : 1.25; // kVarianceClipGamma (H-04)
-            vec3 varianceMin = max(colorMin, mean - gamma * stdDev);
-            vec3 varianceMax = min(colorMax, mean + gamma * stdDev);
+            CBR_F16V3 mean16 = ClampColorF16(mean);
+            CBR_F16V3 ext16  = ClampColorF16(gamma * stdDev);
+            CBR_F16V3 varianceMin = max(colorMin, mean16 - ext16);
+            CBR_F16V3 varianceMax = min(colorMax, mean16 + ext16);
             varianceMax = max(varianceMin, varianceMax); // Ensure varianceMin <= varianceMax to prevent clamp inversion
 
-            vec3 historyClampSpace = ToClampSpace(historyColor.rgb);
+            CBR_F16V3 historyClampSpace = ToClampSpace16(historyColor.rgb);
             historyClampSpace = clamp(historyClampSpace, varianceMin, varianceMax);
-            historyColor.rgb = FromClampSpace(historyClampSpace);
+            historyColor.rgb = FromClampSpace16(historyClampSpace);
         }
     }
 
@@ -582,22 +635,22 @@ void main() {
                 spatialDepth = cardinalDepth[0];
             } else {
                 // Sony / Decima contour-directed edge resolve: combine luminance gradient and linear-depth boundary proxy
-                mediump vec3 c0m = cardinalColor[0];
-                mediump vec3 c1m = cardinalColor[1];
-                mediump vec3 c2m = cardinalColor[2];
-                mediump vec3 c3m = cardinalColor[3];
-                mediump vec3 horizDiff = abs(c0m - c1m);
-                mediump vec3 vertDiff  = abs(c2m - c3m);
-                mediump vec3 kDirLuma  = vec3(0.299, 0.587, 0.114);
-                mediump float horizGrad = dot(horizDiff, kDirLuma);
-                mediump float vertGrad  = dot(vertDiff,  kDirLuma);
-                mediump float depthGradH = abs(cardinalLinear[0] - cardinalLinear[1]) / max(min(cardinalLinear[0], cardinalLinear[1]), 1e-5);
-                mediump float depthGradV = abs(cardinalLinear[2] - cardinalLinear[3]) / max(min(cardinalLinear[2], cardinalLinear[3]), 1e-5);
-                mediump float horizEdge = horizGrad + clamp(depthGradH, 0.0, 2.0);
-                mediump float vertEdge  = vertGrad  + clamp(depthGradV, 0.0, 2.0);
-                mediump float wH = 1.0 / (1.0 + horizEdge * horizEdge * 64.0);
-                mediump float wV = 1.0 / (1.0 + vertEdge  * vertEdge  * 64.0);
-                mediump float dirBias[4] = float[](wH, wH, wV, wV);
+                CBR_F16V3 c0m = ClampColorF16(cardinalColor[0]);
+                CBR_F16V3 c1m = ClampColorF16(cardinalColor[1]);
+                CBR_F16V3 c2m = ClampColorF16(cardinalColor[2]);
+                CBR_F16V3 c3m = ClampColorF16(cardinalColor[3]);
+                CBR_F16V3 horizDiff = abs(c0m - c1m);
+                CBR_F16V3 vertDiff  = abs(c2m - c3m);
+                CBR_F16V3 kDirLuma  = CBR_F16V3(CBR_F16_C(0.299), CBR_F16_C(0.587), CBR_F16_C(0.114));
+                CBR_F16 horizGrad = dot(horizDiff, kDirLuma);
+                CBR_F16 vertGrad  = dot(vertDiff,  kDirLuma);
+                float depthGradH = abs(cardinalLinear[0] - cardinalLinear[1]) / max(min(cardinalLinear[0], cardinalLinear[1]), 1e-5);
+                float depthGradV = abs(cardinalLinear[2] - cardinalLinear[3]) / max(min(cardinalLinear[2], cardinalLinear[3]), 1e-5);
+                CBR_F16 horizEdge = min(horizGrad + CBR_F16(clamp(depthGradH, 0.0, 2.0)), CBR_F16_C(32.0));
+                CBR_F16 vertEdge  = min(vertGrad  + CBR_F16(clamp(depthGradV, 0.0, 2.0)), CBR_F16_C(32.0));
+                CBR_F16 wH = CBR_F16_C(1.0) / (CBR_F16_C(1.0) + horizEdge * horizEdge * CBR_F16_C(64.0));
+                CBR_F16 wV = CBR_F16_C(1.0) / (CBR_F16_C(1.0) + vertEdge  * vertEdge  * CBR_F16_C(64.0));
+                float dirBias[4] = float[](float(wH), float(wH), float(wV), float(wV));
 
                 vec3 accumColor = vec3(0.0);
                 float accumDepth = 0.0;
@@ -671,20 +724,20 @@ void main() {
                 else rc3 = sc;
             }
         }
-        mediump vec3 r0 = rc0;
-        mediump vec3 r1 = rc1;
-        mediump vec3 r2 = rc2;
-        mediump vec3 r3 = rc3;
-        mediump vec3 fc = finalColor;
-        mediump vec3 mn4 = min(min(r0, r1), min(r2, r3));
-        mediump vec3 mx4 = max(max(r0, r1), max(r2, r3));
-        mediump vec3 mn5 = min(mn4, fc);
-        mediump vec3 mx5 = max(mx4, fc);
-        mediump vec3 amp = sqrt(clamp(min(max(mn5, vec3(0.0)), max(mx5 - mn5, vec3(0.0))) / max(mx5, vec3(1e-5)),
-                                      vec3(0.0), vec3(1.0)));
-        mediump float w = max(-0.1875 * clamp(cam.u_SharpeningStrength, 0.0, 1.0) * min(amp.r, min(amp.g, amp.b)), -0.1875);
-        mediump vec3 sharpened = max((fc + w * (r0 + r1 + r2 + r3)) / max(1.0 + 4.0 * w, 1e-4),
-                                     vec3(0.0));
+        CBR_F16V3 r0 = ClampColorF16(rc0);
+        CBR_F16V3 r1 = ClampColorF16(rc1);
+        CBR_F16V3 r2 = ClampColorF16(rc2);
+        CBR_F16V3 r3 = ClampColorF16(rc3);
+        CBR_F16V3 fc = ClampColorF16(finalColor);
+        CBR_F16V3 mn4 = min(min(r0, r1), min(r2, r3));
+        CBR_F16V3 mx4 = max(max(r0, r1), max(r2, r3));
+        CBR_F16V3 mn5 = min(mn4, fc);
+        CBR_F16V3 mx5 = max(mx4, fc);
+        CBR_F16V3 amp = sqrt(clamp(min(max(mn5, CBR_F16V3(CBR_F16_C(0.0))), max(mx5 - mn5, CBR_F16V3(CBR_F16_C(0.0)))) / max(mx5, CBR_F16V3(CBR_F16_C(1e-4))),
+                                   CBR_F16V3(CBR_F16_C(0.0)), CBR_F16V3(CBR_F16_C(1.0))));
+        CBR_F16 w = max(CBR_F16_C(-0.1875) * CBR_F16(clamp(cam.u_SharpeningStrength, 0.0, 1.0)) * min(amp.r, min(amp.g, amp.b)), CBR_F16_C(-0.1875));
+        CBR_F16V3 sharpened = max((fc + w * (r0 + r1 + r2 + r3)) / max(CBR_F16_C(1.0) + CBR_F16_C(4.0) * w, CBR_F16_C(1e-3)),
+                                  CBR_F16V3(CBR_F16_C(0.0)));
         if (!any(isnan(vec3(sharpened))) && !any(isinf(vec3(sharpened)))) {
             finalColor = vec3(sharpened);
         }

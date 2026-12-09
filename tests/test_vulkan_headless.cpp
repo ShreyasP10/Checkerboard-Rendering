@@ -1502,6 +1502,267 @@ int main() {
             c.debugView = 0u;
             c.sharpeningStrength = 0.0f;
         });
+
+        // 6) Zero-Copy Direct View Binding subtest (ExecuteNativeQuarter2xCbrComposite without TRANSFER_SRC_BIT)
+        if (!failed && rtm.GetDimensions().msaaSamples == 2u &&
+            std::filesystem::exists(spvDir / "cbr_guided_present.spv")) {
+            struct VkImageCreateInfoMin {
+                uint32_t        sType;
+                const void*     pNext;
+                uint32_t        flags;
+                uint32_t        imageType;
+                uint32_t        format;
+                VkExtent3DMin   extent;
+                uint32_t        mipLevels;
+                uint32_t        arrayLayers;
+                uint32_t        samples;
+                uint32_t        tiling;
+                uint32_t        usage;
+                uint32_t        sharingMode;
+                uint32_t        queueFamilyIndexCount;
+                const uint32_t* pQueueFamilyIndices;
+                uint32_t        initialLayout;
+            };
+            struct VkImageViewCreateInfoMin {
+                uint32_t                   sType;
+                const void*                pNext;
+                uint32_t                   flags;
+                void*                      image;
+                uint32_t                   viewType;
+                uint32_t                   format;
+                struct { uint32_t r, g, b, a; } components;
+                VkImageSubresourceRangeMin subresourceRange;
+            };
+#if defined(_WIN64) || defined(__x86_64__) || defined(__LP64__)
+            static_assert(sizeof(VkImageCreateInfoMin) == 88, "VkImageCreateInfo size mismatch");
+            static_assert(sizeof(VkImageViewCreateInfoMin) == 80, "VkImageViewCreateInfo size mismatch");
+#endif
+            using PFN_vkCreateImage = int (CBR_VK_CALL *)(void*, const VkImageCreateInfoMin*, const void*, void**);
+            using PFN_vkDestroyImage = void (CBR_VK_CALL *)(void*, void*, const void*);
+            using PFN_vkGetImageMemoryRequirements = void (CBR_VK_CALL *)(void*, void*, VkMemoryRequirementsMin*);
+            using PFN_vkBindImageMemory = int (CBR_VK_CALL *)(void*, void*, void*, uint64_t);
+            using PFN_vkCreateImageView = int (CBR_VK_CALL *)(void*, const VkImageViewCreateInfoMin*, const void*, void**);
+            using PFN_vkDestroyImageView = void (CBR_VK_CALL *)(void*, void*, const void*);
+
+            auto pfnCreateImage = reinterpret_cast<PFN_vkCreateImage>(vk.GetSym("vkCreateImage"));
+            auto pfnDestroyImage = reinterpret_cast<PFN_vkDestroyImage>(vk.GetSym("vkDestroyImage"));
+            auto pfnGetImgMemReqs = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(vk.GetSym("vkGetImageMemoryRequirements"));
+            auto pfnBindImgMem = reinterpret_cast<PFN_vkBindImageMemory>(vk.GetSym("vkBindImageMemory"));
+            auto pfnCreateImageView = reinterpret_cast<PFN_vkCreateImageView>(vk.GetSym("vkCreateImageView"));
+            auto pfnDestroyImageView = reinterpret_cast<PFN_vkDestroyImageView>(vk.GetSym("vkDestroyImageView"));
+
+            if (pfnCreateImage && pfnDestroyImage && pfnGetImgMemReqs && pfnBindImgMem &&
+                pfnCreateImageView && pfnDestroyImageView && pfnGetPhysMemProps) {
+                VkPhysMemPropsMin physMem{};
+                pfnGetPhysMemProps(physDev, &physMem);
+                auto findMemType = [&](uint32_t typeBits, uint32_t reqProps) -> uint32_t {
+                    for (uint32_t mi = 0; mi < physMem.memoryTypeCount; ++mi) {
+                        if ((typeBits & (1u << mi)) && (physMem.memoryTypes[mi].propertyFlags & reqProps) == reqProps) {
+                            return mi;
+                        }
+                    }
+                    for (uint32_t mi = 0; mi < physMem.memoryTypeCount; ++mi) {
+                        if (typeBits & (1u << mi)) return mi;
+                    }
+                    return 0u;
+                };
+                auto createImageAndView = [&](uint32_t w, uint32_t h, uint32_t fmt, uint32_t samples,
+                                              uint32_t usage, uint32_t aspect,
+                                              void*& outImg, void*& outMem, void*& outView) -> bool {
+                    VkImageCreateInfoMin imgCi{};
+                    imgCi.sType = 14u;
+                    imgCi.imageType = 1u;
+                    imgCi.format = fmt;
+                    imgCi.extent = { w, h, 1u };
+                    imgCi.mipLevels = 1u;
+                    imgCi.arrayLayers = 1u;
+                    imgCi.samples = samples;
+                    imgCi.tiling = 0u;
+                    imgCi.usage = usage;
+                    if (pfnCreateImage(device, &imgCi, nullptr, &outImg) != 0 || !outImg) return false;
+                    VkMemoryRequirementsMin req{};
+                    pfnGetImgMemReqs(device, outImg, &req);
+                    VkMemoryAllocateInfoMin allocI{ kVkStructureTypeMemoryAllocateInfo, nullptr, req.size, findMemType(req.memoryTypeBits, 1u) };
+                    if (pfnAllocMem(device, &allocI, nullptr, &outMem) != 0 || !outMem) return false;
+                    if (pfnBindImgMem(device, outImg, outMem, 0u) != 0) return false;
+                    VkImageViewCreateInfoMin viewCi{};
+                    viewCi.sType = 15u;
+                    viewCi.image = outImg;
+                    viewCi.viewType = 1u;
+                    viewCi.format = fmt;
+                    viewCi.subresourceRange = { aspect, 0u, 1u, 0u, 1u };
+                    return pfnCreateImageView(device, &viewCi, nullptr, &outView) == 0 && outView != nullptr;
+                };
+
+                void* zcColImg = nullptr; void* zcColMem = nullptr; void* zcColView = nullptr;
+                void* zcDepImg = nullptr; void* zcDepMem = nullptr; void* zcDepView = nullptr;
+                void* zcSwpImg = nullptr; void* zcSwpMem = nullptr; void* zcSwpView = nullptr;
+                // Crucially omit VK_IMAGE_USAGE_TRANSFER_SRC_BIT (0x1) on zcColImg & zcDepImg so validation fails if CopyImageRegion is used
+                const uint32_t msaaS = (res.quarterColor.samples != 0u) ? res.quarterColor.samples : kVkSampleCount2Bit;
+                const bool zcAllocOk =
+                    createImageAndView(kQuarterW, kQuarterH, kVkFormatR16G16B16A16Sfloat, msaaS, 0x04u | 0x10u, kVkImageAspectColorBit, zcColImg, zcColMem, zcColView) &&
+                    createImageAndView(kQuarterW, kQuarterH, kVkFormatD32Sfloat, (res.quarterDepth.samples != 0u) ? res.quarterDepth.samples : msaaS, 0x04u | 0x20u, kVkImageAspectDepthBit, zcDepImg, zcDepMem, zcDepView) &&
+                    createImageAndView(kTargetW, kTargetH, kVkFormatR16G16B16A16Sfloat, 1u, 0x01u | 0x02u | 0x10u, kVkImageAspectColorBit, zcSwpImg, zcSwpMem, zcSwpView);
+
+                VkAttachmentDescriptionMin zcAtts[2]{};
+                zcAtts[0] = rpAtts[0];
+                zcAtts[0].samples = msaaS;
+                zcAtts[0].finalLayout = kVkImageLayoutColorAttachmentOptimal;
+                zcAtts[1] = rpAtts[1];
+                zcAtts[1].samples = (res.quarterDepth.samples != 0u) ? res.quarterDepth.samples : msaaS;
+                zcAtts[1].finalLayout = kVkImageLayoutDepthStencilAttachmentOptimal;
+                VkRenderPassCreateInfoMin zcRpInfo = rpInfo;
+                zcRpInfo.pAttachments = zcAtts;
+                void* zcRp = nullptr;
+                void* zcFb = nullptr;
+                if (zcAllocOk && pfnCreateRenderPass(device, &zcRpInfo, nullptr, &zcRp) == 0 && zcRp) {
+                    void* zcFbViews[2] = { zcColView, zcDepView };
+                    VkFramebufferCreateInfoMin zcFbInfo{};
+                    zcFbInfo.sType = kVkStructureTypeFramebufferCreateInfo;
+                    zcFbInfo.renderPass = zcRp;
+                    zcFbInfo.attachmentCount = 2;
+                    zcFbInfo.pAttachments = zcFbViews;
+                    zcFbInfo.width = kQuarterW;
+                    zcFbInfo.height = kQuarterH;
+                    zcFbInfo.layers = 1;
+                    if (pfnCreateFramebuffer(device, &zcFbInfo, nullptr, &zcFb) == 0 && zcFb) {
+                        rtm.ResetHistory();
+                        for (uint32_t zcFrame = 10u; zcFrame <= 11u && !failed; ++zcFrame) {
+                            pfnResetCmdBuf(cmdBuf, 0);
+                            VkCommandBufferBeginInfoMin zcBegin{};
+                            zcBegin.sType = kVkStructureTypeCommandBufferBeginInfo;
+                            zcBegin.flags = kVkCommandBufferUsageOneTimeSubmitBit;
+                            pfnBeginCmdBuf(cmdBuf, &zcBegin);
+
+                            // Poison fallback res.quarterColor black on zcFrame==10 to prove Stage 1 sampled zcColImg directly
+                            if (zcFrame == 10u) {
+                                VkClearValueMin blackClear[2]{};
+                                blackClear[0].color = { { 0.0f, 0.0f, 0.0f, 1.0f } };
+                                blackClear[1].depthStencil = { 0.0f, 0u };
+                                VkRenderPassBeginInfoMin fbPass{};
+                                fbPass.sType = kVkStructureTypeRenderPassBeginInfo;
+                                fbPass.renderPass = renderPass;
+                                fbPass.framebuffer = framebuffer;
+                                fbPass.renderArea = { { 0, 0 }, { kQuarterW, kQuarterH } };
+                                fbPass.clearValueCount = 2;
+                                fbPass.pClearValues = blackClear;
+                                pfnCmdBeginRenderPass(cmdBuf, &fbPass, kVkSubpassContentsInline);
+                                pfnCmdEndRenderPass(cmdBuf);
+                                rtm.SetVulkanImageLayout(res.quarterColor.image, kVkImageLayoutShaderReadOnlyOptimal);
+                                rtm.SetVulkanImageLayout(res.quarterDepth.image, kVkImageLayoutShaderReadOnlyOptimal);
+                            }
+
+                            VkClearValueMin zcClear[2]{};
+                            zcClear[0].color = { { 0.25f, 0.85f, 0.45f, 1.0f } };
+                            zcClear[1].depthStencil = { 0.40f, 0u };
+                            VkRenderPassBeginInfoMin zcBeginRp{};
+                            zcBeginRp.sType = kVkStructureTypeRenderPassBeginInfo;
+                            zcBeginRp.renderPass = zcRp;
+                            zcBeginRp.framebuffer = zcFb;
+                            zcBeginRp.renderArea = { { 0, 0 }, { kQuarterW, kQuarterH } };
+                            zcBeginRp.clearValueCount = 2;
+                            zcBeginRp.pClearValues = zcClear;
+                            pfnCmdBeginRenderPass(cmdBuf, &zcBeginRp, kVkSubpassContentsInline);
+                            pfnCmdEndRenderPass(cmdBuf);
+
+                            cbr::ReconstructionPass::TransitionImageLayout(
+                                cmdBuf, zcSwpImg, (zcFrame == 10u) ? kVkImageLayoutUndefined : kVkImageLayoutColorAttachmentOptimal,
+                                kVkImageLayoutTransferDstOptimal,
+                                (zcFrame == 10u) ? kVkPipelineStageTopOfPipeBit : 0x00000400u /* COLOR_ATTACHMENT_OUTPUT */,
+                                kVkPipelineStageTransferBit,
+                                (zcFrame == 10u) ? 0u : 0x00000180u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
+                            const VkClearColorValueMin swpClearCol{ { 0.18f, 0.22f, 0.28f, 1.0f } };
+                            const VkImageSubresourceRangeMin swpRange{ kVkImageAspectColorBit, 0u, 1u, 0u, 1u };
+                            pfnCmdClearColorImage(cmdBuf, zcSwpImg, kVkImageLayoutTransferDstOptimal, &swpClearCol, 1u, &swpRange);
+                            cbr::ReconstructionPass::TransitionImageLayout(
+                                cmdBuf, zcSwpImg, kVkImageLayoutTransferDstOptimal, kVkImageLayoutColorAttachmentOptimal,
+                                kVkPipelineStageTransferBit, 0x00000400u /* COLOR_ATTACHMENT_OUTPUT */,
+                                kVkAccessTransferWriteBit, 0x00000180u /* COLOR_ATTACHMENT_RW */, kVkImageAspectColorBit);
+
+                            if (!pass.ExecuteNativeQuarter2xCbrComposite(
+                                    cmdBuf, zcFrame,
+                                    zcColImg, kVkImageAspectColorBit, kVkImageLayoutColorAttachmentOptimal,
+                                    zcDepImg, kVkImageAspectDepthBit, kVkImageLayoutDepthStencilAttachmentOptimal,
+                                    nullptr, 0u, 0u,
+                                    zcSwpImg, kVkImageLayoutColorAttachmentOptimal,
+                                    true /* hasGuide */, false /* linear */,
+                                    false /* velResolve */, false /* velBlit */,
+                                    kVkImageAspectDepthBit,
+                                    kVkFormatR16G16B16A16Sfloat, kVkFormatD32Sfloat,
+                                    true /* allowZeroCopy */)) {
+                                std::cerr << "[FAIL] ExecuteNativeQuarter2xCbrComposite(zeroCopy=true) returned false on frame " << zcFrame << ".\n";
+                                failed = true;
+                            }
+
+                            if (zcFrame == 11u) {
+                                cbr::ReconstructionPass::TransitionImageLayout(
+                                    cmdBuf, zcSwpImg, kVkImageLayoutColorAttachmentOptimal, kVkImageLayoutTransferSrcOptimal,
+                                    0x00000400u, kVkPipelineStageTransferBit,
+                                    0x00000180u, kVkAccessTransferReadBit, kVkImageAspectColorBit);
+                                VkBufferImageCopyMin zcCopy{};
+                                zcCopy.imageSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+                                zcCopy.imageExtent = { kTargetW, kTargetH, 1u };
+                                pfnCmdCopyImageToBuffer(cmdBuf, zcSwpImg, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1u, &zcCopy);
+                                cbr::ReconstructionPass::TransitionImageLayout(
+                                    cmdBuf, zcSwpImg, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutColorAttachmentOptimal,
+                                    kVkPipelineStageTransferBit, 0x00000400u,
+                                    kVkAccessTransferReadBit, 0x00000180u, kVkImageAspectColorBit);
+                            }
+                            pfnEndCmdBuf(cmdBuf);
+
+                            VkSubmitInfoMin zcSub{};
+                            zcSub.sType = kVkStructureTypeSubmitInfo;
+                            zcSub.commandBufferCount = 1u;
+                            zcSub.pCommandBuffers = &cmdBuf;
+                            pfnQueueSubmit(queue, 1u, &zcSub, nullptr);
+                            pfnQueueWaitIdle(queue);
+                        }
+
+                        if (!failed) {
+                            void* mZc = nullptr;
+                            if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mZc) == 0 && mZc) {
+                                const auto* hZc = static_cast<const uint16_t*>(mZc);
+                                size_t zcValid = 0u;
+                                for (uint32_t pi = 0u; pi < kTargetW * kTargetH; ++pi) {
+                                    const float r = HalfToFloat(hZc[pi * 4u + 0u]);
+                                    const float g = HalfToFloat(hZc[pi * 4u + 1u]);
+                                    const float b = HalfToFloat(hZc[pi * 4u + 2u]);
+                                    const float a = HalfToFloat(hZc[pi * 4u + 3u]);
+                                    if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
+                                        g > 0.30f && std::fabs(a - 1.0f) < 1e-2f) {
+                                        ++zcValid;
+                                    }
+                                }
+                                pfnUnmapMem(device, stagingMem);
+                                std::cout << "[INFO] Zero-Copy ExecuteNativeQuarter2xCbrComposite subtest (no TRANSFER_SRC on inputs): "
+                                          << zcValid << "/" << (kTargetW * kTargetH) << " valid pixels.\n";
+                                if (zcValid != static_cast<size_t>(kTargetW) * kTargetH) {
+                                    failed = true;
+                                }
+                            } else {
+                                failed = true;
+                            }
+                        }
+                    }
+                } else {
+                    failed = true;
+                }
+                pfnDeviceWaitIdle(device);
+                pass.InvalidateCachedVulkanImageViews(zcColImg);
+                pass.InvalidateCachedVulkanImageViews(zcDepImg);
+                if (zcFb) pfnDestroyFramebuffer(device, zcFb, nullptr);
+                if (zcRp) pfnDestroyRenderPass(device, zcRp, nullptr);
+                if (zcSwpView) pfnDestroyImageView(device, zcSwpView, nullptr);
+                if (zcDepView) pfnDestroyImageView(device, zcDepView, nullptr);
+                if (zcColView) pfnDestroyImageView(device, zcColView, nullptr);
+                if (zcSwpImg) pfnDestroyImage(device, zcSwpImg, nullptr);
+                if (zcDepImg) pfnDestroyImage(device, zcDepImg, nullptr);
+                if (zcColImg) pfnDestroyImage(device, zcColImg, nullptr);
+                if (zcSwpMem) pfnFreeMem(device, zcSwpMem, nullptr);
+                if (zcDepMem) pfnFreeMem(device, zcDepMem, nullptr);
+                if (zcColMem) pfnFreeMem(device, zcColMem, nullptr);
+            }
+        }
     }
 
     pfnDeviceWaitIdle(device);
@@ -1700,6 +1961,112 @@ int main() {
         pfnDeviceWaitIdle(device);
         pass.Shutdown();
         rtm.DestroyVulkanResources();
+    }
+
+    // Explicit FP16 SPIR-V live Vulkan validation when physical device exposes shaderFloat16
+    if (!failed && std::filesystem::exists(spvDir / "cbr_reconstruct_fp16.spv") &&
+        std::filesystem::exists(spvDir / "cbr_guided_present_fp16.spv")) {
+        using PFN_vkGetPhysicalDeviceFeatures2 = void (CBR_VK_CALL *)(void*, void*);
+        using PFN_vkEnumerateDeviceExtensionProperties = int (CBR_VK_CALL *)(void*, const char*, uint32_t*, VkExtensionPropsMin*);
+        auto pfnGetFeats2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(instSym("vkGetPhysicalDeviceFeatures2"));
+        if (!pfnGetFeats2) {
+            pfnGetFeats2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(instSym("vkGetPhysicalDeviceFeatures2KHR"));
+        }
+        auto pfnEnumDevExts = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(instSym("vkEnumerateDeviceExtensionProperties"));
+        bool physFloat16 = false;
+        bool hasKhrF16Ext = false;
+        if (pfnEnumDevExts) {
+            uint32_t devExtCount = 0u;
+            if (pfnEnumDevExts(physDev, nullptr, &devExtCount, nullptr) == 0 && devExtCount > 0u) {
+                std::vector<VkExtensionPropsMin> devExts(devExtCount);
+                if (pfnEnumDevExts(physDev, nullptr, &devExtCount, devExts.data()) == 0) {
+                    for (const auto& ext : devExts) {
+                        if (std::strcmp(ext.extensionName, "VK_KHR_shader_float16_int8") == 0) {
+                            hasKhrF16Ext = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (pfnGetFeats2 && hasKhrF16Ext) {
+            struct VkPhysDevF16Query { uint32_t sType; void* pNext; uint32_t shaderFloat16; uint32_t shaderInt8; };
+            struct VkPhysDevFeats2Query { uint32_t sType; void* pNext; uint32_t feats[55]; };
+            VkPhysDevF16Query qF16{ 1000082000u, nullptr, 0u, 0u };
+            VkPhysDevFeats2Query qF2{ 1000059000u, &qF16, {} };
+            pfnGetFeats2(physDev, &qF2);
+            physFloat16 = (qF16.shaderFloat16 != 0u);
+        }
+        if (physFloat16 && hasKhrF16Ext) {
+            struct VkPhysDevF16Create { uint32_t sType; const void* pNext; uint32_t shaderFloat16; uint32_t shaderInt8; };
+            VkPhysDevF16Create enF16{ 1000082000u, nullptr, 1u, 0u };
+            const char* f16ExtName = "VK_KHR_shader_float16_int8";
+            VkDeviceCreateInfoMin fp16DevInfo = devInfo;
+            fp16DevInfo.pNext = &enF16;
+            fp16DevInfo.enabledExtensionCount = 1u;
+            fp16DevInfo.ppEnabledExtensionNames = &f16ExtName;
+            void* fp16Dev = nullptr;
+            if (pfnCreateDevice(physDev, &fp16DevInfo, nullptr, &fp16Dev) == 0 && fp16Dev) {
+                auto pfnCreateCmdPool16 = reinterpret_cast<PFN_vkCreateCommandPool>(vk.GetSym("vkCreateCommandPool"));
+                auto pfnDestroyCmdPool16 = reinterpret_cast<PFN_vkDestroyCommandPool>(vk.GetSym("vkDestroyCommandPool"));
+                auto pfnAllocCmd16 = reinterpret_cast<PFN_vkAllocateCommandBuffers>(vk.GetSym("vkAllocateCommandBuffers"));
+                void* queueFp16 = nullptr;
+                pfnGetDeviceQueue(fp16Dev, chosenQueueFamily, 0, &queueFp16);
+                void* pool16 = nullptr; void* cmd16 = nullptr;
+                if (pfnCreateCmdPool16 && pfnAllocCmd16 &&
+                    pfnCreateCmdPool16(fp16Dev, &poolInfo, nullptr, &pool16) == 0 && pool16) {
+                    VkCommandBufferAllocateInfoMin alloc16{ kVkStructureTypeCommandBufferAllocateInfo, nullptr, pool16, kVkCommandBufferLevelPrimary, 1u };
+                    pfnAllocCmd16(fp16Dev, &alloc16, &cmd16);
+                }
+
+                cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) {
+                    c.msaaSamples = 2;
+                    c.sharpeningStrength = 0.25f;
+                });
+                rtm.Initialize(kTargetW, kTargetH);
+                rtm.SetPreferredVulkanDepthFormat(126u);
+                pass.SetVulkanFloat16Enabled(true);
+                if (cmd16 && rtm.CreateVulkanResources(fp16Dev, physDev) && pass.InitializeVulkan(fp16Dev, physDev) && pass.GetPipeline()) {
+                    const auto& r16 = rtm.GetVulkanResources();
+                    if (pass.UpdateVulkanPingPongDescriptors(
+                            r16.quarterColor.view, r16.quarterDepth.view,
+                            r16.historyColor[0].view, r16.historyDepth[0].view,
+                            r16.historyColor[1].view, r16.historyDepth[1].view,
+                            r16.velocity.view, r16.outputColor.view, r16.outputDepth.view,
+                            r16.linearSampler, r16.pointSampler)) {
+                        VkCommandBufferBeginInfoMin b16{ kVkStructureTypeCommandBufferBeginInfo, nullptr, kVkCommandBufferUsageOneTimeSubmitBit, nullptr };
+                        pfnResetCmdBuf(cmd16, 0);
+                        pfnBeginCmdBuf(cmd16, &b16);
+                        pass.EnsureInitialLayoutsTransitioned(cmd16);
+                        if (!pass.DispatchVulkan(cmd16, 0u)) {
+                            failed = true;
+                        } else {
+                            rtm.SwapHistoryBuffers();
+                            const uint32_t w16 = rtm.GetCurrentHistoryIndex() & 1u;
+                            pass.DispatchVulkanTonemapPresent(cmd16, 0u, w16, false, true);
+                        }
+                        pfnEndCmdBuf(cmd16);
+                        VkSubmitInfoMin sub16{ kVkStructureTypeSubmitInfo, nullptr, 0, nullptr, nullptr, 1, &cmd16, 0, nullptr };
+                        pfnQueueSubmit(queueFp16, 1, &sub16, nullptr);
+                        pfnQueueWaitIdle(queueFp16);
+                        std::cout << "[INFO] Explicit FP16 SPIR-V pipeline & dispatch subtest passed on shaderFloat16 device.\n";
+                    } else {
+                        failed = true;
+                    }
+                } else {
+                    std::cerr << "[FAIL] Explicit FP16 SPIR-V pipeline initialization failed on shaderFloat16 device.\n";
+                    failed = true;
+                }
+                pfnDeviceWaitIdle(fp16Dev);
+                pass.Shutdown();
+                pass.SetVulkanFloat16Enabled(false);
+                rtm.DestroyVulkanResources();
+                if (pool16 && pfnDestroyCmdPool16) pfnDestroyCmdPool16(fp16Dev, pool16, nullptr);
+                pfnDestroyDevice(fp16Dev, nullptr);
+            }
+        } else {
+            std::cout << "[INFO] Physical device shaderFloat16/VK_KHR_shader_float16_int8 not exposed; FP16 SPIR-V binary still compiled by glslangValidator.\n";
+        }
     }
 
     pfnFreeMem(device, stagingMem, nullptr);

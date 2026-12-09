@@ -27,8 +27,11 @@ jobs:
           mkdir -p shaders/spv
           glslangValidator -V shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct.spv
           glslangValidator -V -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_1x.spv
+          glslangValidator -V --target-env vulkan1.1 -DCBR_USE_FP16=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_fp16.spv
+          glslangValidator -V --target-env vulkan1.1 -DCBR_SINGLE_SAMPLE=1 -DCBR_USE_FP16=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_1x_fp16.spv
           glslangValidator -V shaders/cbr_reconstruct_quad.comp -o shaders/spv/cbr_reconstruct_quad.spv
           glslangValidator -V shaders/cbr_guided_present.comp -o shaders/spv/cbr_guided_present.spv
+          glslangValidator -V --target-env vulkan1.1 -DCBR_USE_FP16=1 shaders/cbr_guided_present.comp -o shaders/spv/cbr_guided_present_fp16.spv
           glslangValidator -V shaders/cbr_resolve_simple.comp -o shaders/spv/cbr_resolve_simple.spv
           # glslang's HLSL front-end is a syntax/semantics gate that runs everywhere.
           glslangValidator -D -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_hlsl.spv

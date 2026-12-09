@@ -173,6 +173,30 @@ if(CBR_GLSLANG)
         COMMENT "Compiling cbr_reconstruct.comp (1x MSAA Off) to SPIR-V"
         VERBATIM)
     list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_1x.spv)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_fp16.spv
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
+        COMMAND ${CBR_GLSLANG} -V --target-env vulkan1.1 -DCBR_USE_FP16=1 ${CBR_SHADER_DIR}/cbr_reconstruct.comp -o ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_fp16.spv
+        DEPENDS ${CBR_SHADER_DIR}/cbr_reconstruct.comp
+        COMMENT "Compiling cbr_reconstruct.comp (FP16) to SPIR-V"
+        VERBATIM)
+    list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_fp16.spv)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_1x_fp16.spv
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
+        COMMAND ${CBR_GLSLANG} -V --target-env vulkan1.1 -DCBR_SINGLE_SAMPLE=1 -DCBR_USE_FP16=1 ${CBR_SHADER_DIR}/cbr_reconstruct.comp -o ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_1x_fp16.spv
+        DEPENDS ${CBR_SHADER_DIR}/cbr_reconstruct.comp
+        COMMENT "Compiling cbr_reconstruct.comp (1x FP16) to SPIR-V"
+        VERBATIM)
+    list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_1x_fp16.spv)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_guided_present_fp16.spv
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
+        COMMAND ${CBR_GLSLANG} -V --target-env vulkan1.1 -DCBR_USE_FP16=1 ${CBR_SHADER_DIR}/cbr_guided_present.comp -o ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_guided_present_fp16.spv
+        DEPENDS ${CBR_SHADER_DIR}/cbr_guided_present.comp
+        COMMENT "Compiling cbr_guided_present.comp (FP16) to SPIR-V"
+        VERBATIM)
+    list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_guided_present_fp16.spv)
 else()
     message(STATUS "glslangValidator not found: SPIR-V shaders will not be built.")
 endif()

@@ -1,4 +1,16 @@
 #version 450 core
+#ifdef CBR_USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define CBR_F16         float16_t
+#define CBR_F16V3       f16vec3
+#define CBR_F16V4       f16vec4
+#define CBR_F16_C(x)    float16_t(x)
+#else
+#define CBR_F16         float
+#define CBR_F16V3       vec3
+#define CBR_F16V4       vec4
+#define CBR_F16_C(x)    (x)
+#endif
 
 /**
  * RDR2 Checkerboard Rendering Mod (CBR) - Stage 2 Guided Present Composite
@@ -27,6 +39,8 @@ layout(std140, set = 0, binding = 7) uniform CBRCameraData {
     uint  u_EnableCameraFallback;
     uint  u_HasCameraMatrices;
     uint  u_CameraReserved; // bit 0: active, bit 1: hasGuide, bit 2: encodeSrgb, bit 3: hasCbrHistory, bit 4: forceHistoryReset
+    vec2  u_VelocityScale;
+    vec2  u_VelocityPad;
 } cam;
 
 layout(push_constant) uniform CBRConstants {
@@ -64,26 +78,27 @@ vec4 UnpackHalf4(uvec2 p) {
     return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
 }
 
-vec3 SrgbFastToLinear(vec3 c) {
-    vec3 s = max(c, vec3(0.0));
-    vec3 lo = s / 12.92;
-    vec3 hi = s * (s * (s * 0.305306011 + 0.682171111) + 0.012522878);
-    return mix(lo, hi, greaterThan(s, vec3(0.04045)));
+CBR_F16V3 SrgbFastToLinear(CBR_F16V3 c) {
+    CBR_F16V3 s = max(c, CBR_F16V3(CBR_F16_C(0.0)));
+    CBR_F16V3 lo = s / CBR_F16_C(12.92);
+    CBR_F16V3 hi = s * (s * (s * CBR_F16_C(0.305306011) + CBR_F16_C(0.682171111)) + CBR_F16_C(0.012522878));
+    return mix(lo, hi, greaterThan(s, CBR_F16V3(CBR_F16_C(0.04045))));
 }
 
-vec3 LinearToSrgbFast(vec3 c) {
-    vec3 s = clamp(c, vec3(0.0), vec3(1.0));
-    vec3 lo = s * 12.92;
-    vec3 s1 = sqrt(s);
-    vec3 s2 = sqrt(s1);
-    vec3 s3 = sqrt(s2);
-    vec3 hi = clamp(0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3, vec3(0.0), vec3(1.0));
-    return mix(lo, hi, greaterThan(s, vec3(0.0031308)));
+CBR_F16V3 LinearToSrgbFast(CBR_F16V3 c) {
+    CBR_F16V3 s = clamp(c, CBR_F16V3(CBR_F16_C(0.0)), CBR_F16V3(CBR_F16_C(1.0)));
+    CBR_F16V3 lo = s * CBR_F16_C(12.92);
+    CBR_F16V3 s1 = sqrt(s);
+    CBR_F16V3 s2 = sqrt(s1);
+    CBR_F16V3 s3 = sqrt(s2);
+    CBR_F16V3 hi = clamp(CBR_F16_C(0.585122381) * s1 + CBR_F16_C(0.783140355) * s2 - CBR_F16_C(0.368262736) * s3,
+                         CBR_F16V3(CBR_F16_C(0.0)), CBR_F16V3(CBR_F16_C(1.0)));
+    return mix(lo, hi, greaterThan(s, CBR_F16V3(CBR_F16_C(0.0031308))));
 }
 
 vec3 FilmicLuminanceToneMap(vec3 hdr) {
     const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
-    vec3 scaled = max(hdr, vec3(0.0));
+    vec3 scaled = clamp(hdr, vec3(0.0), vec3(65000.0));
     float lum = max(dot(scaled, kLuma), 1e-5);
     float mappedLum = clamp((lum * (2.51 * lum + 0.03)) / (lum * (2.43 * lum + 0.59) + 0.14), 0.0, 1.0);
     vec3 mapped = scaled * (mappedLum / lum);
@@ -94,43 +109,44 @@ vec3 FilmicLuminanceToneMap(vec3 hdr) {
     return clamp(mapped, vec3(0.0), vec3(1.0));
 }
 
-float EasuLuma(vec3 c) {
-    return c.g * 0.5 + (c.r + c.b) * 0.25;
+CBR_F16 EasuLuma(CBR_F16V3 c) {
+    return c.g * CBR_F16_C(0.5) + (c.r + c.b) * CBR_F16_C(0.25);
 }
 
 void EasuAccumSet(inout vec2 dir, inout float len, float w,
-                  float lC, float lL, float lR, float lT, float lB) {
-    float dX = lR - lL;
-    float dcX = max(abs(lR - lC), abs(lC - lL));
+                  CBR_F16 lC, CBR_F16 lL, CBR_F16 lR, CBR_F16 lT, CBR_F16 lB) {
+    float fC = float(lC), fL = float(lL), fR = float(lR), fT = float(lT), fB = float(lB);
+    float dX = fR - fL;
+    float dcX = max(abs(fR - fC), abs(fC - fL));
     dir.x += dX * w;
     float lenX = (dcX > 1e-5) ? clamp(abs(dX) / dcX, 0.0, 1.0) : 0.0;
     lenX *= lenX;
     len += lenX * lenX * w;
 
-    float dY = lB - lT;
-    float dcY = max(abs(lB - lC), abs(lC - lT));
+    float dY = fB - fT;
+    float dcY = max(abs(fB - fC), abs(fC - fT));
     dir.y += dY * w;
     float lenY = (dcY > 1e-5) ? clamp(abs(dY) / dcY, 0.0, 1.0) : 0.0;
     lenY *= lenY;
     len += lenY * lenY * w;
 }
 
-void EasuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 scale, float lob, float clp, vec3 c) {
+void EasuTap(inout CBR_F16V3 aC, inout CBR_F16 aW, vec2 off, vec2 dir, vec2 scale, float lob, float clp, CBR_F16V3 c) {
     vec2 v = vec2(dot(off, dir), dot(off, vec2(-dir.y, dir.x))) * scale;
     float d2 = min(dot(v, v), clp);
     float wB = (2.0 / 5.0) * d2 - 1.0;
     float wA = lob * d2 - 1.0;
-    float w = ((25.0 / 16.0) * wB * wB - (25.0 / 16.0 - 1.0)) * (wA * wA);
+    CBR_F16 w = CBR_F16(((25.0 / 16.0) * wB * wB - (25.0 / 16.0 - 1.0)) * (wA * wA));
     aC += c * w;
     aW += w;
 }
 
-vec3 EasuFilter12(vec3 b, vec3 c, vec3 e, vec3 f, vec3 g, vec3 h,
-                  vec3 i, vec3 j, vec3 k, vec3 l, vec3 n, vec3 o, vec2 fxy) {
-    float lB = EasuLuma(b), lC = EasuLuma(c);
-    float lE = EasuLuma(e), lF = EasuLuma(f), lG = EasuLuma(g), lH = EasuLuma(h);
-    float lI = EasuLuma(i), lJ = EasuLuma(j), lK = EasuLuma(k), lL = EasuLuma(l);
-    float lN = EasuLuma(n), lO = EasuLuma(o);
+CBR_F16V3 EasuFilter12(CBR_F16V3 b, CBR_F16V3 c, CBR_F16V3 e, CBR_F16V3 f, CBR_F16V3 g, CBR_F16V3 h,
+                       CBR_F16V3 i, CBR_F16V3 j, CBR_F16V3 k, CBR_F16V3 l, CBR_F16V3 n, CBR_F16V3 o, vec2 fxy) {
+    CBR_F16 lB = EasuLuma(b), lC = EasuLuma(c);
+    CBR_F16 lE = EasuLuma(e), lF = EasuLuma(f), lG = EasuLuma(g), lH = EasuLuma(h);
+    CBR_F16 lI = EasuLuma(i), lJ = EasuLuma(j), lK = EasuLuma(k), lL = EasuLuma(l);
+    CBR_F16 lN = EasuLuma(n), lO = EasuLuma(o);
 
     vec2 dir = vec2(0.0);
     float len = 0.0;
@@ -149,8 +165,8 @@ vec3 EasuFilter12(vec3 b, vec3 c, vec3 e, vec3 f, vec3 g, vec3 h,
     float lob = mix(0.35, 0.50, len);
     float clp = 1.0 / lob;
 
-    vec3 aC = vec3(0.0);
-    float aW = 0.0;
+    CBR_F16V3 aC = CBR_F16V3(CBR_F16_C(0.0));
+    CBR_F16   aW = CBR_F16_C(0.0);
     EasuTap(aC, aW, vec2( 0.0, -1.0) - fxy, dir, scale, lob, clp, b);
     EasuTap(aC, aW, vec2( 1.0, -1.0) - fxy, dir, scale, lob, clp, c);
     EasuTap(aC, aW, vec2(-1.0,  0.0) - fxy, dir, scale, lob, clp, e);
@@ -164,86 +180,96 @@ vec3 EasuFilter12(vec3 b, vec3 c, vec3 e, vec3 f, vec3 g, vec3 h,
     EasuTap(aC, aW, vec2( 0.0,  2.0) - fxy, dir, scale, lob, clp, n);
     EasuTap(aC, aW, vec2( 1.0,  2.0) - fxy, dir, scale, lob, clp, o);
 
-    vec3 min4 = min(min(f, g), min(j, k));
-    vec3 max4 = max(max(f, g), max(j, k));
-    return clamp(aC / max(aW, 1e-4), min4, max4);
+    CBR_F16V3 min4 = min(min(f, g), min(j, k));
+    CBR_F16V3 max4 = max(max(f, g), max(j, k));
+    return clamp(aC / max(aW, CBR_F16_C(1e-3)), min4, max4);
 }
 
-vec3 ComputeGuidedSrgbAt(ivec2 p, int lx, int ly, vec3 toneH, vec2 minUv, vec2 maxUv, bool encodeSrgb, vec3 kLuma) {
+CBR_F16V3 ComputeGuidedSrgbAt(ivec2 p, int lx, int ly, CBR_F16V3 toneH, vec2 minUv, vec2 maxUv, bool encodeSrgb, CBR_F16V3 kLuma) {
     vec2 pUv = (vec2(p) + 0.5) * pc.u_InvTargetResolution;
     vec3 gRaw = max(textureLod(u_Velocity, clamp(pUv, minUv, maxUv), 0.0).rgb, vec3(0.0));
     if (any(isnan(gRaw)) || any(isinf(gRaw))) gRaw = vec3(0.0);
-    gRaw = clamp(gRaw, vec3(0.0), vec3(1.0));
-    vec3 guideSrgb = encodeSrgb ? gRaw : LinearToSrgbFast(gRaw);
+    CBR_F16V3 gRaw16 = CBR_F16V3(clamp(gRaw, vec3(0.0), vec3(1.0)));
+    CBR_F16V3 guideSrgb = encodeSrgb ? gRaw16 : LinearToSrgbFast(gRaw16);
 
     int lx0 = max(lx - 1, 0), lx2 = min(lx + 1, 17);
     int ly0 = max(ly - 1, 0), ly2 = min(ly + 1, 17);
-    vec3 tN  = UnpackHalf4(s_auxTile[uint(ly0 * 18 + lx )]).rgb;
-    vec3 tS  = UnpackHalf4(s_auxTile[uint(ly2 * 18 + lx )]).rgb;
-    vec3 tW  = UnpackHalf4(s_auxTile[uint(ly  * 18 + lx0)]).rgb;
-    vec3 tE  = UnpackHalf4(s_auxTile[uint(ly  * 18 + lx2)]).rgb;
-    vec3 tNW = UnpackHalf4(s_auxTile[uint(ly0 * 18 + lx0)]).rgb;
-    vec3 tNE = UnpackHalf4(s_auxTile[uint(ly0 * 18 + lx2)]).rgb;
-    vec3 tSW = UnpackHalf4(s_auxTile[uint(ly2 * 18 + lx0)]).rgb;
-    vec3 tSE = UnpackHalf4(s_auxTile[uint(ly2 * 18 + lx2)]).rgb;
-    vec3 toneL = (4.0 * toneH + 2.0 * (tN + tS + tW + tE) + (tNW + tNE + tSW + tSE)) * 0.0625;
+    CBR_F16V3 tN  = CBR_F16V3(UnpackHalf4(s_auxTile[uint(ly0 * 18 + lx )]).rgb);
+    CBR_F16V3 tS  = CBR_F16V3(UnpackHalf4(s_auxTile[uint(ly2 * 18 + lx )]).rgb);
+    CBR_F16V3 tW  = CBR_F16V3(UnpackHalf4(s_auxTile[uint(ly  * 18 + lx0)]).rgb);
+    CBR_F16V3 tE  = CBR_F16V3(UnpackHalf4(s_auxTile[uint(ly  * 18 + lx2)]).rgb);
+    CBR_F16V3 tNW = CBR_F16V3(UnpackHalf4(s_auxTile[uint(ly0 * 18 + lx0)]).rgb);
+    CBR_F16V3 tNE = CBR_F16V3(UnpackHalf4(s_auxTile[uint(ly0 * 18 + lx2)]).rgb);
+    CBR_F16V3 tSW = CBR_F16V3(UnpackHalf4(s_auxTile[uint(ly2 * 18 + lx0)]).rgb);
+    CBR_F16V3 tSE = CBR_F16V3(UnpackHalf4(s_auxTile[uint(ly2 * 18 + lx2)]).rgb);
+    CBR_F16V3 toneL = (CBR_F16_C(4.0) * toneH + CBR_F16_C(2.0) * (tN + tS + tW + tE) + (tNW + tNE + tSW + tSE)) * CBR_F16_C(0.0625);
 
-    float lumH = dot(toneH, kLuma);
-    float lumL = dot(toneL, kLuma);
-    float curL = max(dot(guideSrgb, kLuma), 1e-4);
+    CBR_F16 lumH = dot(toneH, kLuma);
+    CBR_F16 lumL = dot(toneL, kLuma);
+    CBR_F16 curL = max(dot(guideSrgb, kLuma), CBR_F16_C(1e-3));
 
-    float rawRatio = clamp(lumH / max(lumL, 0.015), 0.45, 2.25);
-    float veilMismatch = max(curL - lumL, 0.0);
-    float veilWeight = 1.0 - 0.55 * smoothstep(0.22, 0.58, veilMismatch);
-    float highlightKnee = 1.0 - 0.45 * smoothstep(0.75, 0.98, curL);
-    float ratio = 1.0 + (rawRatio - 1.0) * veilWeight * mix(0.65, 1.0, highlightKnee);
+    CBR_F16 rawRatio = clamp(lumH / max(lumL, CBR_F16_C(0.012)), CBR_F16_C(0.35), CBR_F16_C(2.50));
+    CBR_F16 veilMismatch = max(curL - lumL, CBR_F16_C(0.0));
+    CBR_F16 veilWeight = CBR_F16_C(1.0) - CBR_F16_C(0.55) * smoothstep(CBR_F16_C(0.22), CBR_F16_C(0.58), veilMismatch);
+    CBR_F16 highlightKnee = CBR_F16_C(1.0) - CBR_F16_C(0.50) * smoothstep(CBR_F16_C(0.76), CBR_F16_C(0.98), curL);
+    CBR_F16 ratio = CBR_F16_C(1.0) + (rawRatio - CBR_F16_C(1.0)) * veilWeight * mix(CBR_F16_C(0.65), CBR_F16_C(1.0), highlightKnee);
+    CBR_F16 lumDetail = (lumH - lumL) * veilWeight * highlightKnee;
+    CBR_F16 addContrast = clamp(lumDetail * CBR_F16_C(0.35), CBR_F16_C(-0.14), CBR_F16_C(0.14))
+                        * (CBR_F16_C(1.0) - smoothstep(CBR_F16_C(0.04), CBR_F16_C(0.22), curL));
 
-    float guidedL = clamp(curL * ratio, 0.0, 1.0);
-    vec3 chromaDelta = (toneH - vec3(lumH)) - (toneL - vec3(lumL));
-    float chromaFade = 0.55 * veilWeight * smoothstep(0.01, 0.08, curL);
-    vec3 guidedSrgb = max(guideSrgb * (guidedL / curL) + chromaDelta * chromaFade, vec3(0.0));
-    float adjL = max(dot(guidedSrgb, kLuma), 1e-4);
-    return clamp(guidedSrgb * (guidedL / adjL), vec3(0.0), vec3(1.0));
+    CBR_F16 guidedL = clamp(curL * ratio + addContrast, CBR_F16_C(0.0), CBR_F16_C(1.0));
+    // Preserve high-frequency 1080p Stage-1 chroma delta bounded to prevent HDR bloom ringing in Mode 0
+    CBR_F16V3 chromaDelta = clamp((toneH - CBR_F16V3(lumH)) - (toneL - CBR_F16V3(lumL)),
+                                  CBR_F16V3(CBR_F16_C(-0.28)), CBR_F16V3(CBR_F16_C(0.28)));
+    CBR_F16 chromaFade = CBR_F16_C(0.88) * veilWeight * highlightKnee * smoothstep(CBR_F16_C(0.008), CBR_F16_C(0.05), curL);
+    CBR_F16V3 guidedSrgb = max(guideSrgb * (guidedL / curL) + chromaDelta * chromaFade, CBR_F16V3(CBR_F16_C(0.0)));
+    CBR_F16 adjL = max(dot(guidedSrgb, kLuma), CBR_F16_C(1e-3));
+    return clamp(guidedSrgb * (guidedL / adjL), CBR_F16V3(CBR_F16_C(0.0)), CBR_F16V3(CBR_F16_C(1.0)));
 }
 
-vec3 EvalEasu1xAt(ivec2 p, ivec2 qEasuOrigin, bool hasGuide, vec3 kLuma) {
+CBR_F16V3 EvalEasu1xAt(ivec2 p, ivec2 qEasuOrigin, bool hasGuide, CBR_F16V3 kLuma) {
     vec2 pp = (vec2(p) + 0.5) * 0.5 - 0.5;
     vec2 fpF = floor(pp);
     vec2 fxy = pp - fpF;
     ivec2 baseOff = ivec2(fpF) - qEasuOrigin;
     int i0 = clamp(baseOff.y, 1, 9) * 12 + clamp(baseOff.x, 1, 9);
 
-    vec4 tb = UnpackHalf4(s_auxTile[uint(i0 - 12)]);
-    vec4 tc = UnpackHalf4(s_auxTile[uint(i0 - 11)]);
-    vec4 te = UnpackHalf4(s_auxTile[uint(i0 -  1)]);
-    vec4 tf = UnpackHalf4(s_auxTile[uint(i0     )]);
-    vec4 tg = UnpackHalf4(s_auxTile[uint(i0 +  1)]);
-    vec4 th = UnpackHalf4(s_auxTile[uint(i0 +  2)]);
-    vec4 ti = UnpackHalf4(s_auxTile[uint(i0 + 11)]);
-    vec4 tj = UnpackHalf4(s_auxTile[uint(i0 + 12)]);
-    vec4 tk = UnpackHalf4(s_auxTile[uint(i0 + 13)]);
-    vec4 tl = UnpackHalf4(s_auxTile[uint(i0 + 14)]);
-    vec4 tn = UnpackHalf4(s_auxTile[uint(i0 + 24)]);
-    vec4 to = UnpackHalf4(s_auxTile[uint(i0 + 25)]);
+    vec4 tbF = UnpackHalf4(s_auxTile[uint(i0 - 12)]);
+    vec4 tcF = UnpackHalf4(s_auxTile[uint(i0 - 11)]);
+    vec4 teF = UnpackHalf4(s_auxTile[uint(i0 -  1)]);
+    vec4 tfF = UnpackHalf4(s_auxTile[uint(i0     )]);
+    vec4 tgF = UnpackHalf4(s_auxTile[uint(i0 +  1)]);
+    vec4 thF = UnpackHalf4(s_auxTile[uint(i0 +  2)]);
+    vec4 tiF = UnpackHalf4(s_auxTile[uint(i0 + 11)]);
+    vec4 tjF = UnpackHalf4(s_auxTile[uint(i0 + 12)]);
+    vec4 tkF = UnpackHalf4(s_auxTile[uint(i0 + 13)]);
+    vec4 tlF = UnpackHalf4(s_auxTile[uint(i0 + 14)]);
+    vec4 tnF = UnpackHalf4(s_auxTile[uint(i0 + 24)]);
+    vec4 toF = UnpackHalf4(s_auxTile[uint(i0 + 25)]);
 
-    vec3 easuSrgb = clamp(EasuFilter12(tb.rgb, tc.rgb, te.rgb, tf.rgb, tg.rgb, th.rgb,
-                                       ti.rgb, tj.rgb, tk.rgb, tl.rgb, tn.rgb, to.rgb, fxy),
-                          vec3(0.0), vec3(1.0));
-    vec3 tileSrgb = easuSrgb;
+    CBR_F16V3 tb = CBR_F16V3(tbF.rgb), tc = CBR_F16V3(tcF.rgb), te = CBR_F16V3(teF.rgb), tf = CBR_F16V3(tfF.rgb);
+    CBR_F16V3 tg = CBR_F16V3(tgF.rgb), th = CBR_F16V3(thF.rgb), ti = CBR_F16V3(tiF.rgb), tj = CBR_F16V3(tjF.rgb);
+    CBR_F16V3 tk = CBR_F16V3(tkF.rgb), tl = CBR_F16V3(tlF.rgb), tn = CBR_F16V3(tnF.rgb), to = CBR_F16V3(toF.rgb);
+
+    CBR_F16V3 easuSrgb = clamp(EasuFilter12(tb, tc, te, tf, tg, th, ti, tj, tk, tl, tn, to, fxy),
+                               CBR_F16V3(CBR_F16_C(0.0)), CBR_F16V3(CBR_F16_C(1.0)));
+    CBR_F16V3 tileSrgb = easuSrgb;
     if (hasGuide) {
-        float lapF = tf.a - 0.25 * (tb.a + te.a + tg.a + tj.a);
-        float lapG = tg.a - 0.25 * (tc.a + tf.a + th.a + tk.a);
-        float lapJ = tj.a - 0.25 * (tf.a + ti.a + tk.a + tn.a);
-        float lapK = tk.a - 0.25 * (tg.a + tj.a + tl.a + to.a);
-        float gLumRange = dot(max(max(tf.rgb, tg.rgb), max(tj.rgb, tk.rgb)) -
-                              min(min(tf.rgb, tg.rgb), min(tj.rgb, tk.rgb)), kLuma);
-        float fogMismatch = max(dot(tf.rgb, kLuma) - tf.a, 0.0);
-        float fogGate = (1.0 - smoothstep(0.18, 0.42, fogMismatch)) * smoothstep(0.004, 0.035, gLumRange + 0.012);
-        float detail = clamp(mix(mix(lapF, lapG, fxy.x), mix(lapJ, lapK, fxy.x), fxy.y) * 1.35 * fogGate, -0.15, 0.15);
-        float curL = max(dot(easuSrgb, kLuma), 1e-4);
-        float scaleL = clamp((curL + detail) / curL, 0.55, 1.75);
-        float shadowMix = 0.12 * (1.0 - smoothstep(0.02, 0.16, curL));
-        tileSrgb = clamp(mix(easuSrgb * scaleL, easuSrgb + vec3(detail), shadowMix), vec3(0.0), vec3(1.0));
+        CBR_F16 lapF = CBR_F16(tfF.a) - CBR_F16_C(0.25) * (CBR_F16(tbF.a) + CBR_F16(teF.a) + CBR_F16(tgF.a) + CBR_F16(tjF.a));
+        CBR_F16 lapG = CBR_F16(tgF.a) - CBR_F16_C(0.25) * (CBR_F16(tcF.a) + CBR_F16(tfF.a) + CBR_F16(thF.a) + CBR_F16(tkF.a));
+        CBR_F16 lapJ = CBR_F16(tjF.a) - CBR_F16_C(0.25) * (CBR_F16(tfF.a) + CBR_F16(tiF.a) + CBR_F16(tkF.a) + CBR_F16(tnF.a));
+        CBR_F16 lapK = CBR_F16(tkF.a) - CBR_F16_C(0.25) * (CBR_F16(tgF.a) + CBR_F16(tjF.a) + CBR_F16(tlF.a) + CBR_F16(toF.a));
+        CBR_F16 gLumRange = dot(max(max(tf, tg), max(tj, tk)) - min(min(tf, tg), min(tj, tk)), kLuma);
+        CBR_F16 fogMismatch = max(dot(tf, kLuma) - CBR_F16(tfF.a), CBR_F16_C(0.0));
+        CBR_F16 fogGate = (CBR_F16_C(1.0) - smoothstep(CBR_F16_C(0.18), CBR_F16_C(0.42), fogMismatch))
+                        * smoothstep(CBR_F16_C(0.004), CBR_F16_C(0.035), gLumRange + CBR_F16_C(0.012));
+        CBR_F16 detail = clamp(mix(mix(lapF, lapG, CBR_F16(fxy.x)), mix(lapJ, lapK, CBR_F16(fxy.x)), CBR_F16(fxy.y))
+                               * CBR_F16_C(1.35) * fogGate, CBR_F16_C(-0.15), CBR_F16_C(0.15));
+        CBR_F16 curL = max(dot(easuSrgb, kLuma), CBR_F16_C(1e-3));
+        CBR_F16 scaleL = clamp((curL + detail) / curL, CBR_F16_C(0.55), CBR_F16_C(1.75));
+        CBR_F16 shadowMix = CBR_F16_C(0.12) * (CBR_F16_C(1.0) - smoothstep(CBR_F16_C(0.02), CBR_F16_C(0.16), curL));
+        tileSrgb = clamp(mix(easuSrgb * scaleL, easuSrgb + CBR_F16V3(detail), shadowMix),
+                         CBR_F16V3(CBR_F16_C(0.0)), CBR_F16V3(CBR_F16_C(1.0)));
     }
     return tileSrgb;
 }
@@ -271,7 +297,8 @@ void main() {
             vec3 dbgLdr = (pc.u_DebugView == 4u || pc.u_DebugView == 5u || pc.u_DebugView == 6u)
                               ? FilmicLuminanceToneMap(dbg * 1.15)
                               : clamp(dbg, vec3(0.0), vec3(1.0));
-            vec3 outDbg = encodeSrgb ? LinearToSrgbFast(dbgLdr) : dbgLdr;
+            CBR_F16V3 dbg16 = CBR_F16V3(dbgLdr);
+            vec3 outDbg = vec3(encodeSrgb ? LinearToSrgbFast(dbg16) : dbg16);
             imageStore(u_OutputImage, pixelCoord, vec4(outDbg, 1.0));
         }
         return;
@@ -283,15 +310,15 @@ void main() {
             if (any(isnan(hdr)) || any(isinf(hdr))) {
                 hdr = vec3(0.0);
             }
-            vec3 mapped = FilmicLuminanceToneMap(hdr * 1.15);
-            vec3 outDbg = encodeSrgb ? LinearToSrgbFast(mapped) : mapped;
+            CBR_F16V3 mapped = CBR_F16V3(FilmicLuminanceToneMap(hdr * 1.15));
+            vec3 outDbg = vec3(encodeSrgb ? LinearToSrgbFast(mapped) : mapped);
             imageStore(u_OutputImage, pixelCoord, vec4(outDbg, 1.0));
         }
         return;
     }
 
     uint tid = gl_LocalInvocationIndex;
-    const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
+    const CBR_F16V3 kLuma = CBR_F16V3(CBR_F16_C(0.2126), CBR_F16_C(0.7152), CBR_F16_C(0.0722));
     ivec2 rcasOrigin = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(1);
     ivec2 maxP = max(targetSize - ivec2(1), ivec2(0));
     vec2 minUv = 0.5 * pc.u_InvTargetResolution;
@@ -304,8 +331,8 @@ void main() {
             if (oob) return;
             vec3 hC = max(texelFetch(u_HistoryColor, pixelCoord, 0).rgb, vec3(0.0));
             if (any(isnan(hC)) || any(isinf(hC))) hC = vec3(0.0);
-            vec3 outSrgb = LinearToSrgbFast(FilmicLuminanceToneMap(hC * 1.15));
-            vec3 outCol = encodeSrgb ? outSrgb : SrgbFastToLinear(outSrgb);
+            CBR_F16V3 outSrgb = LinearToSrgbFast(CBR_F16V3(FilmicLuminanceToneMap(hC * 1.15)));
+            vec3 outCol = vec3(encodeSrgb ? outSrgb : SrgbFastToLinear(outSrgb));
             if (any(isnan(outCol)) || any(isinf(outCol))) outCol = vec3(0.0);
             imageStore(u_OutputImage, pixelCoord, vec4(outCol, 1.0));
             return;
@@ -317,11 +344,13 @@ void main() {
                 ivec2 p = clamp(rcasOrigin + local, ivec2(0), maxP);
                 vec3 hC = max(texelFetch(u_HistoryColor, p, 0).rgb, vec3(0.0));
                 if (any(isnan(hC)) || any(isinf(hC))) hC = vec3(0.0);
+                hC = min(hC, vec3(65000.0));
                 if (hasGuide) {
                     vec3 toneH = sqrt(clamp(hC / (vec3(1.0) + hC), vec3(0.0), vec3(1.0)));
                     s_auxTile[k] = PackHalf4(vec4(toneH, 0.0));
                 } else {
-                    s_rcasTile[k] = PackHalf4(vec4(LinearToSrgbFast(FilmicLuminanceToneMap(hC * 1.15)), 1.0));
+                    CBR_F16V3 ldrSrgb = LinearToSrgbFast(CBR_F16V3(FilmicLuminanceToneMap(hC * 1.15)));
+                    s_rcasTile[k] = PackHalf4(vec4(vec3(ldrSrgb), 1.0));
                 }
             }
             memoryBarrierShared();
@@ -332,8 +361,9 @@ void main() {
                     int lx = int(k % 18u);
                     int ly = int(k / 18u);
                     ivec2 p = clamp(rcasOrigin + ivec2(lx, ly), ivec2(0), maxP);
-                    vec3 toneH = UnpackHalf4(s_auxTile[k]).rgb;
-                    s_rcasTile[k] = PackHalf4(vec4(ComputeGuidedSrgbAt(p, lx, ly, toneH, minUv, maxUv, encodeSrgb, kLuma), 1.0));
+                    CBR_F16V3 toneH = CBR_F16V3(UnpackHalf4(s_auxTile[k]).rgb);
+                    CBR_F16V3 gSrgb = ComputeGuidedSrgbAt(p, lx, ly, toneH, minUv, maxUv, encodeSrgb, kLuma);
+                    s_rcasTile[k] = PackHalf4(vec4(vec3(gSrgb), 1.0));
                 }
                 memoryBarrierShared();
                 barrier();
@@ -346,6 +376,7 @@ void main() {
                 ivec2 p = clamp(rcasOrigin + local, ivec2(0), maxP);
                 vec3 hC = max(texelFetch(u_HistoryColor, p, 0).rgb, vec3(0.0));
                 if (any(isnan(hC)) || any(isinf(hC))) hC = vec3(0.0);
+                hC = min(hC, vec3(65000.0));
                 vec3 toneH = sqrt(clamp(hC / (vec3(1.0) + hC), vec3(0.0), vec3(1.0)));
                 s_auxTile[k] = PackHalf4(vec4(toneH, 0.0));
             }
@@ -354,9 +385,9 @@ void main() {
             if (oob) return;
             int lx = int(gl_LocalInvocationID.x) + 1;
             int ly = int(gl_LocalInvocationID.y) + 1;
-            vec3 toneH = UnpackHalf4(s_auxTile[uint(ly * 18 + lx)]).rgb;
-            vec3 outSrgb = ComputeGuidedSrgbAt(pixelCoord, lx, ly, toneH, minUv, maxUv, encodeSrgb, kLuma);
-            vec3 outCol = encodeSrgb ? outSrgb : SrgbFastToLinear(outSrgb);
+            CBR_F16V3 toneH = CBR_F16V3(UnpackHalf4(s_auxTile[uint(ly * 18 + lx)]).rgb);
+            CBR_F16V3 outSrgb = ComputeGuidedSrgbAt(pixelCoord, lx, ly, toneH, minUv, maxUv, encodeSrgb, kLuma);
+            vec3 outCol = vec3(encodeSrgb ? outSrgb : SrgbFastToLinear(outSrgb));
             if (any(isnan(outCol)) || any(isinf(outCol))) outCol = vec3(0.0);
             imageStore(u_OutputImage, pixelCoord, vec4(outCol, 1.0));
             return;
@@ -369,17 +400,19 @@ void main() {
             if (hasGuide) {
                 vec3 gRaw = max(texelFetch(u_Velocity, qCoord, 0).rgb, vec3(0.0));
                 if (any(isnan(gRaw)) || any(isinf(gRaw))) gRaw = vec3(0.0);
-                gRaw = clamp(gRaw, vec3(0.0), vec3(1.0));
-                vec3 gSrgb = encodeSrgb ? gRaw : LinearToSrgbFast(gRaw);
+                CBR_F16V3 gRaw16 = CBR_F16V3(clamp(gRaw, vec3(0.0), vec3(1.0)));
+                CBR_F16V3 gSrgb = encodeSrgb ? gRaw16 : LinearToSrgbFast(gRaw16);
                 vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
                 if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
-                float yH = max(dot(hdr, kLuma), 0.0);
+                hdr = min(hdr, vec3(65000.0));
+                float yH = max(dot(hdr, vec3(kLuma)), 0.0);
                 float lumH = sqrt(clamp(yH / (1.0 + yH), 0.0, 1.0));
-                s_auxTile[tid] = PackHalf4(vec4(gSrgb, lumH));
+                s_auxTile[tid] = PackHalf4(vec4(vec3(gSrgb), lumH));
             } else {
                 vec3 hdr = max(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb, vec3(0.0));
                 if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
-                s_auxTile[tid] = PackHalf4(vec4(LinearToSrgbFast(FilmicLuminanceToneMap(hdr * 1.15)), 0.0));
+                CBR_F16V3 ldrSrgb = LinearToSrgbFast(CBR_F16V3(FilmicLuminanceToneMap(hdr * 1.15)));
+                s_auxTile[tid] = PackHalf4(vec4(vec3(ldrSrgb), 0.0));
             }
         }
         memoryBarrierShared();
@@ -387,8 +420,8 @@ void main() {
 
         if (!useRcas) {
             if (oob) return;
-            vec3 outSrgb = EvalEasu1xAt(pixelCoord, qEasuOrigin, hasGuide, kLuma);
-            vec3 outCol = encodeSrgb ? outSrgb : SrgbFastToLinear(outSrgb);
+            CBR_F16V3 outSrgb = EvalEasu1xAt(pixelCoord, qEasuOrigin, hasGuide, kLuma);
+            vec3 outCol = vec3(encodeSrgb ? outSrgb : SrgbFastToLinear(outSrgb));
             if (any(isnan(outCol)) || any(isinf(outCol))) outCol = vec3(0.0);
             imageStore(u_OutputImage, pixelCoord, vec4(outCol, 1.0));
             return;
@@ -397,7 +430,7 @@ void main() {
         for (uint k = tid; k < 324u; k += 256u) {
             ivec2 local = ivec2(int(k % 18u), int(k / 18u));
             ivec2 p = clamp(rcasOrigin + local, ivec2(0), maxP);
-            s_rcasTile[k] = PackHalf4(vec4(EvalEasu1xAt(p, qEasuOrigin, hasGuide, kLuma), 1.0));
+            s_rcasTile[k] = PackHalf4(vec4(vec3(EvalEasu1xAt(p, qEasuOrigin, hasGuide, kLuma)), 1.0));
         }
         memoryBarrierShared();
         barrier();
@@ -410,27 +443,28 @@ void main() {
     // 3. Seam-free 5-tap display-space RCAS using the 1-texel apron inside s_rcasTile[18x18]
     int lx = int(gl_LocalInvocationID.x) + 1;
     int ly = int(gl_LocalInvocationID.y) + 1;
-    mediump vec3 outSrgb = UnpackHalf4(s_rcasTile[uint(ly * 18 + lx)]).rgb;
+    CBR_F16V3 outSrgb = CBR_F16V3(UnpackHalf4(s_rcasTile[uint(ly * 18 + lx)]).rgb);
     if (useRcas) {
-        mediump vec3 rn = UnpackHalf4(s_rcasTile[uint((ly - 1) * 18 + lx)]).rgb;
-        mediump vec3 rs = UnpackHalf4(s_rcasTile[uint((ly + 1) * 18 + lx)]).rgb;
-        mediump vec3 rw = UnpackHalf4(s_rcasTile[uint(ly * 18 + (lx - 1))]).rgb;
-        mediump vec3 re = UnpackHalf4(s_rcasTile[uint(ly * 18 + (lx + 1))]).rgb;
-        mediump vec3 mn4 = min(min(rn, rs), min(rw, re));
-        mediump vec3 mx4 = max(max(rn, rs), max(rw, re));
-        mediump vec3 mn5 = min(mn4, outSrgb);
-        mediump vec3 mx5 = max(mx4, outSrgb);
-        mediump vec3 headroom = min(max(mn5, vec3(0.0)), max(vec3(1.0) - mx5, vec3(0.0)));
-        mediump vec3 amp = sqrt(clamp(min(headroom, max(mx5 - mn5, vec3(0.0))) / max(mx5, vec3(1e-5)),
-                                      vec3(0.0), vec3(1.0)));
-        mediump float w = max(-0.1875 * clamp(cam.u_SharpeningStrength, 0.0, 1.0) * min(amp.r, min(amp.g, amp.b)), -0.1875);
-        mediump vec3 sharp = clamp((outSrgb + w * (rn + rs + rw + re)) / max(1.0 + 4.0 * w, 1e-4), vec3(0.0), vec3(1.0));
+        CBR_F16V3 rn = CBR_F16V3(UnpackHalf4(s_rcasTile[uint((ly - 1) * 18 + lx)]).rgb);
+        CBR_F16V3 rs = CBR_F16V3(UnpackHalf4(s_rcasTile[uint((ly + 1) * 18 + lx)]).rgb);
+        CBR_F16V3 rw = CBR_F16V3(UnpackHalf4(s_rcasTile[uint(ly * 18 + (lx - 1))]).rgb);
+        CBR_F16V3 re = CBR_F16V3(UnpackHalf4(s_rcasTile[uint(ly * 18 + (lx + 1))]).rgb);
+        CBR_F16V3 mn4 = min(min(rn, rs), min(rw, re));
+        CBR_F16V3 mx4 = max(max(rn, rs), max(rw, re));
+        CBR_F16V3 mn5 = min(mn4, outSrgb);
+        CBR_F16V3 mx5 = max(mx4, outSrgb);
+        CBR_F16V3 headroom = min(max(mn5, CBR_F16V3(CBR_F16_C(0.0))), max(CBR_F16V3(CBR_F16_C(1.0)) - mx5, CBR_F16V3(CBR_F16_C(0.0))));
+        CBR_F16V3 amp = sqrt(clamp(min(headroom, max(mx5 - mn5, CBR_F16V3(CBR_F16_C(0.0)))) / max(mx5, CBR_F16V3(CBR_F16_C(1e-4))),
+                                   CBR_F16V3(CBR_F16_C(0.0)), CBR_F16V3(CBR_F16_C(1.0))));
+        CBR_F16 w = max(CBR_F16_C(-0.1875) * CBR_F16(clamp(cam.u_SharpeningStrength, 0.0, 1.0)) * min(amp.r, min(amp.g, amp.b)), CBR_F16_C(-0.1875));
+        CBR_F16V3 sharp = clamp((outSrgb + w * (rn + rs + rw + re)) / max(CBR_F16_C(1.0) + CBR_F16_C(4.0) * w, CBR_F16_C(1e-3)),
+                                CBR_F16V3(CBR_F16_C(0.0)), CBR_F16V3(CBR_F16_C(1.0)));
         if (!any(isnan(vec3(sharp))) && !any(isinf(vec3(sharp)))) {
             outSrgb = sharp;
         }
     }
 
-    vec3 outCol = encodeSrgb ? outSrgb : SrgbFastToLinear(outSrgb);
+    vec3 outCol = vec3(encodeSrgb ? outSrgb : SrgbFastToLinear(outSrgb));
     if (any(isnan(outCol)) || any(isinf(outCol))) {
         outCol = vec3(0.0);
     }

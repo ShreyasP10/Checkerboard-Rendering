@@ -195,22 +195,29 @@ static void TestConfigMissingFileAndRoundTrip(const fs::path& dir) {
     CHECK(after.scopeSampleRateShading == before.scopeSampleRateShading);
     CHECK(after.shiftOnlyGeometryPasses == before.shiftOnlyGeometryPasses);
 
-    // Verify new DebugView = 7 (SampleDiff) & Strategy A/MSAA pipeline scoping flags save/load round-trip cleanly
+    // Verify DebugView = 7 (SampleDiff), Strategy A scoping flags & VelocityScale save/load round-trip cleanly
     const fs::path scopingIni = dir / "scoping.ini";
     WriteFile(scopingIni,
+        "[Reconstruction]\nVelocityScaleX = -1.0\nVelocityScaleY = 0.75\n"
         "[Jitter]\nScopeSampleRateShading = false\nShiftOnlyGeometryPasses = false\n"
         "[Debug]\nDebugView = 7\n");
     CHECK(ConfigManager::Get().Load(scopingIni));
     CHECK(!ConfigManager::Get().GetConfig().scopeSampleRateShading);
     CHECK(!ConfigManager::Get().GetConfig().shiftOnlyGeometryPasses);
     CHECK(ConfigManager::Get().GetConfig().debugView == 7);
+    CHECK(std::fabs(ConfigManager::Get().GetConfig().velocityScaleX + 1.0f) < 1e-6f);
+    CHECK(std::fabs(ConfigManager::Get().GetConfig().velocityScaleY - 0.75f) < 1e-6f);
     const fs::path scopingRoundtrip = dir / "scoping_roundtrip.ini";
     CHECK(ConfigManager::Get().Save(scopingRoundtrip));
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
+    CHECK(ConfigManager::Get().GetConfig().velocityScaleX == 1.0f);
+    CHECK(ConfigManager::Get().GetConfig().velocityScaleY == 1.0f);
     CHECK(ConfigManager::Get().Load(scopingRoundtrip));
     CHECK(!ConfigManager::Get().GetConfig().scopeSampleRateShading);
     CHECK(!ConfigManager::Get().GetConfig().shiftOnlyGeometryPasses);
     CHECK(ConfigManager::Get().GetConfig().debugView == 7);
+    CHECK(std::fabs(ConfigManager::Get().GetConfig().velocityScaleX + 1.0f) < 1e-6f);
+    CHECK(std::fabs(ConfigManager::Get().GetConfig().velocityScaleY - 0.75f) < 1e-6f);
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
 
     // Verify thread-safe Modify callback executes and commits successfully
@@ -928,17 +935,26 @@ static void TestReconstructionPass(const fs::path& dir) {
     pass.CopyImageRegion(nullptr, nullptr, nullptr, 0, 0, 0, 0, 1920, 1080, 1, 2, 5, 2, 5, 1);
     pass.BlitToImage(nullptr, nullptr, nullptr, 1920, 1080, 3840, 2160, 2, 1, 2);
 
-    // 5. Camera UBO layout, matrix inversion & RCAS uniform propagation (Sections 5.4 & 5.6)
-    CHECK(sizeof(CBRCameraUniforms) == 144);
+    // 5. Camera UBO layout, matrix inversion & RCAS/VelocityScale uniform propagation (Sections 5.4 & 5.6)
+    CHECK(sizeof(CBRCameraUniforms) == 160);
     pass.ClearCameraMatrices();
     ConfigManager::Get().Modify([](CBRConfig& c) {
         c.sharpeningStrength = 0.65f;
+        c.velocityScaleX = -1.0f;
+        c.velocityScaleY = 0.5f;
         c.enableCameraMotionFallback = true;
     });
     const CBRCameraUniforms uEmpty = pass.BuildCameraUniforms();
     CHECK(std::fabs(uEmpty.sharpeningStrength - 0.65f) < 1e-6f);
+    CHECK(std::fabs(uEmpty.velocityScaleX + 1.0f) < 1e-6f);
+    CHECK(std::fabs(uEmpty.velocityScaleY - 0.5f) < 1e-6f);
     CHECK(uEmpty.enableCameraFallback == 1u);
     CHECK(uEmpty.hasCameraMatrices == 0u);
+    CHECK(!pass.IsVulkanFloat16Enabled());
+    pass.SetVulkanFloat16Enabled(true);
+    CHECK(pass.IsVulkanFloat16Enabled());
+    pass.SetVulkanFloat16Enabled(false);
+    pass.InvalidateCachedVulkanImageViews(nullptr);
 
     const float singularMat[16] = {};
     float singularOut[16]{};
@@ -987,6 +1003,8 @@ static void TestReconstructionPass(const fs::path& dir) {
     CHECK(pass.BuildCameraUniforms().hasCameraMatrices == 0u);
     ConfigManager::Get().Modify([](CBRConfig& c) {
         c.sharpeningStrength = 0.0f;
+        c.velocityScaleX = 1.0f;
+        c.velocityScaleY = 1.0f;
         c.enableCameraMotionFallback = false;
     });
 

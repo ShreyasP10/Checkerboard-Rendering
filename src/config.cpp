@@ -298,6 +298,10 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                 parsed.depthFar = parseClampedFloat(key, val, parsed.depthFar, 0.0f, 1000000.0f);
             } else if (key == "SharpeningStrength") {
                 parsed.sharpeningStrength = parseClampedFloat(key, val, parsed.sharpeningStrength, 0.0f, 1.0f);
+            } else if (key == "VelocityScaleX") {
+                parsed.velocityScaleX = parseClampedFloat(key, val, parsed.velocityScaleX, -4.0f, 4.0f);
+            } else if (key == "VelocityScaleY") {
+                parsed.velocityScaleY = parseClampedFloat(key, val, parsed.velocityScaleY, -4.0f, 4.0f);
             } else if (key == "EnableCameraMotionFallback") {
                 parsed.enableCameraMotionFallback = ParseBool(val, parsed.enableCameraMotionFallback);
             } else if (key == "JitterPattern") {
@@ -408,6 +412,8 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
     file << "DepthNear = " << snapshot.depthNear << "\n";
     file << "DepthFar = " << snapshot.depthFar << "\n";
     file << "SharpeningStrength = " << snapshot.sharpeningStrength << "\n";
+    file << "VelocityScaleX = " << snapshot.velocityScaleX << "\n";
+    file << "VelocityScaleY = " << snapshot.velocityScaleY << "\n";
     file << "EnableCameraMotionFallback = " << (snapshot.enableCameraMotionFallback ? "true" : "false") << "\n\n";
 
     file << "[Jitter]\n";

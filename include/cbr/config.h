@@ -77,6 +77,9 @@ struct CBRConfig {
     float           depthFar{ 0.0f }; // 0.0 = infinite far plane (Reversed only)
     // 5-tap RCAS contrast-adaptive sharpening strength (0.0 = disabled, 1.0 = max).
     float           sharpeningStrength{ 0.0f };
+    // Optional X/Y motion vector multiplier (1.0 = identity; -1.0 = invert axis without recompiling shaders).
+    float           velocityScaleX{ 1.0f };
+    float           velocityScaleY{ 1.0f };
     // Camera-only depth unprojection fallback when sampled velocity is zeroed/unbound.
     bool            enableCameraMotionFallback{ false };
 
