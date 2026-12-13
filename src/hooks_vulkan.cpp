@@ -1532,31 +1532,85 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
     g_loggedFirstScenePassSuccess.store(false, std::memory_order_relaxed);
 
     bool sampleRateSupported = false;
+    bool float16Supported = false;
+    uint32_t physApiVersion = 0u;
     if (physicalDevice) {
         PFN_vkGetPhysicalDeviceFeatures pfnGetFeats = nullptr;
+        PFN_vkGetPhysicalDeviceProperties pfnGetProps = g_Original_vkGetPhysicalDeviceProperties;
+        using PFN_vkGetPhysicalDeviceFeatures2Local = void (*)(void*, void*);
+        PFN_vkGetPhysicalDeviceFeatures2Local pfnGetFeats2 = nullptr;
 #if defined(_WIN32)
         HMODULE mod = GetModuleHandleA("vulkan-1.dll");
         if (mod) {
             pfnGetFeats = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
                 reinterpret_cast<void*>(GetProcAddress(mod, "vkGetPhysicalDeviceFeatures")));
+            if (!pfnGetProps) {
+                pfnGetProps = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+                    reinterpret_cast<void*>(GetProcAddress(mod, "vkGetPhysicalDeviceProperties")));
+            }
+            pfnGetFeats2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2Local>(
+                reinterpret_cast<void*>(GetProcAddress(mod, "vkGetPhysicalDeviceFeatures2")));
+            if (!pfnGetFeats2) {
+                pfnGetFeats2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2Local>(
+                    reinterpret_cast<void*>(GetProcAddress(mod, "vkGetPhysicalDeviceFeatures2KHR")));
+            }
         }
 #endif
         if (!pfnGetFeats && g_Original_vkGetInstanceProcAddr) {
             pfnGetFeats = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
                 g_Original_vkGetInstanceProcAddr(nullptr, "vkGetPhysicalDeviceFeatures"));
         }
+        if (!pfnGetProps && g_Original_vkGetInstanceProcAddr) {
+            pfnGetProps = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+                g_Original_vkGetInstanceProcAddr(nullptr, "vkGetPhysicalDeviceProperties"));
+        }
+        if (pfnGetProps) {
+            uint8_t propsBuf[1024]{};
+            pfnGetProps(physicalDevice, propsBuf);
+            std::memcpy(&physApiVersion, propsBuf, sizeof(physApiVersion));
+        }
         if (pfnGetFeats) {
             MinimalVkPhysicalDeviceFeatures supported{};
             pfnGetFeats(physicalDevice, &supported);
             sampleRateSupported = (supported.features[kVkFeatureSampleRateShadingIndex] != 0u);
         }
+        constexpr uint32_t kVkApiVersion11 = (1u << 22) | (1u << 12);
+        if (physApiVersion >= kVkApiVersion11 && pfnGetFeats2) {
+            struct MinimalVkPhysDevFloat16Int8Query {
+                uint32_t sType;
+                void*    pNext;
+                uint32_t shaderFloat16;
+                uint32_t shaderInt8;
+            };
+            struct MinimalVkPhysDevFeatures2Query {
+                uint32_t                        sType;
+                void*                           pNext;
+                MinimalVkPhysicalDeviceFeatures features;
+            };
+            MinimalVkPhysDevFloat16Int8Query qF16{ 1000082000u, nullptr, 0u, 0u };
+            MinimalVkPhysDevFeatures2Query qF2{ 1000059000u, &qF16, {} };
+            pfnGetFeats2(physicalDevice, &qF2);
+            float16Supported = (qF16.shaderFloat16 != 0u);
+        }
     }
 
+    struct MinimalVkPhysDevFloat16Int8Create {
+        uint32_t    sType;
+        const void* pNext;
+        uint32_t    shaderFloat16;
+        uint32_t    shaderInt8;
+    };
+
     bool extSampleLocationsFound = false;
+    bool extFloat16Int8Found = false;
     bool sampleRateShadingEnabled = false;
+    bool float16Enabled = false;
+    bool hasF16Int8Node = false;
+    bool hasVk12FeaturesNode = false;
     MinimalVkDeviceCreateInfo modDevInfo{};
     MinimalVkPhysicalDeviceFeatures modFeatures{};
     MinimalVkPhysicalDeviceFeatures2 modFeatures2{};
+    MinimalVkPhysDevFloat16Int8Create modF16Features{};
     bool useModifiedDevInfo = false;
 
     if (pCreateInfo) {
@@ -1564,16 +1618,50 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
         std::memcpy(&devSType, pCreateInfo, sizeof(devSType));
         constexpr uint32_t kVkStructureTypeDeviceCreateInfo = 3u;
         constexpr uint32_t kVkStructureTypePhysicalDeviceFeatures2 = 1000059000u;
+        constexpr uint32_t kVkStructureTypeShaderFloat16Int8Features = 1000082000u;
+        constexpr uint32_t kVkStructureTypePhysicalDeviceVulkan12Features = 51u;
         if (devSType == kVkStructureTypeDeviceCreateInfo) {
             std::memcpy(&modDevInfo, pCreateInfo, sizeof(modDevInfo));
             if (modDevInfo.enabledExtensionCount > 0u && modDevInfo.enabledExtensionCount < 4096u &&
                 modDevInfo.ppEnabledExtensionNames != nullptr) {
                 for (uint32_t ei = 0u; ei < modDevInfo.enabledExtensionCount; ++ei) {
                     const char* extName = modDevInfo.ppEnabledExtensionNames[ei];
-                    if (extName && std::strcmp(extName, "VK_EXT_sample_locations") == 0) {
+                    if (!extName) continue;
+                    if (std::strcmp(extName, "VK_EXT_sample_locations") == 0) {
                         extSampleLocationsFound = true;
-                        break;
+                    } else if (std::strcmp(extName, "VK_KHR_shader_float16_int8") == 0) {
+                        extFloat16Int8Found = true;
                     }
+                }
+            }
+            {
+                const void* pNextScan = modDevInfo.pNext;
+                for (int scanHop = 0; scanHop < 16 && pNextScan != nullptr; ++scanHop) {
+                    uint32_t scanSType = 0u;
+                    std::memcpy(&scanSType, pNextScan, sizeof(scanSType));
+                    if (scanSType == kVkStructureTypeShaderFloat16Int8Features) {
+                        MinimalVkPhysDevFloat16Int8Create f16Node{};
+                        std::memcpy(&f16Node, pNextScan, sizeof(f16Node));
+                        hasF16Int8Node = true;
+                        float16Enabled = (f16Node.shaderFloat16 != 0u);
+                    } else if (scanSType == kVkStructureTypePhysicalDeviceVulkan12Features) {
+                        struct MinimalVkVulkan12FeatsHead {
+                            uint32_t    sType;
+                            const void* pNext;
+                            uint32_t    flags[9]; // flags[7] == shaderFloat16
+                        };
+                        MinimalVkVulkan12FeatsHead vk12Node{};
+                        std::memcpy(&vk12Node, pNextScan, sizeof(vk12Node));
+                        hasVk12FeaturesNode = true;
+                        float16Enabled = (vk12Node.flags[7] != 0u);
+                    }
+                    struct MinimalVkBaseScan {
+                        uint32_t    sType;
+                        const void* pNext;
+                    };
+                    MinimalVkBaseScan baseScan{};
+                    std::memcpy(&baseScan, pNextScan, sizeof(baseScan));
+                    pNextScan = baseScan.pNext;
                 }
             }
             if (sampleRateSupported && ConfigManager::Get().GetConfig().msaaSamples == 2u) {
@@ -1632,6 +1720,17 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
                     sampleRateShadingEnabled = true;
                 }
             }
+            constexpr uint32_t kVkApiVersion12 = (1u << 22) | (2u << 12);
+            if (!hasF16Int8Node && !hasVk12FeaturesNode && float16Supported &&
+                (physApiVersion >= kVkApiVersion12 || extFloat16Int8Found)) {
+                modF16Features.sType = kVkStructureTypeShaderFloat16Int8Features;
+                modF16Features.pNext = modDevInfo.pNext;
+                modF16Features.shaderFloat16 = 1u;
+                modF16Features.shaderInt8 = 0u;
+                modDevInfo.pNext = &modF16Features;
+                useModifiedDevInfo = true;
+                float16Enabled = true;
+            }
         }
     }
 
@@ -1640,20 +1739,23 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
     if (res != 0 && useModifiedDevInfo) {
         res = g_Original_vkCreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
         sampleRateShadingEnabled = false;
+        float16Enabled = false;
     }
     if (res == 0 && pDevice && *pDevice) {
         g_activeDevice.store(*pDevice, std::memory_order_release);
         g_extSampleLocationsActive.store(extSampleLocationsFound, std::memory_order_release);
         g_sampleRateShadingActive.store(sampleRateShadingEnabled, std::memory_order_release);
         ReconstructionPass::Get().SetForceStrategyA(!extSampleLocationsFound);
+        ReconstructionPass::Get().SetVulkanFloat16Enabled(float16Enabled);
         const auto& devCfg = ConfigManager::Get().GetConfig();
         const char* reqStrat = (devCfg.samplingStrategy == SamplingStrategy::StrategyB) ? "StrategyB" : "StrategyA";
         const char* effStrat = (devCfg.samplingStrategy == SamplingStrategy::StrategyB && extSampleLocationsFound)
                                    ? "StrategyB"
                                    : "StrategyA";
-        CBR_LOG_INFO("vkCreateDevice succeeded: device=%p (physDev=%p, sampleRateShading=%d, extSampleLocations=%d, requestedStrategy=%s, effectiveStrategy=%s).",
-                     *pDevice, physicalDevice, sampleRateShadingEnabled ? 1 : 0, extSampleLocationsFound ? 1 : 0,
-                     reqStrat, effStrat);
+        CBR_LOG_INFO("vkCreateDevice succeeded: device=%p (physDev=%p, sampleRateShading=%d, float16=%d[sup=%d], extSampleLocations=%d, requestedStrategy=%s, effectiveStrategy=%s).",
+                     *pDevice, physicalDevice, sampleRateShadingEnabled ? 1 : 0,
+                     float16Enabled ? 1 : 0, float16Supported ? 1 : 0,
+                     extSampleLocationsFound ? 1 : 0, reqStrat, effStrat);
         if (devCfg.samplingStrategy == SamplingStrategy::StrategyB && !extSampleLocationsFound) {
             CBR_LOG_WARN("SamplingStrategy = StrategyB requested, but VK_EXT_sample_locations is absent on device (extSampleLocations=0). Effective strategy: StrategyA (viewport shift).");
         }
@@ -1668,6 +1770,7 @@ void Hooked_vkDestroyDevice(void* device, const void* pAllocator) {
         }
         if (device == RenderTargetManager::Get().GetVulkanDevice()) {
             ReconstructionPass::Get().Shutdown();
+            ReconstructionPass::Get().SetVulkanFloat16Enabled(false);
             RenderTargetManager::Get().DestroyVulkanResources();
         }
         {
@@ -1868,6 +1971,9 @@ int Hooked_vkCreateImage(void* device, const MinimalVkImageCreateInfo* pCreateIn
 
 void Hooked_vkDestroyImage(void* device, void* image, const void* pAllocator) {
     if (image) {
+        if (device == RenderTargetManager::Get().GetVulkanDevice()) {
+            ReconstructionPass::Get().InvalidateCachedVulkanImageViews(image);
+        }
         {
             std::lock_guard<std::mutex> lock(g_attachmentMutex);
             g_images.erase(image);
@@ -2722,6 +2828,16 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                 return;
             }
             const uint32_t gameDepthBarrierAspect = RenderTargetManager::GetBarrierDepthAspect(depthMeta.format, snap.depthAspect);
+            constexpr uint32_t kVkImageUsageSampledBit = 0x00000004u;
+            const uint32_t zcColorFmt = colorMeta.format != 0u ? colorMeta.format : snap.colorFormat;
+            const uint32_t zcDepthFmt = depthMeta.format != 0u ? depthMeta.format : snap.depthFormat;
+            const bool zeroCopyEligible =
+                ((colorMeta.usage & kVkImageUsageSampledBit) != 0u) &&
+                ((depthMeta.usage & kVkImageUsageSampledBit) != 0u) &&
+                (colorMeta.samples == dims.msaaSamples) &&
+                (depthMeta.samples == dims.msaaSamples) &&
+                (zcColorFmt != 0u) && (zcDepthFmt != 0u) &&
+                (snap.colorFinalLayout != 0u) && (snap.depthFinalLayout != 0u);
             if (!ReconstructionPass::Get().ExecuteNativeQuarter2xCbrComposite(
                     commandBuffer,
                     snap.frameIndex,
@@ -2733,7 +2849,10 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                     encodeSrgb,
                     velResolve,
                     velBlit,
-                    gameDepthBarrierAspect)) {
+                    gameDepthBarrierAspect,
+                    zcColorFmt,
+                    zcDepthFmt,
+                    zeroCopyEligible)) {
                 return;
             }
             CBREngine::Get().SetLastStageDurationsMs(
@@ -2747,13 +2866,15 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                     CBR_LOG_INFO("[DIAG-2X] Armed 1-frame active gameplay capture (max %u lines) for frame=%u.",
                                  kMaxDiagFrameLines, snap.frameIndex + 2u);
                 }
-                CBR_LOG_INFO("Sony 2x MSAA Checkerboard active! %ux%u->%ux%u hdrColor=%p(fmt=%u,s=%u) depth=%p(fmt=%u,s=%u) vel=%p(fmt=%u,s=%u,resolve=%d) strat=%s sampleShading=%d guide=%d srgb=%d samplersBiased=%u/%u pso2x=%u(shaded=%u,excl=%u,staticVp=%u) secBegin=%u execCmds=%u",
+                CBR_LOG_INFO("Sony 2x MSAA Checkerboard active! %ux%u->%ux%u hdrColor=%p(fmt=%u,s=%u,u=0x%x) depth=%p(fmt=%u,s=%u,u=0x%x) vel=%p(fmt=%u,s=%u,resolve=%d) strat=%s sampleShading=%d zeroCopy=%d fp16=%d guide=%d srgb=%d samplersBiased=%u/%u pso2x=%u(shaded=%u,excl=%u,staticVp=%u) secBegin=%u execCmds=%u",
                              dims.quarterWidth, dims.quarterHeight, dims.fullWidth, dims.fullHeight,
-                             snap.colorImage, snap.colorFormat, colorMeta.samples,
-                             snap.depthImage, snap.depthFormat, depthMeta.samples,
+                             snap.colorImage, snap.colorFormat, colorMeta.samples, colorMeta.usage,
+                             snap.depthImage, snap.depthFormat, depthMeta.samples, depthMeta.usage,
                              velImg, velFmt, velSamples, velResolve ? 1 : 0,
                              ReconstructionPass::Get().IsForcingStrategyA() ? "StrategyA" : "Config",
                              g_sampleRateShadingActive.load() ? 1 : 0,
+                             zeroCopyEligible ? 1 : 0,
+                             ReconstructionPass::Get().IsVulkanFloat16Enabled() ? 1 : 0,
                              hasGuide ? 1 : 0, encodeSrgb ? 1 : 0,
                              g_samplerBiasAppliedCount.load(std::memory_order_relaxed),
                              g_samplerTotalCount.load(std::memory_order_relaxed),

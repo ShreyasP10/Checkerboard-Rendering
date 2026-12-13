@@ -67,6 +67,8 @@ cbuffer CBRCameraData : register(b1)
     uint   g_EnableCameraFallback;
     uint   g_HasCameraMatrices;
     uint   g_CameraReserved;        // bit 4 (16u) = one-shot forceHistoryReset
+    float2 g_VelocityScale;
+    float2 g_VelocityPad;
 };
 
 // =============================================================================
@@ -357,12 +359,14 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         }
     }
 
-    // Sample quarter-resolution velocity buffer (targetSize >> 1) with clamped coordinates (Item C-05)
-    int2 velCoord = clamp(motionCoord >> 1, int2(0, 0), max((targetSize >> 1) - int2(1, 1), int2(0, 0)));
+    // Sample quarter-resolution velocity buffer aligned to Strategy A shifted rasterization grid
+    int2 velCoord = MapPixelToSample(motionCoord, frameParity).quarter;
     float2 rawVel = g_Velocity.Load(int3(velCoord, 0)).xy;
     // Check finiteness BEFORE clamping so +/-Inf/NaN velocities force disocclusion instead of clamping to +/-0.5.
     bool velFinite = !isinf(rawVel.x) && !isnan(rawVel.x) && !isinf(rawVel.y) && !isnan(rawVel.y);
-    float2 velocity = velFinite ? clamp(rawVel, float2(-0.5f, -0.5f), float2(0.5f, 0.5f)) : float2(0.0f, 0.0f);
+    float2 scaledVel = velFinite ? (rawVel * g_VelocityScale) : float2(0.0f, 0.0f);
+    velFinite = velFinite && !isinf(scaledVel.x) && !isnan(scaledVel.x) && !isinf(scaledVel.y) && !isnan(scaledVel.y);
+    float2 velocity = velFinite ? clamp(scaledVel, float2(-0.5f, -0.5f), float2(0.5f, 0.5f)) : float2(0.0f, 0.0f);
     bool velocityBad = !velFinite || isinf(uv.x) || isnan(uv.x) || isinf(uv.y) || isnan(uv.y);
     // Camera-only depth unprojection fallback (Section 5.4) when velocity is zeroed/unbound or fallback is active
     bool velZero = dot(velocity, velocity) < 1e-12f;

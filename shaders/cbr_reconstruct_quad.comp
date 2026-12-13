@@ -36,6 +36,8 @@ layout(std140, set = 0, binding = 7) uniform CBRCameraData {
     uint  u_EnableCameraFallback;
     uint  u_HasCameraMatrices;
     uint  u_CameraReserved;        // bit 4 (16u) = one-shot forceHistoryReset
+    vec2  u_VelocityScale;
+    vec2  u_VelocityPad;
 } cam;
 
 // =============================================================================
@@ -305,11 +307,13 @@ void ResolvePixel(
         }
     }
 
-    // Point-sample quarter-resolution velocity buffer (targetSize >> 1) with clamped coordinates (Item C-05)
-    ivec2 velCoord = clamp(motionCoord >> 1, ivec2(0), max((targetSize >> 1) - ivec2(1), ivec2(0)));
+    // Point-sample quarter-resolution velocity buffer aligned to Strategy A shifted rasterization grid
+    ivec2 velCoord = MapPixelToSample(motionCoord, frameParity).quarter;
     vec2 rawVel = texelFetch(u_Velocity, velCoord, 0).xy;
     bool velFinite = !isinf(rawVel.x) && !isnan(rawVel.x) && !isinf(rawVel.y) && !isnan(rawVel.y);
-    vec2 velocity = velFinite ? clamp(rawVel, vec2(-0.5), vec2(0.5)) : vec2(0.0);
+    vec2 scaledVel = velFinite ? (rawVel * cam.u_VelocityScale) : vec2(0.0);
+    velFinite = velFinite && !isinf(scaledVel.x) && !isnan(scaledVel.x) && !isinf(scaledVel.y) && !isnan(scaledVel.y);
+    vec2 velocity = velFinite ? clamp(scaledVel, vec2(-0.5), vec2(0.5)) : vec2(0.0);
     bool velocityBad = !velFinite || isinf(uv.x) || isnan(uv.x) || isinf(uv.y) || isnan(uv.y);
     // Camera-only depth unprojection fallback (Section 5.4)
     bool velZero = dot(velocity, velocity) < 1e-12;
