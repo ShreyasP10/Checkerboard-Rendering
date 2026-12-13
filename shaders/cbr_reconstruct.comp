@@ -44,7 +44,11 @@ layout(set = 0, binding = 2) uniform sampler2D   u_HistoryColor;
 layout(set = 0, binding = 3) uniform sampler2D   u_HistoryDepth;
 
 // Screen-space velocity vectors (R16G16F: RG = UV offset delta)
+#ifdef CBR_SINGLE_SAMPLE
 layout(set = 0, binding = 4) uniform sampler2D   u_Velocity;
+#else
+layout(set = 0, binding = 4) uniform sampler2DMS u_Velocity;
+#endif
 
 // Full-resolution reconstructed output target (R16G16B16A16F / B10G11R11F)
 layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D u_OutputImage;
@@ -196,9 +200,10 @@ vec3 FromClampSpace(vec3 c)  {
 // =============================================================================
 // 10x10 quarter-resolution LDS tile cache covering one 16x16 full-res workgroup plus 1-texel apron.
 shared vec4 s_qColorDepth0[100];
-shared vec2 s_qVel[100];
+shared vec2 s_qVel0[100];
 #ifndef CBR_SINGLE_SAMPLE
 shared vec4 s_qColorDepth1[100];
+shared vec2 s_qVel1[100];
 #endif
 
 struct CbrSample {
@@ -222,6 +227,17 @@ CbrSample MapPixelToSample(ivec2 p, uint frameParity) {
         qx = (p.x + 1 - yBit) >> 1;
     }
     ivec2 qMax = max(ivec2(pc.u_TargetResolution * 0.5) - ivec2(1), ivec2(0));
+#ifdef CBR_SINGLE_SAMPLE
+    ivec2 qSize = textureSize(u_QuarterColorMSAA, 0);
+    if (qSize.x > 0 && qSize.y > 0) {
+        qMax = qSize - ivec2(1);
+    }
+    if (qSize.x > 0 && qSize.y > 0 && qSize != (ivec2(pc.u_TargetResolution) >> 1)) {
+        s.quarter = clamp(ivec2((vec2(p) + 0.5) * vec2(qSize) * pc.u_InvTargetResolution), ivec2(0), qMax);
+        s.sampleIdx = 0;
+        return s;
+    }
+#endif
     // Item M-17: At boundary columns where unclamped qx falls outside [0, qMax.x]
     // (e.g. x = targetW - 1 on odd frames with shiftDir = -1), no hardware sample exists.
     // Mark inactive to fail-open to spatial fallback rather than clamping to duplicate neighbor.
@@ -305,6 +321,12 @@ void main() {
     // Cooperative 10x10 quarter-res LDS preload must run BEFORE bounds-check return so partial edge
     // workgroups (e.g. 1920x1080 bottom row) never diverge around barrier().
     ivec2 qMax = max((targetSize >> 1) - ivec2(1), ivec2(0));
+#ifdef CBR_SINGLE_SAMPLE
+    ivec2 qPreloadSize = textureSize(u_QuarterColorMSAA, 0);
+    if (qPreloadSize.x > 0 && qPreloadSize.y > 0) {
+        qMax = qPreloadSize - ivec2(1);
+    }
+#endif
     ivec2 qOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
     uint tid = gl_LocalInvocationIndex;
     if (tid < 100u) {
@@ -312,13 +334,15 @@ void main() {
 #ifdef CBR_SINGLE_SAMPLE
         s_qColorDepth0[tid] = vec4(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb,
                                    texelFetch(u_QuarterDepthMSAA, qCoord, 0).r);
+        s_qVel0[tid] = texelFetch(u_Velocity, qCoord, 0).xy;
 #else
         s_qColorDepth0[tid] = vec4(texelFetch(u_QuarterColorMSAA, qCoord, 0).rgb,
                                    texelFetch(u_QuarterDepthMSAA, qCoord, 0).r);
         s_qColorDepth1[tid] = vec4(texelFetch(u_QuarterColorMSAA, qCoord, 1).rgb,
                                    texelFetch(u_QuarterDepthMSAA, qCoord, 1).r);
+        s_qVel0[tid] = texelFetch(u_Velocity, qCoord, 0).xy;
+        s_qVel1[tid] = texelFetch(u_Velocity, qCoord, 1).xy;
 #endif
-        s_qVel[tid] = texelFetch(u_Velocity, qCoord, 0).xy;
     }
     memoryBarrierShared();
     barrier();
@@ -453,11 +477,18 @@ void main() {
     }
 
     // Point-sample quarter-resolution velocity buffer aligned to Strategy A shifted rasterization grid
-    ivec2 velCoord = MapPixelToSample(motionCoord, frameParity).quarter;
+    CbrSample velSample = MapPixelToSample(motionCoord, frameParity);
+    ivec2 velCoord = velSample.quarter;
     ivec2 velOff = velCoord - qOrigin;
+#ifdef CBR_SINGLE_SAMPLE
     vec2 rawVel = (velOff.x >= 0 && velOff.x < 10 && velOff.y >= 0 && velOff.y < 10)
-        ? s_qVel[uint(velOff.y * 10 + velOff.x)]
+        ? s_qVel0[uint(velOff.y * 10 + velOff.x)]
         : texelFetch(u_Velocity, velCoord, 0).xy;
+#else
+    vec2 rawVel = (velOff.x >= 0 && velOff.x < 10 && velOff.y >= 0 && velOff.y < 10)
+        ? ((velSample.sampleIdx == 0) ? s_qVel0[uint(velOff.y * 10 + velOff.x)] : s_qVel1[uint(velOff.y * 10 + velOff.x)])
+        : texelFetch(u_Velocity, velCoord, velSample.sampleIdx).xy;
+#endif
     // Check finiteness BEFORE clamping so +/-Inf/NaN velocities force disocclusion instead of clamping to +/-0.5.
     bool velFinite = !isinf(rawVel.x) && !isnan(rawVel.x) && !isinf(rawVel.y) && !isnan(rawVel.y);
     vec2 scaledVel = velFinite ? (rawVel * cam.u_VelocityScale) : vec2(0.0);

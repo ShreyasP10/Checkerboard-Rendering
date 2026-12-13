@@ -304,6 +304,10 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                 parsed.velocityScaleY = parseClampedFloat(key, val, parsed.velocityScaleY, -4.0f, 4.0f);
             } else if (key == "EnableCameraMotionFallback") {
                 parsed.enableCameraMotionFallback = ParseBool(val, parsed.enableCameraMotionFallback);
+            } else if (key == "InterceptFsr2") {
+                parsed.interceptFsr2 = ParseBool(val, parsed.interceptFsr2);
+            } else if (key == "SkipStage2Guide") {
+                parsed.skipStage2Guide = ParseBool(val, parsed.skipStage2Guide);
             } else if (key == "JitterPattern") {
                 if (ToUpper(val) == "HALTON") {
                     warnings.emplace_back("JitterPattern=Halton is not implemented yet; using Checkerboard.");
@@ -398,7 +402,8 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
          << (snapshot.preferredApi == GraphicsApi::Vulkan ? "Vulkan"
            : snapshot.preferredApi == GraphicsApi::D3D12 ? "D3D12" : "Auto") << "\n";
     file << "MsaaSamples = " << snapshot.msaaSamples << "\n";
-    file << "MipLodBias = " << snapshot.mipLodBias << "\n\n";
+    file << "MipLodBias = " << snapshot.mipLodBias << "\n";
+    file << "InterceptFsr2 = " << (snapshot.interceptFsr2 ? "true" : "false") << "\n\n";
 
     file << "[Reconstruction]\n";
     file << "DepthTolerance = " << snapshot.depthTolerance << "\n";
@@ -414,7 +419,8 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
     file << "SharpeningStrength = " << snapshot.sharpeningStrength << "\n";
     file << "VelocityScaleX = " << snapshot.velocityScaleX << "\n";
     file << "VelocityScaleY = " << snapshot.velocityScaleY << "\n";
-    file << "EnableCameraMotionFallback = " << (snapshot.enableCameraMotionFallback ? "true" : "false") << "\n\n";
+    file << "EnableCameraMotionFallback = " << (snapshot.enableCameraMotionFallback ? "true" : "false") << "\n";
+    file << "SkipStage2Guide = " << (snapshot.skipStage2Guide ? "true" : "false") << "\n\n";
 
     file << "[Jitter]\n";
     // Halton is reserved/not implemented: always persist Checkerboard so a

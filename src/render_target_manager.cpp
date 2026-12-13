@@ -592,7 +592,7 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
         return false;
     }
     if (!createTexture(dims.quarterWidth, dims.quarterHeight, kVkFormatR16G16Sfloat,
-                       colorUsage, kVkImageAspectColorBit, m_vkResources.velocity)) {
+                       colorUsage, kVkImageAspectColorBit, m_vkResources.velocity, quarterSampleBit)) {
         CBR_LOG_ERROR("Failed to allocate device-local Velocity buffer (R16G16_SFLOAT)");
         DestroyVulkanResources();
         return false;

@@ -82,6 +82,10 @@ struct CBRConfig {
     float           velocityScaleY{ 1.0f };
     // Camera-only depth unprojection fallback when sampled velocity is zeroed/unbound.
     bool            enableCameraMotionFallback{ false };
+    // Pre-tonemap FSR 2 interception mode (1x temporal upscaling when in-game FSR 2 is enabled).
+    bool            interceptFsr2{ true };
+    // Bypass swapchainGuide downsample/blend in Stage 2 (faster, avoids 540p guide blur).
+    bool            skipStage2Guide{ false };
 
     // Jitter
     JitterPattern jitterPattern{ JitterPattern::Checkerboard };

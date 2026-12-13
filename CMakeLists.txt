@@ -44,6 +44,7 @@ set(CBR_HEADERS
     ${CBR_INCLUDE_DIR}/cbr/crash_handler.h
     ${CBR_INCLUDE_DIR}/cbr/depth_convention.h
     ${CBR_INCLUDE_DIR}/cbr/hooks.h
+    ${CBR_INCLUDE_DIR}/cbr/hooks_fsr2.h
     ${CBR_INCLUDE_DIR}/cbr/jitter_manager.h
     ${CBR_INCLUDE_DIR}/cbr/limits.h
     ${CBR_INCLUDE_DIR}/cbr/logger.h
@@ -60,6 +61,7 @@ set(CBR_SOURCES
     ${CBR_SOURCE_DIR}/config.cpp
     ${CBR_SOURCE_DIR}/crash_handler.cpp
     ${CBR_SOURCE_DIR}/hooks.cpp
+    ${CBR_SOURCE_DIR}/hooks_fsr2.cpp
     ${CBR_SOURCE_DIR}/hooks_vulkan.cpp
     ${CBR_SOURCE_DIR}/hooks_dx12.cpp
     ${CBR_SOURCE_DIR}/jitter_manager.cpp

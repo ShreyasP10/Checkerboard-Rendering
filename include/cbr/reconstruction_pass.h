@@ -89,7 +89,16 @@ public:
                                             uint32_t gameDepthBarrierAspect = 0u,
                                             uint32_t gameColorFormat = 0u,
                                             uint32_t gameDepthFormat = 0u,
-                                            bool allowZeroCopy = false);
+                                            bool allowZeroCopy = false,
+                                            uint32_t gameVelocityFormat = 0u,
+                                            bool allowZeroCopyVelocity = false);
+    bool ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, uint32_t frameIndex,
+                                       void* colorImage, uint32_t colorFormat, uint32_t colorLayout,
+                                       uint32_t renderWidth, uint32_t renderHeight,
+                                       void* depthImage, uint32_t depthFormat, uint32_t depthLayout,
+                                       void* velocityImage, uint32_t velocityFormat, uint32_t velocityLayout,
+                                       void* outputImage, uint32_t outputFormat, uint32_t outputLayout,
+                                       uint32_t outputWidth, uint32_t outputHeight);
     bool DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
 
     // Updates descriptor set with active Vulkan image views and samplers
@@ -212,9 +221,11 @@ private:
     void* GetOrCreateCachedVulkanImageView(void* image, uint32_t format, uint32_t aspectMask);
     void  ClearCachedVulkanImageViews();
     bool  BindStage1QuarterViewsForSlot(uint32_t readIdx, uint32_t uboSlot,
-                                        void* quarterColorView, void* quarterDepthView);
+                                        void* quarterColorView, void* quarterDepthView,
+                                        void* velocityView = nullptr);
     bool  DispatchVulkanInternal(void* vkCommandBuffer, uint32_t frameIndex, bool suppressRcas,
-                                 void* overrideQuarterColorView, void* overrideQuarterDepthView);
+                                 void* overrideQuarterColorView, void* overrideQuarterDepthView,
+                                 void* overrideVelocityView = nullptr);
     void RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint32_t frameIndex,
                                     uint32_t groupCountX, uint32_t groupCountY,
                                     uint32_t stageIndex = 0u);
@@ -235,6 +246,8 @@ private:
 
     void* m_device{ nullptr };
     void* m_pipeline{ nullptr };
+    void* m_pipeline1x{ nullptr };
+    bool  m_ownsPipeline1x{ false };
     void* m_presentPipeline{ nullptr };
     bool  m_ownsPresentPipeline{ false };
     void* m_pipelineLayout{ nullptr };
@@ -244,6 +257,7 @@ private:
     void* m_presentDescriptorSets[2][kMaxInFlightFrames]{};
     void* m_boundStage1QuarterColorView[2][kMaxInFlightFrames]{};
     void* m_boundStage1QuarterDepthView[2][kMaxInFlightFrames]{};
+    void* m_boundStage1VelocityView[2][kMaxInFlightFrames]{};
 
     struct CachedZeroCopyImageView {
         void*    image{ nullptr };

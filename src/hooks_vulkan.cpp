@@ -1,4 +1,5 @@
 #include "cbr/hooks.h"
+#include "cbr/hooks_fsr2.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -1612,6 +1613,7 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
     MinimalVkPhysicalDeviceFeatures2 modFeatures2{};
     MinimalVkPhysDevFloat16Int8Create modF16Features{};
     bool useModifiedDevInfo = false;
+    std::vector<const char*> modDeviceExtensions;
 
     if (pCreateInfo) {
         uint32_t devSType = 0;
@@ -1720,7 +1722,49 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
                     sampleRateShadingEnabled = true;
                 }
             }
+            constexpr uint32_t kVkApiVersion11 = (1u << 22) | (1u << 12);
             constexpr uint32_t kVkApiVersion12 = (1u << 22) | (2u << 12);
+            if (!hasF16Int8Node && !hasVk12FeaturesNode && float16Supported &&
+                physApiVersion >= kVkApiVersion11 && physApiVersion < kVkApiVersion12 && !extFloat16Int8Found &&
+                physicalDevice) {
+                using PFN_vkEnumDevExts = int (*)(void*, const char*, uint32_t*, void*);
+                PFN_vkEnumDevExts pfnEnumDevExts = nullptr;
+#if defined(_WIN32)
+                if (HMODULE mod = GetModuleHandleA("vulkan-1.dll")) {
+                    pfnEnumDevExts = reinterpret_cast<PFN_vkEnumDevExts>(
+                        reinterpret_cast<void*>(GetProcAddress(mod, "vkEnumerateDeviceExtensionProperties")));
+                }
+#endif
+                if (!pfnEnumDevExts && g_Original_vkGetInstanceProcAddr) {
+                    pfnEnumDevExts = reinterpret_cast<PFN_vkEnumDevExts>(
+                        g_Original_vkGetInstanceProcAddr(nullptr, "vkEnumerateDeviceExtensionProperties"));
+                }
+                if (pfnEnumDevExts) {
+                    uint32_t devExtCount = 0u;
+                    if (pfnEnumDevExts(physicalDevice, nullptr, &devExtCount, nullptr) == 0 &&
+                        devExtCount > 0u && devExtCount <= 4096u) {
+                        struct MinimalVkExtProps { char extensionName[256]; uint32_t specVersion; };
+                        std::vector<MinimalVkExtProps> devExts(devExtCount);
+                        if (pfnEnumDevExts(physicalDevice, nullptr, &devExtCount, devExts.data()) == 0) {
+                            for (const auto& ext : devExts) {
+                                if (std::strncmp(ext.extensionName, "VK_KHR_shader_float16_int8", 256) == 0) {
+                                    if (modDevInfo.enabledExtensionCount > 0u && modDevInfo.ppEnabledExtensionNames) {
+                                        modDeviceExtensions.assign(
+                                            modDevInfo.ppEnabledExtensionNames,
+                                            modDevInfo.ppEnabledExtensionNames + modDevInfo.enabledExtensionCount);
+                                    }
+                                    modDeviceExtensions.push_back("VK_KHR_shader_float16_int8");
+                                    modDevInfo.enabledExtensionCount = static_cast<uint32_t>(modDeviceExtensions.size());
+                                    modDevInfo.ppEnabledExtensionNames = modDeviceExtensions.data();
+                                    extFloat16Int8Found = true;
+                                    useModifiedDevInfo = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (!hasF16Int8Node && !hasVk12FeaturesNode && float16Supported &&
                 (physApiVersion >= kVkApiVersion12 || extFloat16Int8Found)) {
                 modF16Features.sType = kVkStructureTypeShaderFloat16Int8Features;
@@ -1756,6 +1800,7 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
                      *pDevice, physicalDevice, sampleRateShadingEnabled ? 1 : 0,
                      float16Enabled ? 1 : 0, float16Supported ? 1 : 0,
                      extSampleLocationsFound ? 1 : 0, reqStrat, effStrat);
+        InstallFsr2Hooks();
         if (devCfg.samplingStrategy == SamplingStrategy::StrategyB && !extSampleLocationsFound) {
             CBR_LOG_WARN("SamplingStrategy = StrategyB requested, but VK_EXT_sample_locations is absent on device (extSampleLocations=0). Effective strategy: StrategyA (viewport shift).");
         }
@@ -2796,7 +2841,10 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
             return;
         }
 
-        const bool hasGuide = ((swpUsage & 0x00000001u /* TRANSFER_SRC_BIT */) != 0u) && (res.swapchainGuide.image != nullptr);
+        const auto cfg = ConfigManager::Get().GetConfig();
+        const bool hasGuide = !cfg.skipStage2Guide &&
+                              ((swpUsage & 0x00000001u /* TRANSFER_SRC_BIT */) != 0u) &&
+                              (res.swapchainGuide.image != nullptr);
         const uint32_t swpFmt = g_swapchainFormat.load(std::memory_order_acquire);
         const bool encodeSrgb = !IsSrgbSwapchainFormat(swpFmt);
 
@@ -2812,14 +2860,18 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
             uint32_t velSamples = 0u;
             bool velResolve = false;
             bool velBlit = false;
+            bool zeroCopyVelEligible = false;
+            constexpr uint32_t kVkImageUsageSampledBit = 0x00000004u;
             if (velImg) {
                 const auto velMeta = LookupImageMetadata(velImg);
                 velFmt = velMeta.format;
                 velSamples = velMeta.samples;
-                if (rtm.CanCopyToVelocity(velMeta)) {
+                if (velSamples == dims.msaaSamples &&
+                    (velMeta.usage & kVkImageUsageSampledBit) != 0u &&
+                    velFmt != 0u && velLay != 0u) {
+                    zeroCopyVelEligible = true;
+                } else if (rtm.CanCopyToVelocity(velMeta) && velSamples == dims.msaaSamples) {
                     velBlit = (velMeta.format != 0u && velMeta.format != 83u);
-                } else if (rtm.CanResolveToVelocity(velMeta)) {
-                    velResolve = true;
                 } else {
                     velImg = nullptr;
                 }
@@ -2828,7 +2880,6 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                 return;
             }
             const uint32_t gameDepthBarrierAspect = RenderTargetManager::GetBarrierDepthAspect(depthMeta.format, snap.depthAspect);
-            constexpr uint32_t kVkImageUsageSampledBit = 0x00000004u;
             const uint32_t zcColorFmt = colorMeta.format != 0u ? colorMeta.format : snap.colorFormat;
             const uint32_t zcDepthFmt = depthMeta.format != 0u ? depthMeta.format : snap.depthFormat;
             const bool zeroCopyEligible =
@@ -2852,7 +2903,9 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                     gameDepthBarrierAspect,
                     zcColorFmt,
                     zcDepthFmt,
-                    zeroCopyEligible)) {
+                    zeroCopyEligible,
+                    velFmt,
+                    zeroCopyVelEligible)) {
                 return;
             }
             CBREngine::Get().SetLastStageDurationsMs(
@@ -4156,11 +4209,25 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
                             }
                         }
                         bool mrtColors = false;
+                        bool allColorBlended = false;
                         if (modInfos[i].pColorBlendState != nullptr) {
                             MinimalVkPipelineColorBlendStateCreateInfo cb{};
                             std::memcpy(&cb, modInfos[i].pColorBlendState, sizeof(cb));
                             if (cb.sType == kVkStructureTypePipelineColorBlendStateCreateInfo && cb.attachmentCount >= 2u) {
                                 mrtColors = true;
+                            }
+                            if (cb.sType == kVkStructureTypePipelineColorBlendStateCreateInfo &&
+                                cb.attachmentCount > 0u && cb.attachmentCount <= 16u && cb.pAttachments != nullptr) {
+                                allColorBlended = true;
+                                const auto* attBytes = static_cast<const uint8_t*>(cb.pAttachments);
+                                for (uint32_t a = 0u; a < cb.attachmentCount; ++a) {
+                                    uint32_t blendEnable = 0u;
+                                    std::memcpy(&blendEnable, attBytes + a * 32u, sizeof(blendEnable));
+                                    if (blendEnable == 0u) {
+                                        allColorBlended = false;
+                                        break;
+                                    }
+                                }
                             }
                         }
                         bool rpHdr2x = false;
@@ -4177,10 +4244,11 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
                             }
                         }
                         const bool alphaToCoverage = (modMs[i].alphaToCoverageEnable != 0u);
+                        const bool needsHdr2xSampleShading = rpHdr2x && !allColorBlended;
                         const bool hasInspectableState = (modInfos[i].pDepthStencilState != nullptr) ||
                                                          (modInfos[i].pColorBlendState != nullptr) ||
                                                          (modInfos[i].renderPass != nullptr);
-                        if (hasInspectableState && !depthWrites && !mrtColors && !alphaToCoverage && !rpHdr2x) {
+                        if (hasInspectableState && !depthWrites && !mrtColors && !alphaToCoverage && !needsHdr2xSampleShading) {
                             isGeometryPipeline = false;
                             ++scopedOutBatch;
                             g_pso2xExcludedCount.fetch_add(1u, std::memory_order_relaxed);
