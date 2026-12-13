@@ -82,7 +82,8 @@ public:
                                             void* swapchainImage, uint32_t swapchainInitialLayout,
                                             bool hasGuide, bool encodeSrgb,
                                             bool velocityNeedsResolve = false,
-                                            bool velocityNeedsBlit = false);
+                                            bool velocityNeedsBlit = false,
+                                            uint32_t gameDepthBarrierAspect = 0u);
     bool DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
 
     // Updates descriptor set with active Vulkan image views and samplers
@@ -140,7 +141,9 @@ public:
                                 uint32_t dstOldLayout = 5 /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */,
                                 uint32_t srcFinalLayout = 2 /* VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL */,
                                 uint32_t dstFinalLayout = 5 /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */,
-                                uint32_t dstAspectMask = 0 /* 0 => match aspectMask */);
+                                uint32_t dstAspectMask = 0 /* 0 => match aspectMask */,
+                                uint32_t srcBarrierAspectMask = 0 /* 0 => match aspectMask */,
+                                uint32_t dstBarrierAspectMask = 0 /* 0 => match effectiveDstAspect */);
 
     // Helper function to resolve an MSAA color image into a 1x destination image (e.g. 2x/4x MSAA velocity -> 1x R16G16_SFLOAT)
     static void ResolveImageRegion(void* vkCommandBuffer, void* srcImage, void* dstImage,
@@ -152,7 +155,9 @@ public:
                                    uint32_t dstOldLayout = 5 /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */,
                                    uint32_t srcFinalLayout = 2 /* VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL */,
                                    uint32_t dstFinalLayout = 5 /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */,
-                                   uint32_t dstAspectMask = 0 /* 0 => match aspectMask */);
+                                   uint32_t dstAspectMask = 0 /* 0 => match aspectMask */,
+                                   uint32_t srcBarrierAspectMask = 0 /* 0 => match aspectMask */,
+                                   uint32_t dstBarrierAspectMask = 0 /* 0 => match effectiveDstAspect */);
 
     void EnsureInitialLayoutsTransitioned(void* vkCommandBuffer);
     void ResetLayoutTransitions() { m_initialLayoutsTransitioned.store(false, std::memory_order_release); }
@@ -169,7 +174,7 @@ public:
     bool SetCameraMatrices(const float* currViewProj4x4, const float* prevViewProj4x4 = nullptr);
     void ClearCameraMatrices();
     static bool InvertMatrix4x4(const float* m, float* outInv);
-    CBRCameraUniforms BuildCameraUniforms() const;
+    CBRCameraUniforms BuildCameraUniforms(bool consumeHistoryReset = true) const;
 
     bool IsInitialized() const { return m_initialized.load(); }
     [[nodiscard]] float GetLastDispatchDurationMs() const { return m_lastDispatchDurationMs.load(std::memory_order_acquire); }
@@ -180,7 +185,7 @@ public:
     void* GetDescriptorPool() const { return m_descriptorPool; }
     void* GetDescriptorSet(uint32_t index = 0) const {
         assert(index < 2u);
-        return m_descriptorSets[index < 2u ? index : 0u];
+        return m_descriptorSets[index < 2u ? index : 0u][0];
     }
     void* GetDX12RootSignature() const { return m_d3d12RootSignature; }
     void* GetDX12PipelineState() const { return m_d3d12PipelineState; }
@@ -208,6 +213,9 @@ private:
     std::atomic<bool>     m_forceStrategyA{ false };
     std::filesystem::path m_shaderDir;
 
+    static constexpr uint32_t kMaxInFlightFrames = 4u;
+    static constexpr size_t   kUboSlotStride = 256u;
+
     void* m_device{ nullptr };
     void* m_pipeline{ nullptr };
     void* m_presentPipeline{ nullptr };
@@ -215,8 +223,8 @@ private:
     void* m_pipelineLayout{ nullptr };
     void* m_descriptorSetLayout{ nullptr };
     void* m_descriptorPool{ nullptr };
-    void* m_descriptorSets[2]{ nullptr, nullptr };
-    void* m_presentDescriptorSets[2]{ nullptr, nullptr };
+    void* m_descriptorSets[2][kMaxInFlightFrames]{};
+    void* m_presentDescriptorSets[2][kMaxInFlightFrames]{};
 
     // Cached Vulkan device function pointers to avoid GetProcAddress overhead in render hot loop
     using PFN_CmdPipelineBarrier = void (*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, const void*, uint32_t, const void*, uint32_t, const void*);
@@ -272,8 +280,8 @@ private:
 
     // Vulkan & CPU reconstruction duration telemetry (Item M-05)
     void*                     m_vkPhysicalDevice{ nullptr };
-    void*                     m_vkQueryPools[2]{ nullptr, nullptr };
-    bool                      m_vkQueryRecorded[2][2]{ { false, false }, { false, false } };
+    void*                     m_vkQueryPools[kMaxInFlightFrames]{};
+    bool                      m_vkQueryRecorded[2][kMaxInFlightFrames]{};
     float                     m_vkTimestampPeriodNs{ 0.0f };
     std::atomic<float>        m_lastDispatchDurationMs{ 0.0f };
     std::atomic<float>        m_lastPresentDurationMs{ 0.0f };

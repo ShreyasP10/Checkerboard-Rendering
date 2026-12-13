@@ -13,7 +13,26 @@ Logger& Logger::Get() {
 }
 
 Logger::~Logger() {
+#if defined(_WIN32)
+    // During DLL_PROCESS_DETACH / static teardown, joining m_workerThread under the OS loader lock
+    // can deadlock if background threads have already been terminated on process exit.
+    if (m_workerThread.joinable()) {
+        m_running.store(false);
+        m_cv.notify_all();
+        m_flushCv.notify_all();
+        m_workerThread.detach();
+        if (m_initialized && m_logFile.is_open()) {
+            m_logFile.flush();
+            m_logFile.close();
+        }
+        m_initialized = false;
+        m_disabled = true;
+    } else {
+        Shutdown();
+    }
+#else
     Shutdown();
+#endif
 }
 
 void Logger::Initialize(const std::filesystem::path& logFilePath) {
@@ -94,10 +113,11 @@ void Logger::SetMinLevel(LogLevel level) {
 void Logger::Flush() {
     if (m_running.load()) {
         std::unique_lock<std::mutex> lock(m_mutex);
+        const uint64_t targetSeq = ++m_flushSeq;
         m_flushRequested.store(true);
         m_cv.notify_one();
-        m_flushCv.wait_for(lock, std::chrono::milliseconds(100), [this]() {
-            return m_queue.empty() && !m_flushRequested.load();
+        m_flushCv.wait_for(lock, std::chrono::milliseconds(100), [this, targetSeq]() {
+            return m_flushCompletedSeq >= targetSeq || !m_running.load();
         });
     } else {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -112,6 +132,7 @@ void Logger::WorkerThread() {
     while (true) {
         std::vector<std::string> batch;
         bool doFlush = false;
+        uint64_t targetFlushSeq = 0;
 
         {
             std::unique_lock<std::mutex> lock(m_mutex);
@@ -120,11 +141,16 @@ void Logger::WorkerThread() {
             });
 
             if (!m_running.load() && m_queue.empty()) {
+                if (m_flushRequested.exchange(false)) {
+                    m_flushCompletedSeq = m_flushSeq;
+                    m_flushCv.notify_all();
+                }
                 break;
             }
 
             batch.swap(m_queue);
             doFlush = m_flushRequested.exchange(false);
+            targetFlushSeq = m_flushSeq;
         }
 
         const auto now = std::chrono::steady_clock::now();
@@ -142,6 +168,10 @@ void Logger::WorkerThread() {
         }
 
         if (doFlush) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (targetFlushSeq > m_flushCompletedSeq) {
+                m_flushCompletedSeq = targetFlushSeq;
+            }
             m_flushCv.notify_all();
         }
     }

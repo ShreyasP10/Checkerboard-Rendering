@@ -33,6 +33,7 @@ typedef void (__stdcall *PFN_D3D12SetPipelineState)(void* commandList, void* pPi
 typedef void (__stdcall *PFN_D3D12SetDescriptorHeaps)(void* commandList, unsigned int numDescriptorHeaps, void* const* ppDescriptorHeaps);
 typedef void (__stdcall *PFN_D3D12SetComputeRootSignature)(void* commandList, void* pRootSignature);
 typedef void (__stdcall *PFN_D3D12SetGraphicsRootSignature)(void* commandList, void* pRootSignature);
+typedef long (__stdcall *PFN_D3D12CommandListReset)(void* commandList, void* pAllocator, void* pInitialState);
 
 PFN_D3D12Present              g_Original_D3D12Present = nullptr;
 PFN_D3D12Present1             g_Original_D3D12Present1 = nullptr;
@@ -47,6 +48,7 @@ PFN_D3D12SetPipelineState    g_Original_D3D12SetPipelineState = nullptr;
 PFN_D3D12SetDescriptorHeaps  g_Original_D3D12SetDescriptorHeaps = nullptr;
 PFN_D3D12SetComputeRootSignature g_Original_D3D12SetComputeRootSignature = nullptr;
 PFN_D3D12SetGraphicsRootSignature g_Original_D3D12SetGraphicsRootSignature = nullptr;
+PFN_D3D12CommandListReset    g_Original_D3D12CommandListReset = nullptr;
 
 std::mutex         g_dx12HookMutex;
 std::mutex         g_dx12InitMutex;
@@ -191,24 +193,6 @@ long __stdcall Hooked_D3D12Present1(void* swapChain, unsigned int syncInterval, 
     return result;
 }
 
-long __stdcall Hooked_D3D12ResizeBuffers(void* swapChain, unsigned int bufferCount, unsigned int width, unsigned int height, unsigned int newFormat, unsigned int swapChainFlags) {
-    if (!g_Original_D3D12ResizeBuffers) {
-        return kHResultFail;
-    }
-
-    CBR_LOG_INFO("DXGI SwapChain ResizeBuffers intercepted (%ux%u).", width, height);
-
-    long result = g_Original_D3D12ResizeBuffers(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
-
-    if (result >= 0) { // S_OK
-        try {
-            CBREngine::Get().OnSwapchainRecreated(width, height);
-        } catch (...) {
-        }
-    }
-    return result;
-}
-
 #if defined(_WIN32)
 struct MinimalDxgiRational {
     unsigned int Numerator;
@@ -240,6 +224,51 @@ struct MinimalDxgiSwapChainDesc {
     unsigned int          Flags;
 };
 
+long __stdcall Hooked_D3D12CommandListReset(void* commandList, void* pAllocator, void* pInitialState) {
+    if (commandList) {
+        ReleaseDX12Slot(commandList);
+    }
+    return g_Original_D3D12CommandListReset
+        ? g_Original_D3D12CommandListReset(commandList, pAllocator, pInitialState)
+        : kHResultFail;
+}
+#endif
+
+long __stdcall Hooked_D3D12ResizeBuffers(void* swapChain, unsigned int bufferCount, unsigned int width, unsigned int height, unsigned int newFormat, unsigned int swapChainFlags) {
+    if (!g_Original_D3D12ResizeBuffers) {
+        return kHResultFail;
+    }
+
+    CBR_LOG_INFO("DXGI SwapChain ResizeBuffers intercepted (%ux%u).", width, height);
+    if (kDx12AttachmentCaptureReady) {
+        RenderTargetManager::Get().DestroyDX12Resources();
+    }
+
+    long result = g_Original_D3D12ResizeBuffers(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
+
+    if (result >= 0) { // S_OK
+        try {
+            unsigned int resolvedW = width;
+            unsigned int resolvedH = height;
+#if defined(_WIN32)
+            if ((resolvedW == 0u || resolvedH == 0u) && swapChain) {
+                MinimalDxgiSwapChainDesc desc{};
+                typedef long (__stdcall *PFN_GetDesc)(void*, MinimalDxgiSwapChainDesc*);
+                void** scVmt = *reinterpret_cast<void***>(swapChain);
+                if (scVmt && scVmt[12] && reinterpret_cast<PFN_GetDesc>(scVmt[12])(swapChain, &desc) >= 0) {
+                    if (desc.BufferDesc.Width > 0u) resolvedW = desc.BufferDesc.Width;
+                    if (desc.BufferDesc.Height > 0u) resolvedH = desc.BufferDesc.Height;
+                }
+            }
+#endif
+            CBREngine::Get().OnSwapchainRecreated(resolvedW, resolvedH);
+        } catch (...) {
+        }
+    }
+    return result;
+}
+
+#if defined(_WIN32)
 struct MinimalD3D12CommandQueueDesc {
     unsigned int Type;
     int          Priority;
@@ -329,23 +358,26 @@ inline ULONG ReleaseCom(void* obj) {
 void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int numCommandLists, void* const* ppCommandLists) {
     if (commandQueue && CBREngine::Get().IsEnabled()) {
         try {
-            // Capture the live ID3D12Device from the game's command queue on first execution (Item H-02 / H-03)
-            if (!g_liveD3D12Device.load(std::memory_order_acquire) || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
-                std::lock_guard<std::mutex> initLock(g_dx12InitMutex);
+            // Skip DX12 CBR VRAM allocation & pipeline creation while attachment capture is fail-open gated (P1)
+            if (kDx12AttachmentCaptureReady) {
+                // Capture the live ID3D12Device from the game's command queue on first execution (Item H-02 / H-03)
                 if (!g_liveD3D12Device.load(std::memory_order_acquire) || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
-                    static const GUID kIID_ID3D12Device =
-                        { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
-                    void* liveDev = nullptr;
-                    typedef HRESULT (__stdcall *PFN_GetDevice)(void*, const GUID*, void**);
-                    if (SUCCEEDED(CallVmt<PFN_GetDevice>(commandQueue, D3D12Vmt::CommandQueue::GetDevice, &kIID_ID3D12Device, &liveDev)) && liveDev) {
-                        void* prevDev = g_liveD3D12Device.load(std::memory_order_acquire);
-                        if (prevDev != liveDev || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
-                            g_liveD3D12Device.store(liveDev, std::memory_order_release);
-                            if (RenderTargetManager::Get().CreateDX12Resources(liveDev)) {
-                                ReconstructionPass::Get().InitializeDX12(liveDev);
+                    std::lock_guard<std::mutex> initLock(g_dx12InitMutex);
+                    if (!g_liveD3D12Device.load(std::memory_order_acquire) || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
+                        static const GUID kIID_ID3D12Device =
+                            { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
+                        void* liveDev = nullptr;
+                        typedef HRESULT (__stdcall *PFN_GetDevice)(void*, const GUID*, void**);
+                        if (SUCCEEDED(CallVmt<PFN_GetDevice>(commandQueue, D3D12Vmt::CommandQueue::GetDevice, &kIID_ID3D12Device, &liveDev)) && liveDev) {
+                            void* prevDev = g_liveD3D12Device.load(std::memory_order_acquire);
+                            if (prevDev != liveDev || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
+                                g_liveD3D12Device.store(liveDev, std::memory_order_release);
+                                if (RenderTargetManager::Get().CreateDX12Resources(liveDev)) {
+                                    ReconstructionPass::Get().InitializeDX12(liveDev);
+                                }
                             }
+                            ReleaseCom(liveDev);
                         }
-                        ReleaseCom(liveDev);
                     }
                 }
             }
@@ -376,6 +408,7 @@ void __stdcall Hooked_D3D12RSSetViewports(void* commandList, unsigned int numVie
     std::memcpy(&firstVp, pViewports, sizeof(firstVp));
     const auto dims = RenderTargetManager::Get().GetDimensions();
     if (numViewports == 1 &&
+        firstVp.Width > 0.0f && firstVp.Height > 0.0f &&
         !CBREngine::Get().HasDispatchedThisFrame() &&
         RenderTargetManager::Get().IsTargetInterceptCandidate(
             static_cast<uint32_t>(firstVp.Width),
@@ -708,6 +741,7 @@ bool HookManager::InstallDX12Hooks() {
     if (cmdList) {
         void** listVmt = *reinterpret_cast<void***>(cmdList);
         if (listVmt) {
+            installVmtHook(listVmt[D3D12Vmt::CommandList::Reset],                         reinterpret_cast<LPVOID>(&Hooked_D3D12CommandListReset),         reinterpret_cast<LPVOID*>(&g_Original_D3D12CommandListReset),         "ID3D12GraphicsCommandList::Reset[10]");
             installVmtHook(listVmt[D3D12Vmt::CommandList::DrawInstanced],                reinterpret_cast<LPVOID>(&Hooked_D3D12DrawInstanced),                reinterpret_cast<LPVOID*>(&g_Original_D3D12DrawInstanced),                "ID3D12GraphicsCommandList::DrawInstanced[12]");
             installVmtHook(listVmt[D3D12Vmt::CommandList::DrawIndexedInstanced],         reinterpret_cast<LPVOID>(&Hooked_D3D12DrawIndexedInstanced),         reinterpret_cast<LPVOID*>(&g_Original_D3D12DrawIndexedInstanced),         "ID3D12GraphicsCommandList::DrawIndexedInstanced[13]");
             installVmtHook(listVmt[D3D12Vmt::CommandList::RSSetViewports],               reinterpret_cast<LPVOID>(&Hooked_D3D12RSSetViewports),               reinterpret_cast<LPVOID*>(&g_Original_D3D12RSSetViewports),               "ID3D12GraphicsCommandList::RSSetViewports[21]");
@@ -739,6 +773,11 @@ bool HookManager::InstallDX12Hooks() {
 
     if (hooked) {
         m_dx12Hooked.store(true);
+        const bool wantStrategyB = (ConfigManager::Get().GetConfig().samplingStrategy == SamplingStrategy::StrategyB);
+        ReconstructionPass::Get().SetForceStrategyA(wantStrategyB);
+        if (wantStrategyB) {
+            CBR_LOG_WARN("D3D12 does not expose VK_EXT_sample_locations; Strategy B falling back to Strategy A viewport shift.");
+        }
         if (!kDx12AttachmentCaptureReady) {
             CBR_LOG_WARN("D3D12 interception installed, but attachment capture/blit-back is not yet implemented "
                          "(kDx12AttachmentCaptureReady = false). No reconstruction will occur on D3D12.");
@@ -781,6 +820,7 @@ void HookManager::UninstallDX12Hooks() {
         g_Original_D3D12SetDescriptorHeaps = nullptr;
         g_Original_D3D12SetComputeRootSignature = nullptr;
         g_Original_D3D12SetGraphicsRootSignature = nullptr;
+        g_Original_D3D12CommandListReset = nullptr;
     }
 }
 

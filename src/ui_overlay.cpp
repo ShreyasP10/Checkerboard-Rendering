@@ -44,7 +44,7 @@ void DefaultTelemetryHudCallback(const OverlayMetrics& metrics) {
         s_lastOutputFrame.store(metrics.currentFrame, std::memory_order_relaxed);
         const double frameMs = s_smoothedFrameMs.load(std::memory_order_relaxed);
         const double fps = (frameMs > 0.01) ? (1000.0 / frameMs) : 0.0;
-        const std::string text = UIOverlay::Get().GetFormattedTelemetry();
+        const std::string text = UIOverlay::Get().FormatTelemetry(metrics);
 #if defined(_WIN32)
         char perfLine[192];
         std::snprintf(perfLine, sizeof(perfLine),
@@ -74,13 +74,15 @@ UIOverlay& UIOverlay::Get() {
 }
 
 void UIOverlay::Initialize() {
-    m_initialized.store(true, std::memory_order_release);
     const bool show = ConfigManager::Get().GetConfig().showOverlay;
     m_visible.store(show, std::memory_order_release);
     m_lastHotkeyDown.store(false, std::memory_order_relaxed);
+    m_lastInsertHotkeyDown.store(false, std::memory_order_relaxed);
+    m_lastDebugHotkeyDown.store(false, std::memory_order_relaxed);
     if (m_hudCallback.load(std::memory_order_acquire) == nullptr) {
         RegisterHudRenderCallback(&DefaultTelemetryHudCallback);
     }
+    m_initialized.store(true, std::memory_order_release);
     CBR_LOG_INFO("UIOverlay initialized (Visible: %s)", show ? "true" : "false");
 }
 
@@ -108,32 +110,39 @@ void UIOverlay::CheckHotkeys() {
     // toggling while the user types in another app and to reduce AV/anti-cheat
     // heuristics around global GetAsyncKeyState polling.
     HWND fg = GetForegroundWindow();
-    if (fg) {
-        DWORD fgPid = 0;
-        GetWindowThreadProcessId(fg, &fgPid);
-        if (fgPid != GetCurrentProcessId()) return;
-    }
-    // Non-intrusive async key state polling for F11 and Insert
+    if (!fg) return;
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    if (fgPid != GetCurrentProcessId()) return;
+
+    // Non-intrusive async key state polling for F11 and Insert (independent edge trackers)
     const bool f11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
     const bool insertDown = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
-    const bool isDown = f11Down || insertDown;
 
-    const bool wasDown = m_lastHotkeyDown.load(std::memory_order_relaxed);
-    if (isDown && !wasDown) {
+    const bool wasF11Down = m_lastHotkeyDown.load(std::memory_order_relaxed);
+    const bool wasInsertDown = m_lastInsertHotkeyDown.load(std::memory_order_relaxed);
+    if ((f11Down && !wasF11Down) || (insertDown && !wasInsertDown)) {
         ToggleVisibility();
         CBR_LOG_INFO("UIOverlay hotkey pressed. Visibility is now %s", IsVisible() ? "ON" : "OFF");
     }
-    m_lastHotkeyDown.store(isDown, std::memory_order_relaxed);
+    m_lastHotkeyDown.store(f11Down, std::memory_order_relaxed);
+    m_lastInsertHotkeyDown.store(insertDown, std::memory_order_relaxed);
 
-    // Cycle DebugView (0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 0) on F9 keypress
+    // Cycle DebugView (0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 0) on F9 keypress
     const bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
     const bool wasF9Down = m_lastDebugHotkeyDown.load(std::memory_order_relaxed);
     if (f9Down && !wasF9Down) {
-        const uint32_t nextMode = (ConfigManager::Get().GetConfig().debugView + 1u) % 7u;
-        SetDebugView(static_cast<DebugViewMode>(nextMode));
-        static constexpr const char* kModeNames[7] = {
+        uint32_t nextMode = 0u;
+        ConfigManager::Get().Modify([&nextMode](CBRConfig& c) {
+            nextMode = (c.debugView + 1u) % 8u;
+            c.debugView = nextMode;
+        });
+        if (nextMode == 0u) {
+            RenderTargetManager::Get().ResetHistory();
+        }
+        static constexpr const char* kModeNames[8] = {
             "Normal", "CheckerboardMask", "DisocclusionHeatmap",
-            "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr"
+            "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr", "SampleDiff"
         };
         CBR_LOG_INFO("DebugView hotkey (F9) pressed -> %u (%s)", nextMode, kModeNames[nextMode]);
     }
@@ -195,6 +204,9 @@ void UIOverlay::SetDebugView(DebugViewMode mode) {
     ConfigManager::Get().Modify([mode](CBRConfig& c) {
         c.debugView = static_cast<uint32_t>(mode);
     });
+    if (mode == DebugViewMode::Normal) {
+        RenderTargetManager::Get().ResetHistory();
+    }
 }
 
 void UIOverlay::SetColorSpace(ColorSpace colorSpace) {
@@ -229,16 +241,17 @@ void UIOverlay::RegisterHudRenderCallback(HudRenderCallback callback) {
     m_hudCallback.store(callback, std::memory_order_release);
 }
 
-std::string UIOverlay::GetFormattedTelemetry() const {
-    const auto m = GetCurrentMetrics();
-    const auto& config = ConfigManager::Get().GetConfig();
+std::string UIOverlay::FormatTelemetry(const OverlayMetrics& m) const {
+    const auto config = ConfigManager::Get().GetConfig();
     const uint32_t msaa = RenderTargetManager::Get().GetDimensions().msaaSamples;
-    const char* activeLabel = (msaa == 1u) ? "ACTIVE (1x Spatial EASU+RCAS; No CBR)" : "ACTIVE (Checkerboard 2x MSAA)";
-    static constexpr const char* kModeNames[7] = {
+    const char* activeLabel = !m.isHooked
+        ? "STANDBY (Awaiting graphics hook)"
+        : ((msaa == 1u) ? "ACTIVE (1x Spatial EASU+RCAS; No CBR)" : "ACTIVE (Checkerboard 2x MSAA)");
+    static constexpr const char* kModeNames[8] = {
         "Normal", "CheckerboardMask", "DisocclusionHeatmap",
-        "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr"
+        "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr", "SampleDiff"
     };
-    const char* modeName = (m.debugView < 7u) ? kModeNames[m.debugView] : "Unknown";
+    const char* modeName = (m.debugView < 8u) ? kModeNames[m.debugView] : "Unknown";
     char buf[640];
     std::snprintf(buf, sizeof(buf),
                   "=== RDR2 CBR Telemetry Overlay ===\n"
@@ -267,6 +280,10 @@ std::string UIOverlay::GetFormattedTelemetry() const {
                   config.mipLodBias,
                   (config.colorSpace == ColorSpace::RGB) ? "RGB" : ((config.colorSpace == ColorSpace::ICtCp) ? "ICtCp" : "YCoCg"));
     return std::string(buf);
+}
+
+std::string UIOverlay::GetFormattedTelemetry() const {
+    return FormatTelemetry(GetCurrentMetrics());
 }
 
 void UIOverlay::Render() {

@@ -199,6 +199,125 @@ static void RunVulkanTests() {
     CHECK(CBREngine::HasDisallowedCommandLineArgs(L"\"C:\\Program Files\\RDR2\\RDR2.exe\" -rdo"));
     CHECK(CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe -scOnlineOnly"));
     CHECK(CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe \"-multiplayer\""));
+
+    // Single-dispatch TryClaimFrameDispatch & idle-frame duration reset verification
+    e.OnSwapchainRecreated(3840, 2160);
+    CHECK(!e.HasDispatchedThisFrame());
+    CHECK(e.TryClaimFrameDispatch());
+    CHECK(e.HasDispatchedThisFrame());
+    CHECK(!e.TryClaimFrameDispatch()); // duplicate claim on same frame fails
+    e.SetLastReconstructionDurationMs(2.5f);
+    e.OnPostPresent(&g_b);             // Frame 0 dispatched -> advances to Frame 1
+    CHECK(!e.HasDispatchedThisFrame());
+    CHECK(e.TryClaimFrameDispatch());   // new frame is claimable once again
+    CHECK(!e.TryClaimFrameDispatch());
+    e.OnPostPresent(&g_b);             // advances to Frame 2
+    // Frame 2 had NO dispatch: OnPostPresent must reset stale reconstruction duration to 0.0f
+    e.SetLastReconstructionDurationMs(3.25f);
+    CHECK(e.GetLastReconstructionDurationMs() > 0.0f);
+    e.OnPostPresent(&g_b);
+    CHECK(e.GetLastReconstructionDurationMs() == 0.0f);
+
+    // Returning DebugView back to Normal must flush temporal history (ConsumeForceHistoryReset)
+    (void)rt.ConsumeForceHistoryReset();
+    ui.SetDebugView(DebugViewMode::DisocclusionHeatmap);
+    CHECK(ConfigManager::Get().GetConfig().debugView == 2u);
+    CHECK(!rt.ConsumeForceHistoryReset());
+    ui.SetDebugView(DebugViewMode::Normal);
+    CHECK(ConfigManager::Get().GetConfig().debugView == 0u);
+    CHECK(rt.ConsumeForceHistoryReset());
+    CHECK(!rt.ConsumeForceHistoryReset());
+
+    // OnPrePresent still polls hotkeys while engine is bypassed without invoking full Render()
+    s_customHudRendered = false;
+    ui.SetVisible(true);
+    e.SetEnabled(false);
+    e.OnPrePresent(&g_a, nullptr); // secondary target ignored cleanly
+    CHECK(!s_customHudRendered);
+    e.OnPrePresent(&g_b, nullptr); // main target calls CheckHotkeys() and skips Render() while bypassed
+    CHECK(!s_customHudRendered);
+    e.SetEnabled(true);
+    e.OnPrePresent(&g_b, nullptr); // re-enabled main target runs full Render()
+    CHECK(s_customHudRendered);
+    ui.SetVisible(false);
+
+    // FormatTelemetry must honor passed-in metrics snapshot & differentiate STANDBY vs ACTIVE hook state
+    OverlayMetrics standbyM{};
+    standbyM.cbrEnabled = true;
+    standbyM.isHooked = false;
+    standbyM.lastReconDurationMs = 1.25f;
+    CHECK(ui.FormatTelemetry(standbyM).find("STANDBY") != std::string::npos);
+    OverlayMetrics activeM = standbyM;
+    activeM.isHooked = true;
+    CHECK(ui.FormatTelemetry(activeM).find("ACTIVE (Checkerboard 2x MSAA)") != std::string::npos);
+
+    // Candidate pass arbitration (MarkCandidatePassActive / IsCandidatePassActive / ConsumeCandidatePassActive)
+    int fakeCmdA = 1, fakeCmdB = 2;
+    e.MarkCandidatePassActive(&fakeCmdA);
+    CHECK(!e.IsCandidatePassActive(nullptr));
+    CHECK(!e.IsCandidatePassActive(&fakeCmdB));
+    CHECK(e.IsCandidatePassActive(&fakeCmdA));
+    CHECK(!e.ConsumeCandidatePassActive(&fakeCmdB));
+    CHECK(e.IsCandidatePassActive(&fakeCmdA));
+    CHECK(e.ConsumeCandidatePassActive(&fakeCmdA));
+    CHECK(!e.ConsumeCandidatePassActive(&fakeCmdA));
+    CHECK(e.ConsumeCandidatePassActive(nullptr));
+
+    // Dual-stage GPU timing propagation & idle-frame reset on empty frame
+    e.SetLastStageDurationsMs(3.75f, 2.40f);
+    CHECK(e.GetLastStage1DurationMs() == 3.75f);
+    CHECK(e.GetLastStage2DurationMs() == 2.40f);
+    CHECK(e.GetLastReconstructionDurationMs() > 6.14f && e.GetLastReconstructionDurationMs() < 6.16f);
+    e.OnPostPresent(&g_b); // frame had no TryClaimFrameDispatch -> clears all stage durations
+    CHECK(e.GetLastStage1DurationMs() == 0.0f);
+    CHECK(e.GetLastStage2DurationMs() == 0.0f);
+    CHECK(e.GetLastReconstructionDurationMs() == 0.0f);
+
+    // Interactive HUD boolean/clamped setters + 1x Spatial/BYPASS/DebugView 0..8 FormatTelemetry labels
+    ui.SetColorClamping(false);
+    ui.SetSpatialFallback(false);
+    ui.SetMotionDilation(false);
+    ui.SetHistoryWeight(-5.0f);
+    ui.SetDepthTolerance(0.0f);
+    ui.SetMipLodBias(-99.0f);
+    CHECK(!ConfigManager::Get().GetConfig().enableColorClamping);
+    CHECK(!ConfigManager::Get().GetConfig().enableSpatialFallback);
+    CHECK(!ConfigManager::Get().GetConfig().enableMotionDilation);
+    CHECK(ConfigManager::Get().GetConfig().historyWeight == 0.0f);
+    CHECK(ConfigManager::Get().GetConfig().depthTolerance == 1e-5f);
+    CHECK(ConfigManager::Get().GetConfig().mipLodBias == -4.0f);
+
+    OverlayMetrics bypassM = activeM;
+    bypassM.cbrEnabled = false;
+    CHECK(ui.FormatTelemetry(bypassM).find("BYPASS") != std::string::npos);
+
+    ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 1; });
+    rt.Initialize(3840, 2160);
+    CHECK(ui.FormatTelemetry(activeM).find("ACTIVE (1x Spatial EASU+RCAS; No CBR)") != std::string::npos);
+    static constexpr const char* kExpectedModeLabels[9] = {
+        "0 (Normal)", "1 (CheckerboardMask)", "2 (DisocclusionHeatmap)",
+        "3 (MotionVectors)", "4 (QuarterResRaw)", "5 (SpatialUpscaleBaseline)",
+        "6 (RawStage1Hdr)", "7 (SampleDiff)", "8 (Unknown)"
+    };
+    for (uint32_t mIdx = 0; mIdx < 9u; ++mIdx) {
+        OverlayMetrics modeM = activeM;
+        modeM.debugView = mIdx;
+        CHECK(ui.FormatTelemetry(modeM).find(kExpectedModeLabels[mIdx]) != std::string::npos);
+    }
+
+    // Restore default engine & target config
+    ui.SetColorClamping(true);
+    ui.SetSpatialFallback(true);
+    ui.SetMotionDilation(true);
+    ui.SetHistoryWeight(0.90f);
+    ui.SetDepthTolerance(0.010f);
+    ui.SetMipLodBias(-1.0f);
+    ui.SetCbrEnabled(false);
+    CHECK(!e.IsEnabled());
+    ui.SetCbrEnabled(true);
+    CHECK(e.IsEnabled());
+    ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 2; });
+    rt.Initialize(3840, 2160);
 }
 
 static void RunAutoTests() {

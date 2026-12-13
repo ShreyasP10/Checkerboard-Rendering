@@ -42,6 +42,7 @@ public:
     bool IsInitialized() const { return m_initialized.load(std::memory_order_relaxed); }
 
     OverlayMetrics GetCurrentMetrics() const;
+    std::string    FormatTelemetry(const OverlayMetrics& metrics) const;
     std::string    GetFormattedTelemetry() const;
 
     // Interactive Control HUD API (Category 7, Item 96)
@@ -64,6 +65,7 @@ private:
     std::atomic<bool>              m_visible{ false };
     std::atomic<bool>              m_initialized{ false };
     std::atomic<bool>              m_lastHotkeyDown{ false };
+    std::atomic<bool>              m_lastInsertHotkeyDown{ false };
     std::atomic<bool>              m_lastDebugHotkeyDown{ false };
     std::atomic<HudRenderCallback> m_hudCallback{ nullptr };
 };

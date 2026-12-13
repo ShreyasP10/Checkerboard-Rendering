@@ -89,7 +89,7 @@ static void TestConfigHardening(const fs::path& dir) {
     CHECK(c.depthTolerance == 1.0f);
     CHECK(c.mipLodBias == -1.0f);
     CHECK(c.jitterPattern == JitterPattern::Checkerboard);
-    CHECK(c.debugView == 6);
+    CHECK(c.debugView == 7);
     CHECK(!c.enableMotionDilation);
     CHECK(c.jitterCompensation == -1.0f);
     CHECK(c.jitterDirection == -1);
@@ -130,12 +130,17 @@ static void TestConfigHardening(const fs::path& dir) {
     // Hardened integer parsing (large 64-bit clamp) and quoted comment stripping
     WriteFile(dir / "hardened.ini",
         "[General]\nTargetWidth = 9999999999999999\nPreferredApi = \"Vulkan\" ; inline comment\n"
-        "[Reconstruction]\nSharpeningStrength = 1.75\nEnableCameraMotionFallback = true\n");
+        "[Reconstruction]\nSharpeningStrength = 1.75\nEnableCameraMotionFallback = true\n"
+        "[Debug]\nDebugView = 8\n");
     CHECK(ConfigManager::Get().Load(dir / "hardened.ini"));
     CHECK(ConfigManager::Get().GetConfig().targetWidth == 7680); // clamped to kMaxTargetWidth
     CHECK(ConfigManager::Get().GetConfig().preferredApi == GraphicsApi::Vulkan);
     CHECK(ConfigManager::Get().GetConfig().sharpeningStrength == 1.0f); // clamped to [0.0, 1.0]
     CHECK(ConfigManager::Get().GetConfig().enableCameraMotionFallback);
+    CHECK(ConfigManager::Get().GetConfig().debugView == 7); // clamped to [0, 7]
+    WriteFile(dir / "debug0.ini", "[Debug]\nDebugView = 0\n");
+    CHECK(ConfigManager::Get().Load(dir / "debug0.ini"));
+    CHECK(ConfigManager::Get().GetConfig().debugView == 0);
     ConfigManager::Get().Modify([](CBRConfig& cfg) {
         cfg.sharpeningStrength = 0.0f;
         cfg.enableCameraMotionFallback = false;
@@ -190,15 +195,22 @@ static void TestConfigMissingFileAndRoundTrip(const fs::path& dir) {
     CHECK(after.scopeSampleRateShading == before.scopeSampleRateShading);
     CHECK(after.shiftOnlyGeometryPasses == before.shiftOnlyGeometryPasses);
 
-    // Verify new DebugView = 6 & Strategy A/MSAA pipeline scoping flags parse cleanly
+    // Verify new DebugView = 7 (SampleDiff) & Strategy A/MSAA pipeline scoping flags save/load round-trip cleanly
     const fs::path scopingIni = dir / "scoping.ini";
     WriteFile(scopingIni,
         "[Jitter]\nScopeSampleRateShading = false\nShiftOnlyGeometryPasses = false\n"
-        "[Debug]\nDebugView = 6\n");
+        "[Debug]\nDebugView = 7\n");
     CHECK(ConfigManager::Get().Load(scopingIni));
     CHECK(!ConfigManager::Get().GetConfig().scopeSampleRateShading);
     CHECK(!ConfigManager::Get().GetConfig().shiftOnlyGeometryPasses);
-    CHECK(ConfigManager::Get().GetConfig().debugView == 6);
+    CHECK(ConfigManager::Get().GetConfig().debugView == 7);
+    const fs::path scopingRoundtrip = dir / "scoping_roundtrip.ini";
+    CHECK(ConfigManager::Get().Save(scopingRoundtrip));
+    ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
+    CHECK(ConfigManager::Get().Load(scopingRoundtrip));
+    CHECK(!ConfigManager::Get().GetConfig().scopeSampleRateShading);
+    CHECK(!ConfigManager::Get().GetConfig().shiftOnlyGeometryPasses);
+    CHECK(ConfigManager::Get().GetConfig().debugView == 7);
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
 
     // Verify thread-safe Modify callback executes and commits successfully
@@ -224,6 +236,25 @@ static void TestLoggerBufferingAndLevel(const fs::path& dir) {
     CHECK(text.find("early info 1") != std::string::npos);   // buffered before init
     CHECK(text.find("late warning 2") != std::string::npos);
     CHECK(text.find("filtered info") == std::string::npos);  // below min level
+}
+
+static void TestLoggerFlushAndTruncation(const fs::path& dir) {
+    // Async Flush() must synchronize the background writer before Shutdown(); >1023-char LogFmt emits truncation marker
+    const fs::path flushLog = dir / "flush_trunc.log";
+    Logger::Get().SetMinLevel(LogLevel::Info);
+    Logger::Get().Initialize(flushLog);
+
+    CBR_LOG_INFO("sync flush probe %d", 42);
+    const std::string oversized(1200, 'A');
+    CBR_LOG_INFO("%s", oversized.c_str());
+    CBR_LOG_FLUSH();
+
+    const std::string synced = ReadFile(flushLog);
+    CHECK(synced.find("sync flush probe 42") != std::string::npos);
+    CHECK(synced.find("...<truncated>") != std::string::npos);
+
+    Logger::Get().Shutdown();
+    Logger::Get().SetMinLevel(LogLevel::Info);
 }
 
 static void TestJitter() {
@@ -315,7 +346,37 @@ static void TestJitter() {
             CHECK(std::fabs(j.GetQuarterViewportShiftX(frame) - cbr::GetQuarterViewportShiftX(frame, dir)) < 1e-6f);
         }
     }
-    ConfigManager::Get().Modify([](CBRConfig& c) { c.jitterDirection = 1; });
+    // Strategy B fallback: IsForcingStrategyA() must reactivate Strategy A jitter & shift
+    ConfigManager::Get().Modify([](CBRConfig& c) {
+        c.jitterDirection = 1;
+        c.samplingStrategy = SamplingStrategy::StrategyB;
+    });
+    ReconstructionPass::Get().SetForceStrategyA(false);
+    j.Update(1);
+    CHECK(std::fabs(j.GetCurrentJitter().x) < 1e-7f);
+    ReconstructionPass::Get().SetForceStrategyA(true);
+    j.Update(1);
+    CHECK(std::fabs(j.GetCurrentJitter().x) > 1e-7f);
+    ReconstructionPass::Get().SetForceStrategyA(false);
+    ConfigManager::Get().Modify([](CBRConfig& c) {
+        c.samplingStrategy = SamplingStrategy::StrategyA;
+        c.jitterDirection = 1;
+    });
+
+    // Sudden FOV change (>8% delta in proj[0]) must trigger ForceHistoryReset
+    (void)RenderTargetManager::Get().ConsumeForceHistoryReset();
+    float zoomProj[16] = { 2.0f, 0, 0, 0,  0, 2.0f, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1 };
+    j.Initialize(3840, 2160);
+    j.Update(0);
+    j.ApplyJitterToProjection(zoomProj, true);
+    CHECK(!RenderTargetManager::Get().ConsumeForceHistoryReset());
+    zoomProj[0] = 2.5f; // +25% FOV delta (>0.08 threshold)
+    zoomProj[8] = 0.0f;
+    zoomProj[9] = 0.0f;
+    j.Update(1);
+    j.ApplyJitterToProjection(zoomProj, true);
+    CHECK(RenderTargetManager::Get().ConsumeForceHistoryReset());
+    CHECK(!RenderTargetManager::Get().ConsumeForceHistoryReset());
 }
 
 // Geometric simulation of 2x MSAA checkerboard coverage, driven by the REAL JitterManager output.
@@ -333,11 +394,12 @@ static void TestCheckerboardGeometry() {
         int coverage[kH][kW] = {}; // how many frames natively shaded each pixel
         for (uint32_t parity = 0; parity < 2; ++parity) {
             JitterManager::Get().Update(parity);
-            const double shiftPx = static_cast<double>(JitterManager::Get().GetCurrentJitter().x) * kW;
+            const double vpShiftX = static_cast<double>(JitterManager::Get().GetQuarterViewportShiftX(parity));
             for (int qy = 0; qy < kQH; ++qy) {
                 for (int qx = 0; qx < kQW; ++qx) {
                     for (uint32_t s = 0; s < 2; ++s) {
-                        const double px = 2.0 * (qx + kStandardSample2x[s].x) + shiftPx; // target-pixel units
+                        // Real Vulkan/D3D12 Strategy A viewport equation: x_fb = 0.5 * u_target + vp.x => u_target = 2 * (qx + sx - vp.x)
+                        const double px = 2.0 * (qx + kStandardSample2x[s].x - vpShiftX); // target-pixel units
                         const double py = 2.0 * (qy + kStandardSample2x[s].y);
                         const int tx = static_cast<int>(std::floor(px));
                         const int ty = static_cast<int>(std::floor(py));
@@ -528,10 +590,14 @@ static void TestPushConstantBuilder() {
     CHECK(std::fabs(pc.invTargetResolution[0] - 1.0f / 3840.0f) < 1e-12f);
     CHECK(pc.frameIndex == 7);
 
-    // Camera cut / reset verification: ResetHistory forces frameIndex = 0 for 1 frame, then resumes
+    // Camera cut / reset verification: ResetHistory preserves pc.frameIndex parity and sets UBO reservedPad bit 4 for 1 dispatch
     RenderTargetManager::Get().ResetHistory();
     const ReconstructionPushConstants pcReset = BuildReconstructionPushConstants(7);
-    CHECK(pcReset.frameIndex == 0);
+    CHECK(pcReset.frameIndex == 7);
+    const CBRCameraUniforms uReset = ReconstructionPass::Get().BuildCameraUniforms(true);
+    CHECK((uReset.reservedPad & 16u) != 0u);
+    const CBRCameraUniforms uAfter = ReconstructionPass::Get().BuildCameraUniforms(true);
+    CHECK((uAfter.reservedPad & 16u) == 0u);
     const ReconstructionPushConstants pcNext = BuildReconstructionPushConstants(8);
     CHECK(pcNext.frameIndex == 8);
     CHECK(pc.depthTolerance == 0.02f && pc.historyWeight == 0.8f);
@@ -656,7 +722,11 @@ static void TestRenderTargets() {
     // C-01 / C-04 Vulkan attachment & blit safety checks
     CHECK(RenderTargetManager::IsVulkanDepthFormat(126));  // D32_SFLOAT
     CHECK(RenderTargetManager::IsVulkanDepthFormat(129));  // D24_UNORM_S8_UINT
+    CHECK(!RenderTargetManager::IsVulkanDepthFormat(127)); // S8_UINT is stencil-only, not depth
     CHECK(!RenderTargetManager::IsVulkanDepthFormat(97));  // R16G16B16A16_SFLOAT
+    CHECK(RenderTargetManager::GetBarrierDepthAspect(126, 2u) == 2u);
+    CHECK(RenderTargetManager::GetBarrierDepthAspect(130, 2u) == 6u);
+    CHECK(RenderTargetManager::GetBarrierDepthAspect(129, 2u) == 6u);
     CHECK(RenderTargetManager::IsDepthCopyFormatCompatible(100, 100));
     CHECK(!RenderTargetManager::IsDepthCopyFormatCompatible(126, 100)); // depth -> color copy disallowed
     CHECK(RenderTargetManager::IsDepthCopyFormatCompatible(126, 126));  // D32_SFLOAT -> D32_SFLOAT allowed
@@ -736,10 +806,37 @@ static void TestRenderTargets() {
 
     // Section 4.10: Centralized ValidateImageTransfer verification
     const VulkanImageMetadata quarterDstMeta{ 1920, 1080, 97, 2, 0x12 }; // 0x10 COLOR_ATTACHMENT | 0x02 TRANSFER_DST
+    const VulkanImageMetadata smallWidthColor{ 1920, 2160, 97, 1, 0x11 };
+    const VulkanImageMetadata smallHeightColor{ 3840, 1080, 97, 1, 0x11 };
     CHECK(RenderTargetManager::ValidateImageTransfer(validColor, quarterDstMeta, false));
     CHECK(!RenderTargetManager::ValidateImageTransfer(validColor, singleSampleColor, false)); // sample count mismatch
     CHECK(RenderTargetManager::ValidateImageTransfer(singleSampleColor, singleSampleColor, true)); // valid 1x color blit
+    CHECK(!RenderTargetManager::ValidateImageTransfer(smallWidthColor, singleSampleColor, true));  // srcWidth < dstWidth rejected (VUID-00244)
+    CHECK(!RenderTargetManager::ValidateImageTransfer(smallHeightColor, singleSampleColor, true)); // srcHeight < dstHeight rejected (VUID-00244)
     CHECK(!RenderTargetManager::ValidateImageTransfer(singleSampleColor, depthMetaDst, true)); // color -> depth blit disallowed
+
+    // Odd extent initialization must round up to even (matching OnSwapchainRecreated)
+    r.Initialize(1919, 1079);
+    CHECK(r.GetDimensions().fullWidth == 1920 && r.GetDimensions().fullHeight == 1080);
+
+    // Quarter-pass candidate dimensions, D16_S8 aspect mask, preferred depth format validation, & ForceHistoryReset
+    r.Initialize(1920, 1080);
+    CHECK(r.IsQuarterPassCandidate(960u, 540u));
+    CHECK(!r.IsQuarterPassCandidate(961u, 540u));
+    CHECK(!r.IsQuarterPassCandidate(1920u, 1080u));
+    CHECK(RenderTargetManager::GetBarrierDepthAspect(128u, 2u) == 6u);
+    r.SetPreferredVulkanDepthFormat(126u);
+    CHECK(r.GetPreferredVulkanDepthFormat() == 126u);
+    r.SetPreferredVulkanDepthFormat(999u); // Invalid format ignored without clobbering 126
+    CHECK(r.GetPreferredVulkanDepthFormat() == 126u);
+    r.SetPreferredVulkanDepthFormat(130u);
+    r.SwapHistoryBuffers();
+    CHECK(r.GetCurrentHistoryIndex() == 1u);
+    r.ForceHistoryReset();
+    CHECK(r.GetCurrentHistoryIndex() == 0u);
+    CHECK(r.ConsumeForceHistoryReset());
+    CHECK(!r.ConsumeForceHistoryReset());
+    r.Initialize(3840, 2160);
 
     // DX12 resource lifecycle sanity checks (Item H-02)
     CHECK(!r.AreDX12ResourcesCreated());
@@ -950,6 +1047,15 @@ static void TestPatternScanner() {
     const uint8_t* ripTarget = PatternScanner::ResolveRipRelative(mockMemory + 3, 7, 3);
     const int32_t expectedDisplacement = 0x00003412;
     CHECK(ripTarget == (mockMemory + 3 + 7 + expectedDisplacement));
+
+    // 5. Malformed/empty patterns, buffer-too-short bounds, and wildcard-leading pattern fallback
+    CHECK(!PatternScanner::ParseIdaPattern("", bytes, mask));
+    CHECK(!PatternScanner::ParseIdaPattern("   \t ", bytes, mask));
+    CHECK(!PatternScanner::ParseIdaPattern("48 8Z 05", bytes, mask));
+    CHECK(!PatternScanner::ParseIdaPattern("48 8", bytes, mask));
+    CHECK(PatternScanner::FindIdaPattern(nullptr, 16, "48 8B") == nullptr);
+    CHECK(PatternScanner::FindIdaPattern(mockMemory, 4, "48 8B 05 ? ? ? ?") == nullptr);
+    CHECK(PatternScanner::FindIdaPattern(mockMemory, sizeof(mockMemory), "? 8B 05 ? ? 00 00") == mockMemory + 3);
 }
 
 static void TestCrashHandler(const fs::path& dir) {
@@ -970,6 +1076,7 @@ int main() {
     TestConfigHardening(dir);
     TestConfigMissingFileAndRoundTrip(dir);
     TestLoggerBufferingAndLevel(dir);
+    TestLoggerFlushAndTruncation(dir);
     TestConfigClampWarnings(dir);
     TestJitter();
     TestCheckerboardGeometry();
