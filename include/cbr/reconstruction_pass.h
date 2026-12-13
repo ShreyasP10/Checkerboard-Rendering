@@ -48,7 +48,8 @@ struct alignas(16) CBRCameraUniforms {
     uint32_t reservedPad;
     float    velocityScaleX{ 1.0f };
     float    velocityScaleY{ 1.0f };
-    float    velocityPad[2]{ 0.0f, 0.0f };
+    float    jitterOffsetX{ 0.0f }; // formerly velocityPad[0]: FSR2 sub-pixel jitter X (UV units)
+    float    jitterOffsetY{ 0.0f }; // formerly velocityPad[1]: FSR2 sub-pixel jitter Y (UV units)
 };
 static_assert(sizeof(CBRCameraUniforms) == 160, "CBRCameraUniforms layout drifted from shader UBO/cbuffer");
 
@@ -98,7 +99,11 @@ public:
                                        void* depthImage, uint32_t depthFormat, uint32_t depthLayout,
                                        void* velocityImage, uint32_t velocityFormat, uint32_t velocityLayout,
                                        void* outputImage, uint32_t outputFormat, uint32_t outputLayout,
-                                       uint32_t outputWidth, uint32_t outputHeight);
+                                       uint32_t outputWidth, uint32_t outputHeight,
+                                       float jitterOffsetX = 0.0f, float jitterOffsetY = 0.0f,
+                                       float motionVectorScaleX = 0.0f, float motionVectorScaleY = 0.0f,
+                                       float cameraNear = 0.0f, float cameraFar = 0.0f,
+                                       bool reset = false);
     bool DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
 
     // Updates descriptor set with active Vulkan image views and samplers
@@ -188,7 +193,9 @@ public:
     [[nodiscard]] bool IsVulkanFloat16Enabled() const { return m_vulkanFloat16Enabled.load(std::memory_order_acquire); }
     void InvalidateCachedVulkanImageViews(void* vkImage);
 
-    // Camera-only depth unprojection matrices (Section 5.4)
+    // Camera-only depth unprojection matrices (Section 5.4).
+    // CONTRACT: arguments must be full ViewProj matrices. A projection-only matrix
+    // (e.g. PatternScanner's) must NEVER be passed here (H-03).
     bool SetCameraMatrices(const float* currViewProj4x4, const float* prevViewProj4x4 = nullptr);
     void ClearCameraMatrices();
     static bool InvertMatrix4x4(const float* m, float* outInv);
@@ -229,6 +236,10 @@ private:
     void RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint32_t frameIndex,
                                     uint32_t groupCountX, uint32_t groupCountY,
                                     uint32_t stageIndex = 0u);
+    // C-02: true when no previously recorded queries for this in-flight slot are still pending
+    // on the GPU (or no query infrastructure exists). Descriptor/UBO slot reuse requires this.
+    bool IsInFlightSlotRetired(uint32_t slot);
+    bool QueryRangeAvailable(void* queryPool, uint32_t firstQuery, uint32_t count);
     bool CreateDX12Pipeline();
     void DestroyDX12Pipeline();
 

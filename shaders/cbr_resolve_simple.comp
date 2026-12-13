@@ -32,7 +32,7 @@ vec3 FetchMapped(ivec2 p, uint frameParity, out bool isActive) {
     } else {
         qx = (p.x + 1 - yBit) >> 1;
     }
-    ivec2 qMax = ivec2(pc.u_TargetResolution * 0.5) - ivec2(1);
+    ivec2 qMax = max(ivec2(pc.u_TargetResolution * 0.5) - ivec2(1), ivec2(0));
     if (qx < 0 || qx > qMax.x) {
         isActive = false;
     }
@@ -60,6 +60,7 @@ void main() {
             if (c.x < 0 || c.y < 0 || c.x >= targetSize.x || c.y >= targetSize.y) {
                 c = pixelCoord - kCardinal[i]; // mirror at the screen border
             }
+            c = clamp(c, ivec2(0), max(targetSize - ivec2(1), ivec2(0))); // second guard (1px targets)
             bool neighbourActive;
             sum += FetchMapped(c, frameParity, neighbourActive);
         }

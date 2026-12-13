@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <shared_mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace cbr {
@@ -95,6 +96,12 @@ public:
     [[nodiscard]] bool AreVulkanResourcesCreated() const { return m_vkResourcesCreated.load(); }
     void SetVulkanImageLayout(void* vkImage, uint32_t newLayout);
     [[nodiscard]] uint32_t GetVulkanImageLayout(void* vkImage) const;
+    // M-02: per-command-buffer layout tracking ( writers go through TransitionImageBarriers).
+    // Falls back to the global last-writer value when the CB has no entry.
+    void SetVulkanImageLayoutForCmdBuffer(void* cmdBuffer, void* vkImage, uint32_t newLayout);
+    [[nodiscard]] uint32_t GetVulkanImageLayoutForCmdBuffer(void* cmdBuffer, void* vkImage) const;
+    void ResetVulkanCommandBufferLayouts(void* cmdBuffer);
+    void ForgetVulkanImageLayouts(void* vkImage);
 
     // DirectX 12 GPU resource & descriptor heap management (Item H-02)
     bool CreateDX12Resources(void* d3d12Device);
@@ -139,7 +146,8 @@ public:
 
     void SetPreferredVulkanDepthFormat(uint32_t format) {
         if (format == kVkFormatD16Unorm || format == kVkFormatD32Sfloat ||
-            format == kVkFormatD24UnormS8Uint || format == kVkFormatD32SfloatS8Uint) {
+            format == kVkFormatD16UnormS8Uint || format == kVkFormatD24UnormS8Uint ||
+            format == kVkFormatD32SfloatS8Uint) {
             m_preferredVulkanDepthFormat.store(format, std::memory_order_release);
         }
     }
@@ -176,6 +184,7 @@ private:
     ~RenderTargetManager() = default;
 
     mutable std::shared_mutex m_mutex;
+    mutable std::unordered_map<void*, std::unordered_map<void*, uint32_t>> m_layoutByCmdBuffer;
     TargetDimensions          m_dims;
     VulkanRenderTargetSet     m_vkResources{};
     void*                     m_vkDevice{ nullptr };

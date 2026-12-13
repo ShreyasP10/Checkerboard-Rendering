@@ -1,3 +1,4 @@
+#include "cbr/hooks.h"
 #include "cbr/hooks_fsr2.h"
 #include "cbr/cbr_engine.h"
 #include "cbr/config.h"
@@ -146,10 +147,31 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
         RenderTargetManager::Get().ResetHistory();
     }
 
-    const uint32_t colorFmt = FfxFormatToVkFormat(desc->color.description.format);
-    const uint32_t depthFmt = FfxFormatToVkFormat(desc->depth.description.format);
-    const uint32_t velFmt   = FfxFormatToVkFormat(desc->motionVectors.description.format);
-    const uint32_t outFmt   = FfxFormatToVkFormat(desc->output.description.format);
+    // Prefer the true tracked VkFormat (FfxSurfaceFormat cannot distinguish
+    // R32_FLOAT texture vs D32_SFLOAT_S8_UINT depth: both map to 126 by guess).
+    auto resolveVkFormat = [](const void* img, uint32_t ffxFmt) -> uint32_t {
+        uint32_t trackedFmt = 0u, trackedSamples = 0u, trackedUsage = 0u;
+        if (img && LookupTrackedVulkanImageMetadata(img, trackedFmt, trackedSamples, trackedUsage) && trackedFmt != 0u) {
+            return trackedFmt;
+        }
+        return FfxFormatToVkFormat(ffxFmt);
+    };
+    const uint32_t colorFmt = resolveVkFormat(desc->color.resource, desc->color.description.format);
+    const uint32_t depthFmt = resolveVkFormat(desc->depth.resource, desc->depth.description.format);
+    const uint32_t velFmt   = resolveVkFormat(desc->motionVectors.resource, desc->motionVectors.description.format);
+    const uint32_t outFmt   = resolveVkFormat(desc->output.resource, desc->output.description.format);
+
+    {
+        static std::atomic<bool> s_loggedDesc{ false };
+        if (!s_loggedDesc.exchange(true, std::memory_order_relaxed)) {
+            CBR_LOG_INFO("FSR2 dispatch ABI check (first call): render=%ux%u output=%ux%u jitter=(%.6f,%.6f) mvScale=(%.4f,%.4f) near=%.4f far=%.4f reset=%d colorFmt=%u depthFmt=%u velFmt=%u outFmt=%u",
+                         renderW, renderH, outW, outH,
+                         desc->jitterOffset.x, desc->jitterOffset.y,
+                         desc->motionVectorScale.x, desc->motionVectorScale.y,
+                         desc->cameraNear, desc->cameraFar, desc->reset ? 1 : 0,
+                         colorFmt, depthFmt, velFmt, outFmt);
+        }
+    }
     const uint32_t colorLayout = FfxStateToVkLayout(desc->color.state);
     const uint32_t depthLayout = FfxStateToVkLayout(desc->depth.state);
     const uint32_t velLayout   = FfxStateToVkLayout(desc->motionVectors.state);
@@ -162,7 +184,10 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
             desc->color.resource, colorFmt, colorLayout, renderW, renderH,
             desc->depth.resource, depthFmt, depthLayout,
             desc->motionVectors.resource, velFmt, velLayout,
-            desc->output.resource, outFmt, outLayout, outW, outH)) {
+            desc->output.resource, outFmt, outLayout, outW, outH,
+            desc->jitterOffset.x, desc->jitterOffset.y,
+            desc->motionVectorScale.x, desc->motionVectorScale.y,
+            desc->cameraNear, desc->cameraFar, desc->reset)) {
         CBREngine::Get().TryClaimFrameDispatch();
         CBREngine::Get().SetLastStageDurationsMs(
             ReconstructionPass::Get().GetLastDispatchDurationMs(), 0.0f);

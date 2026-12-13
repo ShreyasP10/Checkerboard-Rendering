@@ -83,7 +83,9 @@ struct CBRConfig {
     // Camera-only depth unprojection fallback when sampled velocity is zeroed/unbound.
     bool            enableCameraMotionFallback{ false };
     // Pre-tonemap FSR 2 interception mode (1x temporal upscaling when in-game FSR 2 is enabled).
-    bool            interceptFsr2{ true };
+    // Default OFF until the variable-ratio FSR2 temporal path is verified live:
+    // intercepting with the checkerboard 1x shader at non-2x ratios corrupts output.
+    bool            interceptFsr2{ false };
     // Bypass swapchainGuide downsample/blend in Stage 2 (faster, avoids 540p guide blur).
     bool            skipStage2Guide{ false };
 
@@ -134,16 +136,13 @@ public:
     }
     template<typename Fn>
     void Modify(Fn&& fn) {
-        CBRConfig cfg;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            cfg = m_config;
-        }
+        // M-03: hold the lock across copy-modify-write (no lost updates).
+        // Callback must not call GetConfig()/Modify() re-entrantly; it may log
+        // (lock order Config -> Logger matches the documented hierarchy).
+        std::lock_guard<std::mutex> lock(m_mutex);
+        CBRConfig cfg = m_config;
         fn(cfg);
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_config = cfg;
-        }
+        m_config = cfg;
     }
 
 private:

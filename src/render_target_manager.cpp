@@ -350,12 +350,12 @@ void RenderTargetManager::Initialize(uint32_t width, uint32_t height) {
     size_t qDepth = static_cast<size_t>(dims.quarterWidth) * dims.quarterHeight * 4 * dims.msaaSamples;
     size_t histColor = static_cast<size_t>(dims.fullWidth) * dims.fullHeight * 8 * 2;
     size_t histDepth = static_cast<size_t>(dims.fullWidth) * dims.fullHeight * 4 * 2;
-    size_t presentGuideBytes = 0u;
-    if (dims.msaaSamples == 1u) {
-        // R16G16B16A16_SFLOAT swapchainGuide (quarter) + presentOut (full) used by 1x native-scale composite (M-NEW-10)
-        presentGuideBytes = (static_cast<size_t>(dims.quarterWidth) * dims.quarterHeight * 8u) +
-                            (static_cast<size_t>(dims.fullWidth) * dims.fullHeight * 8u);
-    }
+    // M-07: swapchainGuide + presentOut + velocity are allocated in BOTH modes
+    // (CreateVulkanResources), so count them unconditionally.
+    const size_t presentGuideBytes =
+        (static_cast<size_t>(dims.quarterWidth) * dims.quarterHeight * 8u) +   // swapchainGuide RGBA16F
+        (static_cast<size_t>(dims.fullWidth) * dims.fullHeight * 8u) +          // presentOut RGBA16F
+        (static_cast<size_t>(dims.quarterWidth) * dims.quarterHeight * 4u * dims.msaaSamples); // velocity RG16F x samples
     // Item M-06: Auxiliary output storage color and depth are omitted because reconstruction writes directly
     // to alternating history targets; saves ~95 MiB at 4K.
     const size_t total = qColor + qDepth + histColor + histDepth + presentGuideBytes;
@@ -552,6 +552,12 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
                                     kVkImageUsageTransferSrcBit | kVkImageUsageTransferDstBit;
     constexpr uint32_t depthUsage = kVkImageUsageSampledBit | kVkImageUsageStorageBit |
                                     kVkImageUsageTransferSrcBit | kVkImageUsageTransferDstBit;
+    // Velocity mirrors the quarter-res MSAA sample count in 2x mode and is only
+    // ever transfer-copied + sampled (sampler2DMS) — STORAGE_BIT on a multisampled
+    // image is invalid (VUID-VkImageCreateInfo-samples-02258) and fails vkCreateImage
+    // on strict drivers, which previously killed all RTM creation.
+    constexpr uint32_t velocityUsage = kVkImageUsageSampledBit | kVkImageUsageTransferSrcBit |
+                                       kVkImageUsageTransferDstBit;
 
     // 1. Create Quarter-Res 2x MSAA / 1x ASO Color, Depth, and Velocity targets
     // Binding 0 & 1 in cbr_reconstruct.comp sample these as sampler2DMS (2x MSAA) or sampler2D (1x ASO)
@@ -592,7 +598,7 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
         return false;
     }
     if (!createTexture(dims.quarterWidth, dims.quarterHeight, kVkFormatR16G16Sfloat,
-                       colorUsage, kVkImageAspectColorBit, m_vkResources.velocity, quarterSampleBit)) {
+                       velocityUsage, kVkImageAspectColorBit, m_vkResources.velocity, quarterSampleBit)) {
         CBR_LOG_ERROR("Failed to allocate device-local Velocity buffer (R16G16_SFLOAT)");
         DestroyVulkanResources();
         return false;
@@ -744,6 +750,10 @@ void RenderTargetManager::DestroyVulkanResources() {
         }
     }
 
+    {
+        std::unique_lock<std::shared_mutex> lock(m_mutex);
+        m_layoutByCmdBuffer.clear();
+    }
     m_vkResources = {};
     m_vkResourcesCreated.store(false);
     m_vkDevice = nullptr;
@@ -771,6 +781,41 @@ void RenderTargetManager::SetVulkanImageLayout(void* vkImage, uint32_t newLayout
             tex->currentLayout = newLayout;
         }
     }
+}
+
+void RenderTargetManager::SetVulkanImageLayoutForCmdBuffer(void* cmdBuffer, void* vkImage, uint32_t newLayout) {
+    if (cmdBuffer && vkImage) {
+        std::unique_lock<std::shared_mutex> lock(m_mutex);
+        if (m_layoutByCmdBuffer.size() > 256u) m_layoutByCmdBuffer.clear(); // bound growth; global fallback covers misses
+        m_layoutByCmdBuffer[cmdBuffer][vkImage] = newLayout;
+    }
+    SetVulkanImageLayout(vkImage, newLayout); // global last-writer fallback
+}
+
+void RenderTargetManager::ResetVulkanCommandBufferLayouts(void* cmdBuffer) {
+    if (!cmdBuffer) return;
+    std::unique_lock<std::shared_mutex> lock(m_mutex);
+    m_layoutByCmdBuffer.erase(cmdBuffer);
+}
+
+void RenderTargetManager::ForgetVulkanImageLayouts(void* vkImage) {
+    if (!vkImage) return;
+    std::unique_lock<std::shared_mutex> lock(m_mutex);
+    for (auto& kv : m_layoutByCmdBuffer) {
+        kv.second.erase(vkImage);
+    }
+}
+
+uint32_t RenderTargetManager::GetVulkanImageLayoutForCmdBuffer(void* cmdBuffer, void* vkImage) const {
+    if (cmdBuffer && vkImage) {
+        std::shared_lock<std::shared_mutex> lock(m_mutex);
+        auto it = m_layoutByCmdBuffer.find(cmdBuffer);
+        if (it != m_layoutByCmdBuffer.end()) {
+            auto iit = it->second.find(vkImage);
+            if (iit != it->second.end()) return iit->second;
+        }
+    }
+    return GetVulkanImageLayout(vkImage);
 }
 
 uint32_t RenderTargetManager::GetVulkanImageLayout(void* vkImage) const {
@@ -1203,14 +1248,16 @@ bool RenderTargetManager::CanCopyToVelocity(const VulkanImageMetadata& srcMeta) 
     const TargetDimensions dims = GetDimensions();
     if (dims.quarterWidth == 0u || dims.quarterHeight == 0u) return false;
 
+    // The allocated velocity target mirrors the quarter-res sample count
+    // (dims.msaaSamples), not 1x — validate against the real allocation.
     VulkanImageMetadata dstMeta{};
     dstMeta.width = dims.quarterWidth;
     dstMeta.height = dims.quarterHeight;
-    dstMeta.samples = kVkSampleCount1Bit;
+    dstMeta.samples = dims.msaaSamples;
     dstMeta.format = kVkFormatR16G16Sfloat;
     dstMeta.usage = kVkImageUsageTransferDstBit;
 
-    const bool useBlit = (srcMeta.samples <= kVkSampleCount1Bit && srcMeta.format != 0u && srcMeta.format != kVkFormatR16G16Sfloat);
+    const bool useBlit = (dims.msaaSamples == 1u && srcMeta.samples <= kVkSampleCount1Bit && srcMeta.format != 0u && srcMeta.format != kVkFormatR16G16Sfloat);
     return ValidateImageTransfer(srcMeta, dstMeta, useBlit);
 }
 
@@ -1222,6 +1269,11 @@ bool RenderTargetManager::CanResolveToVelocity(const VulkanImageMetadata& srcMet
         return false;
     }
     if (srcMeta.samples <= kVkSampleCount1Bit) {
+        return false;
+    }
+    // vkCmdResolveImage requires a single-sample destination; the allocated velocity
+    // target mirrors dims.msaaSamples, so resolve is only valid in 1x mode.
+    if (dims.msaaSamples != 1u) {
         return false;
     }
     if (srcMeta.width > 0u && srcMeta.width < dims.quarterWidth) {

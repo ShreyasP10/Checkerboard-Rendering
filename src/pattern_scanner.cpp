@@ -36,6 +36,12 @@ bool DetectAVX2() {
     int info[4] = { 0 };
     __cpuid(info, 0);
     if (info[0] >= 7) {
+        // M-11: also require OSXSAVE+AVX and YMM state enabled by the OS (_xgetbv),
+        // otherwise executing YMM instructions can #UD on legacy-OS VMs.
+        __cpuidex(info, 1, 0); // MSVC __cpuid takes (info, level) only; leaf 1 has no sub-leaf
+        const bool osAvx = (info[2] & (1 << 27)) != 0 && (info[2] & (1 << 28)) != 0; // OSXSAVE, AVX
+        if (!osAvx) return false;
+        if ((_xgetbv(0) & 0x6) != 0x6) return false; // XMM+YMM state enabled
         __cpuidex(info, 7, 0);
         return (info[1] & (1 << 5)) != 0; // EBX bit 5 = AVX2
     }

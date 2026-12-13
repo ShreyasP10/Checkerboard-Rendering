@@ -213,7 +213,7 @@ static void TestConfigMissingFileAndRoundTrip(const fs::path& dir) {
     const fs::path scopingRoundtrip = dir / "scoping_roundtrip.ini";
     CHECK(ConfigManager::Get().Save(scopingRoundtrip));
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
-    CHECK(ConfigManager::Get().GetConfig().interceptFsr2);
+    CHECK(!ConfigManager::Get().GetConfig().interceptFsr2); // default OFF (see config.h)
     CHECK(!ConfigManager::Get().GetConfig().skipStage2Guide);
     CHECK(ConfigManager::Get().GetConfig().velocityScaleX == 1.0f);
     CHECK(ConfigManager::Get().GetConfig().velocityScaleY == 1.0f);

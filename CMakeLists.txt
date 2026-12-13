@@ -157,7 +157,9 @@ set(CBR_SHADER_OUT_DIR "$<TARGET_FILE_DIR:rdr2-cbr>/shaders")
 set(CBR_COMPILED_SHADERS "")
 
 if(CBR_GLSLANG)
-    foreach(shader cbr_reconstruct cbr_reconstruct_quad cbr_guided_present cbr_resolve_simple)
+    # M-05/M-06: cbr_reconstruct_quad and cbr_resolve_simple are source-only (never loaded
+    # by ReconstructionPass); do not compile/ship their SPIR-V.
+    foreach(shader cbr_reconstruct cbr_guided_present)
         add_custom_command(
             OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/${shader}.spv
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>

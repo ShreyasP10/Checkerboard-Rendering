@@ -32,8 +32,8 @@ public:
         return { m_currentJitter.x - m_previousJitter.x, m_currentJitter.y - m_previousJitter.y };
     }
 
-    // Returns viewport horizontal offset in quarter-resolution pixels (0.5 px shift on odd frames)
-    // per CHECKERBOARD.md (Viewport Half-Pixel Offset).
+    // Returns viewport horizontal offset in quarter-resolution pixels (-0.5 * shiftDir on odd frames,
+    // 0 on even frames) per CHECKERBOARD.md (Viewport Half-Pixel Offset).
     [[nodiscard]] float GetQuarterViewportShiftX(uint32_t frameIndex) const;
 
     // Computes the NDC projection offset (delta_x, delta_y) applied to proj[8] and proj[9].
