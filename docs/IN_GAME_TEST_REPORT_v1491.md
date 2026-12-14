@@ -18,7 +18,7 @@
 The purpose of this live in-game test was to verify:
 1. **ASI Loader Execution:** Confirm that `rdr2-cbr.asi` loads cleanly via Alexander Blade's ASI loader into the live game process without crashing or being terminated by host security.
 2. **Third-Party Mod Compatibility:** Validate peaceful co-existence with Lenny's Mod Loader (`vfs.asi`), `Visual_Redemption`, and `ModManager`.
-3. **Subsystem Initialization:** Verify that [cbr.ini](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/cbr.ini) is discovered and parsed, memory footprints are calculated, and all internal subsystems (`CBREngine`, `RenderTargetManager`, `JitterManager`, `UIOverlay`, `ReconstructionPass`, `HookManager`) initialize.
+3. **Subsystem Initialization:** Verify that [cbr.ini](../cbr.ini) is discovered and parsed, memory footprints are calculated, and all internal subsystems (`CBREngine`, `RenderTargetManager`, `JitterManager`, `UIOverlay`, `ReconstructionPass`, `HookManager`) initialize.
 4. **Failure Mode Safety:** Confirm that when active graphics hooks are not yet engaged, the mod falls back safely to dormant mode without crashing the game or dropping frames.
 
 ---
@@ -122,5 +122,5 @@ Following the live Phase 1 in-game test, the codebase advanced through subsequen
 - **ABI & Memory Safety Hardening:** Enforced compile-time `static_assert` on `MinimalVkSwapchainCreateInfoKHR::imageExtent` byte offset (44 on 64-bit), `sType` validation, mutex-protected `m_initialized` visibility in `RenderTargetManager`, and deadlock-free lock ordering in `JitterManager`.
 - **Render-Thread Latency Protection:** Eliminated per-message disk I/O flushes in `Logger`, restricting flushes to Warning and Error levels.
 
-See [nextImplementationPhase.md](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/nextImplementationPhase.md) and [docs/VULKAN_HOOKING_GUIDE.md](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/docs/VULKAN_HOOKING_GUIDE.md) for full technical guides.
+See [nextImplementationPhase.md](../nextImplementationPhase.md) and [VULKAN_HOOKING_GUIDE.md](VULKAN_HOOKING_GUIDE.md) for full technical guides.
 

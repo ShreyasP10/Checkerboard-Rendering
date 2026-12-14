@@ -14,7 +14,7 @@ Companion to `REVIEW.md`. Part 1 lists what was implemented and verified in this
 | C++ | Push-constant struct is `static_assert`ed to 80 bytes so C++ and shader layouts cannot silently drift | compile |
 | Config | `PreferredApi = Auto` is parsed and resolved from the loaded runtime (`vulkan-1.dll` / `d3d12.dll`) | compile, MinGW |
 | Config | `JitterPattern = Halton` now warns and falls back instead of silently doing nothing | unit test |
-| Jitter | `JitterScale` is honored | unit test + mutation test |
+| Jitter | `JitterScale` is parsed/clamped to `[0.1, 4.0]` but **ignored** for 2× checkerboard geometry (`config.cpp` warns when `!= 1.0`); coverage is fixed at one target pixel | unit test + warning path |
 | Engine | **Frame-parity drift fixed:** only presents from the main output advance the frame counter; other swapchains (overlays, loading screens) are ignored | compile; logic review |
 | Engine | `OnSwapchainRecreated()` resets parity and history; wired into the Vulkan swapchain hook | compile |
 | Tests | New `tests/test_core.cpp` (config hardening, logger buffering and level, jitter, Apply/Remove inverse, VRAM = 268.95 MB, push-constant size). `-DCBR_BUILD_TESTS=ON` | passes in Release and Debug; **fails when code is deliberately broken**; clean under ASan + UBSan and `-Wall -Wextra -Wpedantic -Wshadow -Wconversion` |
@@ -33,9 +33,14 @@ Companion to `REVIEW.md`. Part 1 lists what was implemented and verified in this
 | Depth & Reversed-Z | **`depth_convention.h`:** Linearized depth disocclusion testing (`LinearizeDepth()`, `RelativeDepthDelta()`, `SanitizeDepthRange()`) supporting Reversed-Z with infinite far plane | Unit tests & shader parity tests |
 | Comprehensive Audit | **19-Finding Reliability & Thread-Safety Resolution (Commit `80382d5`):** Fixed uninitialized quad depth, active fallback `(0,0)` read, Vulkan ABI `imageExtent` offset assert + `sType` validation, `RenderTargetManager` memory visibility race, `JitterManager` lock-order inversion deadlock, render-thread per-message disk I/O stall, and NaN depth history poisoning | 36,864 coordinate tests + static analysis + clean build |
 | Advanced Reconstruction | **Decima / DLSS 2.0 Architectural Enhancements (Branch `feature/cbr-advanced-reconstruction`):**<br>• **Upgrade A (Karis Inverse-Luma Weighting):** Inverse-luma weighted neighborhood statistics ($w_i = \frac{1}{1 + \text{luma}}$) in Step 4 variance clipping, preventing specular highlights ($L > 10.0$) on wet jackets/rocks from exploding the standard deviation bounding box.<br>• **Upgrade B (Decima Gradient Spatial Fallback):** Directional gradient weighting across opposite cardinal pairs (Left/Right vs Up/Down) in Step 5 spatial fallback, resolving along geometric contours to eliminate diagonal wire/seam stair-stepping.<br>• **Upgrade C (Alpha-to-Coverage Hair & Moss Disocclusion Fix):** Dual-metric linear depth delta testing ($\min(\Delta_{\text{avg}}, \Delta_{\text{closest}})$) for inactive pixels, preventing dithered alpha hair cards, beards, and foliage from falsely disoccluding against sky backgrounds.<br>• **Upgrade D (Fused 5-Tap RCAS Contrast Sharpening):** Fused 5-tap RCAS filter restoring crisp small text and saddle gear decals without extra texture passes. | Verified via glslang, HLSL front-end, 55,296 coordinate tests & CI |
-| Two-Stage Guided Present & Scoping | **Stage 2 Split, Quality Redesign & Pipeline Scoping (`705c8e1`):**<br>• Split `RunGuidedTonemapPresent()` into standalone [`shaders/cbr_guided_present.comp`](../shaders/cbr_guided_present.comp) with seam-free `18×18` RCAS shared tile (`s_rcasTile[324]`), bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma delta fusion over `swapchainGuide`, `DebugView 1..5` passthrough, and `DebugView = 6` (`RawStage1Hdr`).<br>• Added `kEnableICtCp` SPIR-V specialization constant (`VkSpecializationInfo`), removed redundant Step-5 `LinearizeDepth()` calls, suppressed recursive Stage 1 RCAS during two-stage composite, added `S1`+`S2` `VkQueryPool` GPU timestamps, fixed `<msaa value="0/1/2/3"/>` diagnostics, added `VK_F9` `DebugView` cycler (`0..6`), and added `ScopeSampleRateShading` + `ShiftOnlyGeometryPasses`. | Verified via `check_shader_mapping.py`, `audit_verify.py` & `test_vulkan_headless.cpp` |
+| Two-Stage Guided Present & Scoping | **Stage 2 Split, Quality Redesign & Pipeline Scoping (`beb8fe5`..`0e31e10`):**<br>• Split `RunGuidedTonemapPresent()` into standalone [`shaders/cbr_guided_present.comp`](../shaders/cbr_guided_present.comp) with seam-free `18×18` RCAS shared tile (`s_rcasTile[324]`), bandwidth-matched HDR-to-SDR luminance ratio fusion, `DebugView 1..6` passthrough, and **`DebugView = 7` (`SampleDiff`)**.<br>• Added `kEnableICtCp` specialization dead-stripping, secondary CB hooks (`vkBeginCommandBuffer`/`vkCmdExecuteCommands`), broad sampler LOD bias, `S1`+`S2` `VkQueryPool` GPU timestamps, `<msaa value="0/1/2/3"/>` diagnostics, `VK_F9` `DebugView` cycler (`0..7`), `ScopeSampleRateShading`, and `ShiftOnlyGeometryPasses`. | Verified live (`e9b54bc` RDR2 log: 0 warnings) & CI |
+| GRAVITAS P0/P1 Resolution & Validation Gate | **Correctness, Spec Legality & CI Coverage (`dd6206b`..`1d6fff8`):**<br>• Fixed Strategy A **`-0.5f * shiftDir`** sign (`-2.0 px` bug), moved history reset to `reservedPad` bit `16u` (preserving odd parity), fixed Reversed-Z skybox `currIsSky != prevIsSky` & pre-NaN velocity clamp, added `D24S8`/`D32S8` `0x6` barrier aspect, decoupled Stage-2 1× bindings & `\| 8u`, ring-buffered 4-slot UBOs, aligned secondary CB geometry matching, removed `DllMain` loader-lock hazard, and skipped unused DX12 VRAM.<br>• Enabled `vulkan-validationlayers` on Lavapipe (`cbr_vulkan_headless`), Windows SDK `dxc.exe` SM 6.0 DXIL compilation, and expanded `test_core` / `test_engine` / `audit_verify.py` / `check_shader_mapping.py`. | See [`AUDIT_RESOLUTION_LOG.md`](AUDIT_RESOLUTION_LOG.md); `0` VUID errors in CI |
+| Zero-Copy, Explicit FP16 & Chroma Stage 2 | **Phase-2 Efficiency & 1080p Quality Upgrades (`a231f34`..`438657a`):**<br>• Aligned `velCoord = MapPixelToSample(motionCoord, frameParity).quarter` + runtime `VelocityScaleX`/`Y` (`160`-byte `CBRCameraUniforms`).<br>• Added Zero-Copy Stage-1 `VkImageView` cache (`GetOrCreateCachedVulkanImageView`, `Hooked_vkDestroyImage` purge) when `SAMPLED_BIT` is present.<br>• Added `#ifdef CBR_USE_FP16` (`_fp16.spv`, `--target-env vulkan1.1`) + `Hooked_vkCreateDevice` `shaderFloat16` probe.<br>• Preserved bounded Stage-1 `chromaDelta` + `addContrast` with single-barrier Mode-0 fast path in `cbr_guided_present.comp`. | CI Run `#48334582853` (`5/5` CTest, Lavapipe Zero-Copy + FP16, MinGW, MSVC Release + DXIL) |
 
 ---
+
+> [!NOTE]
+> **Historical Backlog (superseded):** Parts 2–6 below are early architectural notes written before the Vulkan hooks existed. They are retained for design traceability only; current status lives in Part 1, [`AUDIT_RESOLUTION_LOG.md`](AUDIT_RESOLUTION_LOG.md), and [`README.md`](README.md).
 
 ## Part 2: P0, required before the mod can do anything in-game
 
@@ -126,12 +131,11 @@ The standard 2× MSAA sample positions (D3D12 and Vulkan standard diagonal locat
    - Sample 0 covers Quadrant $(0, 0)$ (top-left full-res pixel).
    - Sample 1 covers Quadrant $(1, 1)$ (bottom-right full-res pixel).
    - Quadrants $(1, 0)$ and $(0, 1)$ are left unshaded.
-2. **Horizontal 1-Pixel Jittered Frame (N):**
-   - Shifting the viewport by $+1.0$ presentation pixel to the right ($+0.5$ quarter-resolution texel, $+8/16$) moves Sample 0 to $(+4/16, -4/16)$, exactly covering **Quadrant $(1, 0)$ (top-right)**.
-   - Sample 1 shifts to $(+12/16, +4/16)$, which wraps into **Quadrant $(0, 1)$ (bottom-left)** of the adjacent cell.
+2. **Horizontal 1-Pixel Target Shift (`vp.x += -0.5f * shiftDir`):**
+   - Under Vulkan/D3D12 `x_fb = 0.5 * u_target + vp.x`, shifting `vp.x` by `-0.5 * shiftDir` quarter texels moves geometry so Sample 0 (`0.75`) and Sample 1 (`0.25`) evaluate at $u_{\text{target}} = 2(q_x + s_x) + \text{shiftDir}$, cleanly filling Quadrants `(1, 0)` and `(0, 1)` on odd frames (reconciling Intel's viewport-relative diagram; fixed in `dd6206b`).
 3. Together across two alternating frames, this 1D horizontal shift achieves 100% full-resolution geometric coverage with exact sample locations.
 
-See [`docs/INTEL_CBR_REFERENCE.md`](INTEL_CBR_REFERENCE.md) for the complete mathematical proof, quadrant lookup tables, and Shade Resolve Target (SRT) format.
+See [`docs/INTEL_CBR_REFERENCE.md`](INTEL_CBR_REFERENCE.md) and [`docs/SHADER_PIPELINE_AND_MATH.md`](SHADER_PIPELINE_AND_MATH.md) for the complete mathematical proof, quadrant lookup tables, and Shade Resolve Target (SRT) format.
 
 ### 3.3 Quality upgrades status
 
@@ -182,9 +186,9 @@ The risk surface is small (no network, no untrusted binary parsing). The remaini
 
 ## Part 6: P2/P3, engineering hygiene & docs
 
-- **CI hardening:** MinGW cross-syntax checks in `.github/workflows/build.yml` enforce `-Wall -Wextra -Wpedantic -Wshadow -Werror -Wno-error=cast-function-type`, MSVC builds with `/W4 /sdl /guard:cf`, and Lavapipe CI executes Stage 1 (`2x` & `1x`) + Stage 2 (`cbr_guided_present.spv`) tests. Next: ASan/UBSan & `clang-tidy`.
+- **CI hardening:** MinGW cross-syntax checks in `.github/workflows/build.yml` enforce `-Wall -Wextra -Wpedantic -Wshadow -Werror -Wno-error=cast-function-type`, Windows Release compiles real HLSL SM 6.0 `.dxil` via Windows SDK `dxc.exe` alongside MSVC `/W4 /sdl /guard:cf`, and Lavapipe CI executes Stage 1 (`2x`, `1x`, `_fp16`, Zero-Copy) + Stage 2 (`cbr_guided_present[_fp16].spv`) with live `VK_LAYER_KHRONOS_validation` (`0` errors). Next: ASan/UBSan & `clang-tidy`.
 - **Warnings policy:** C++ translation units are kept warning-free under `-Wall -Wextra -Wpedantic -Wshadow -Werror`.
-- **Docs & `CODEBASE.md`:** Keep `[x]/[ ]` status honest (Dear ImGui visual draw layer & DX12 live attachment capture remain Phase 3/open) and keep [`CODEBASE.md`](../CODEBASE.md) synchronized with every repo change.
+- **Docs & `CODEBASE.md`:** Keep `[x]/[ ]` status honest (Dear ImGui visual draw layer & DX12 live attachment capture remain Phase 3/open) and keep [`CODEBASE.md`](../CODEBASE.md) and [`AUDIT_RESOLUTION_LOG.md`](AUDIT_RESOLUTION_LOG.md) synchronized with repo updates.
 
 ---
 

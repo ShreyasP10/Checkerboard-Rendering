@@ -669,31 +669,34 @@ static void TestRenderTargets() {
     velMeta.height = 1080u;
     velMeta.samples = 1u;
     velMeta.format = 83u; // VK_FORMAT_R16G16_SFLOAT
-    CHECK(r.CanCopyToVelocity(velMeta));
+    CHECK(!r.CanCopyToVelocity(velMeta)); // 1x velocity cannot vkCmdCopyImage into 2x MSAA velocity target
+    VulkanImageMetadata vel2xMeta = velMeta;
+    vel2xMeta.samples = 2u;
+    CHECK(r.CanCopyToVelocity(vel2xMeta));
     VulkanImageMetadata hdr122{};
     hdr122.width = 3840u;
     hdr122.height = 2160u;
     hdr122.samples = 1u;
     hdr122.format = 122u; // VK_FORMAT_B10G11R11_UFLOAT_PACK32
     CHECK(r.ShouldBlitReconstructionToSceneColor(reinterpret_cast<void*>(0x1234), false, 3840u, 2160u, hdr122));
-    // 4K: quarter colour 33,177,600 + quarter depth 16,588,800 + history colour A/B 132,710,400
-    //    + history depth A/B 66,355,200 (Item M-06: unused output targets omitted) = 248,832,000 bytes (237.30 MiB, 248.83 MB)
-    CHECK(r.GetTotalAllocatedVramBytes() == 248832000u);
+    // 4K 2x MSAA: qColor(33,177,600) + qDepth(16,588,800) + histColor(132,710,400) + histDepth(66,355,200)
+    //           + swapchainGuide(16,588,800) + presentOut(66,355,200) + velocity2x(16,588,800) = 348,364,800 bytes (332.23 MiB)
+    CHECK(r.GetTotalAllocatedVramBytes() == 348364800u);
     const double mib = static_cast<double>(r.GetTotalAllocatedVramBytes()) / (1024.0 * 1024.0);
-    CHECK(std::fabs(mib - 237.30) < 0.01);
+    CHECK(std::fabs(mib - 332.23) < 0.01);
 
-    // 1080p (the AMD Vega 7 profile): 62,208,000 bytes = 59.33 MiB (62.21 MB)
+    // 1080p 2x MSAA (the AMD Vega 7 profile): 87,091,200 bytes = 83.06 MiB
     r.Initialize(1920, 1080);
-    CHECK(r.GetTotalAllocatedVramBytes() == 62208000u);
+    CHECK(r.GetTotalAllocatedVramBytes() == 87091200u);
 
-    // Single-sample 1x ASO mode (includes SwapchainGuide + PresentOut native-scale buffers, M-NEW-10):
+    // Single-sample 1x ASO mode (includes SwapchainGuide + PresentOut + 1x velocity):
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 1; });
     r.Initialize(3840, 2160);
-    CHECK(r.GetTotalAllocatedVramBytes() == 306892800u);
+    CHECK(r.GetTotalAllocatedVramBytes() == 315187200u);
 
     // 720p 1x ASO mode:
     r.Initialize(1280, 720);
-    CHECK(r.GetTotalAllocatedVramBytes() == 34099200u);
+    CHECK(r.GetTotalAllocatedVramBytes() == 35020800u);
 
     // Reset back to 2x MSAA for subsequent tests
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 2; });
@@ -792,18 +795,28 @@ static void TestRenderTargets() {
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 2; });
     r.Initialize(3840, 2160);
     CHECK(!r.CanCopyToQuarterColor(b10g11r11SingleSample)); // Format 122 rejected in 2x mode
-    CHECK(r.CanCopyToVelocity(validVel));
-    CHECK(!r.CanCopyToVelocity(validColor)); // 2x samples != 1x velocity buffer
     const VulkanImageMetadata vel32bpp{ 1920, 1080, 37, 1, 0x11 };
-    CHECK(r.CanCopyToVelocity(vel32bpp)); // 1x color velocity buffer converted via BlitToImage to R16G16_SFLOAT (C-05/C-06)
     const VulkanImageMetadata msaa2xVel{ 1920, 1080, 83, 2, 0x17 };
     const VulkanImageMetadata msaa4xVel{ 1920, 1080, 83, 4, 0x17 };
     const VulkanImageMetadata msaaVelNoSrc{ 1920, 1080, 83, 2, 0x10 };
+    // In 2x MSAA mode, velocity target is 2x MSAA: 1x copy/blit and 2x->1x resolve are disabled
+    CHECK(!r.CanCopyToVelocity(validVel));
+    CHECK(!r.CanCopyToVelocity(vel32bpp));
+    CHECK(!r.CanCopyToVelocity(validColor)); // 2x HDR format 97 != 83
+    CHECK(r.CanCopyToVelocity(msaa2xVel));
+    CHECK(!r.CanResolveToVelocity(msaa2xVel));
+    // In 1x ASO mode, velocity target is 1x: 1x copy/blit and MSAA->1x resolve are enabled
+    ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 1; });
+    r.Initialize(3840, 2160);
+    CHECK(r.CanCopyToVelocity(validVel));
+    CHECK(r.CanCopyToVelocity(vel32bpp)); // 1x color velocity buffer converted via BlitToImage to R16G16_SFLOAT (C-05/C-06)
     CHECK(r.CanResolveToVelocity(msaa2xVel));    // C-02: MSAA G-buffer velocity resolved to 1x R16G16_SFLOAT
     CHECK(r.CanResolveToVelocity(msaa4xVel));
     CHECK(!r.CanResolveToVelocity(validVel));    // 1x source uses copy/blit, not resolve
     CHECK(!r.CanResolveToVelocity(validColor));  // mismatched format (97 != 83) rejected
     CHECK(!r.CanResolveToVelocity(msaaVelNoSrc)); // missing TRANSFER_SRC_BIT rejected
+    ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 2; });
+    r.Initialize(3840, 2160);
 
     const int fakeImg = 1;
     // Item H-07: Verify VK_IMAGE_USAGE_TRANSFER_DST_BIT validation

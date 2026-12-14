@@ -238,7 +238,7 @@ private:
                                     uint32_t stageIndex = 0u);
     // C-02: true when no previously recorded queries for this in-flight slot are still pending
     // on the GPU (or no query infrastructure exists). Descriptor/UBO slot reuse requires this.
-    bool IsInFlightSlotRetired(uint32_t slot);
+    bool IsInFlightSlotRetired(uint32_t slot, uint32_t currentFrameIndex);
     bool QueryRangeAvailable(void* queryPool, uint32_t firstQuery, uint32_t count);
     bool CreateDX12Pipeline();
     void DestroyDX12Pipeline();
@@ -341,6 +341,7 @@ private:
     void*                     m_vkPhysicalDevice{ nullptr };
     void*                     m_vkQueryPools[kMaxInFlightFrames]{};
     bool                      m_vkQueryRecorded[2][kMaxInFlightFrames]{};
+    uint32_t                  m_vkQueryLastFrame[2][kMaxInFlightFrames]{};
     float                     m_vkTimestampPeriodNs{ 0.0f };
     std::atomic<float>        m_lastDispatchDurationMs{ 0.0f };
     std::atomic<float>        m_lastPresentDurationMs{ 0.0f };

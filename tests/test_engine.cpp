@@ -8,6 +8,7 @@
 #include "cbr/cbr_engine.h"
 #include "cbr/config.h"
 #include "cbr/hooks.h"
+#include "cbr/hooks_fsr2.h"
 #include "cbr/render_target_manager.h"
 #include "cbr/ui_overlay.h"
 
@@ -50,6 +51,8 @@ bool HookManager::InstallVulkanHooks() {
 bool HookManager::InstallDX12Hooks() { ++g_dx12Attempts; m_dx12Hooked.store(true); return true; }
 void HookManager::UninstallVulkanHooks() { m_vulkanHooked.store(false); }
 void HookManager::UninstallDX12Hooks()   { m_dx12Hooked.store(false); }
+bool InstallFsr2Hooks()                  { return true; }
+void RemoveFsr2Hooks()                   {}
 } // namespace cbr
 
 static int g_a = 0, g_b = 0; // distinct addresses used as fake present targets
