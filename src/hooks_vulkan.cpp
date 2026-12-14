@@ -4287,31 +4287,43 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
                         }
                         bool mrtColors = false;
                         bool allColorBlended = false;
+                        bool hasColorAttachment = false;
+                        bool hasColorBlendInfo = false;
                         if (modInfos[i].pColorBlendState != nullptr) {
                             MinimalVkPipelineColorBlendStateCreateInfo cb{};
                             std::memcpy(&cb, modInfos[i].pColorBlendState, sizeof(cb));
-                            if (cb.sType == kVkStructureTypePipelineColorBlendStateCreateInfo && cb.attachmentCount >= 2u) {
-                                mrtColors = true;
-                            }
-                            if (cb.sType == kVkStructureTypePipelineColorBlendStateCreateInfo &&
-                                cb.attachmentCount > 0u && cb.attachmentCount <= 16u && cb.pAttachments != nullptr) {
-                                allColorBlended = true;
-                                const auto* attBytes = static_cast<const uint8_t*>(cb.pAttachments);
-                                for (uint32_t a = 0u; a < cb.attachmentCount; ++a) {
-                                    uint32_t blendEnable = 0u;
-                                    std::memcpy(&blendEnable, attBytes + a * 32u, sizeof(blendEnable));
-                                    if (blendEnable == 0u) {
-                                        allColorBlended = false;
-                                        break;
+                            if (cb.sType == kVkStructureTypePipelineColorBlendStateCreateInfo) {
+                                hasColorBlendInfo = true;
+                                if (cb.attachmentCount > 0u) {
+                                    hasColorAttachment = true;
+                                }
+                                if (cb.attachmentCount >= 2u) {
+                                    mrtColors = true;
+                                }
+                                if (cb.attachmentCount > 0u && cb.attachmentCount <= 16u && cb.pAttachments != nullptr) {
+                                    allColorBlended = true;
+                                    const auto* attBytes = static_cast<const uint8_t*>(cb.pAttachments);
+                                    for (uint32_t a = 0u; a < cb.attachmentCount; ++a) {
+                                        uint32_t blendEnable = 0u;
+                                        std::memcpy(&blendEnable, attBytes + a * 32u, sizeof(blendEnable));
+                                        if (blendEnable == 0u) {
+                                            allColorBlended = false;
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
                         bool rpHdr2x = false;
+                        bool hasRenderPassInfo = false;
                         if (modInfos[i].renderPass != nullptr) {
                             std::lock_guard<std::mutex> rpLock(g_attachmentMutex);
                             auto rpIt = g_renderPasses.find(modInfos[i].renderPass);
                             if (rpIt != g_renderPasses.end()) {
+                                hasRenderPassInfo = true;
+                                if (rpIt->second.colorCount > 0u) {
+                                    hasColorAttachment = true;
+                                }
                                 if (rpIt->second.colorCount >= 2u) {
                                     mrtColors = true;
                                 }
@@ -4320,12 +4332,16 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
                                 }
                             }
                         }
+                        if (!hasColorBlendInfo && !hasRenderPassInfo) {
+                            hasColorAttachment = true;
+                        }
                         const bool alphaToCoverage = (modMs[i].alphaToCoverageEnable != 0u);
                         const bool needsHdr2xSampleShading = rpHdr2x && !allColorBlended;
                         const bool hasInspectableState = (modInfos[i].pDepthStencilState != nullptr) ||
-                                                         (modInfos[i].pColorBlendState != nullptr) ||
-                                                         (modInfos[i].renderPass != nullptr);
-                        if (hasInspectableState && !depthWrites && !mrtColors && !alphaToCoverage && !needsHdr2xSampleShading) {
+                                                         hasColorBlendInfo ||
+                                                         hasRenderPassInfo;
+                        if (hasInspectableState && !(depthWrites && hasColorAttachment) &&
+                            !mrtColors && !alphaToCoverage && !needsHdr2xSampleShading) {
                             isGeometryPipeline = false;
                             ++scopedOutBatch;
                             g_pso2xExcludedCount.fetch_add(1u, std::memory_order_relaxed);
