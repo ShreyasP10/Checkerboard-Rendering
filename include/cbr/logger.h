@@ -83,7 +83,7 @@ private:
     uint64_t                 m_flushCompletedSeq{ 0 };
     bool                     m_initialized{ false };
     bool                     m_disabled{ false };
-    LogLevel                 m_minLevel{ LogLevel::Info };
+    std::atomic<LogLevel>    m_minLevel{ LogLevel::Info }; // M-10: lock-free level check on hot path
     std::vector<std::string> m_pending; // messages logged before Initialize()/Disable()
     std::vector<std::string> m_queue;   // asynchronous background worker queue
     size_t                   m_droppedPending{ 0 }; // buffered messages dropped beyond cap

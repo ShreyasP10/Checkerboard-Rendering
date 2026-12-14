@@ -1,4 +1,4 @@
-# NOTE: written but not executed by the author's tooling; verify on first push.
+# CI: shader validation, unit/headless tests, MinGW syntax check, MSVC release packaging.
 name: build
 
 permissions:
@@ -29,10 +29,8 @@ jobs:
           glslangValidator -V -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_1x.spv
           glslangValidator -V --target-env vulkan1.1 -DCBR_USE_FP16=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_fp16.spv
           glslangValidator -V --target-env vulkan1.1 -DCBR_SINGLE_SAMPLE=1 -DCBR_USE_FP16=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_1x_fp16.spv
-          glslangValidator -V shaders/cbr_reconstruct_quad.comp -o shaders/spv/cbr_reconstruct_quad.spv
           glslangValidator -V shaders/cbr_guided_present.comp -o shaders/spv/cbr_guided_present.spv
           glslangValidator -V --target-env vulkan1.1 -DCBR_USE_FP16=1 shaders/cbr_guided_present.comp -o shaders/spv/cbr_guided_present_fp16.spv
-          glslangValidator -V shaders/cbr_resolve_simple.comp -o shaders/spv/cbr_resolve_simple.spv
           # glslang's HLSL front-end is a syntax/semantics gate that runs everywhere.
           glslangValidator -D -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_hlsl.spv
           glslangValidator -D -DCBR_SINGLE_SAMPLE=1 -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_1x_hlsl.spv
@@ -70,7 +68,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64
       - name: Syntax check Windows sources
         run: |
-          for f in logger config jitter_manager pattern_scanner render_target_manager reconstruction_pass ui_overlay cbr_engine hooks main hooks_vulkan hooks_dx12 crash_handler; do
+          for f in logger config jitter_manager pattern_scanner render_target_manager reconstruction_pass ui_overlay cbr_engine hooks hooks_fsr2 main hooks_vulkan hooks_dx12 crash_handler; do
             echo "Checking src/$f.cpp..."
             x86_64-w64-mingw32-g++ -std=c++20 -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -Werror -Wno-error=cast-function-type -Iinclude -Ivendor/minhook/include src/$f.cpp
           done

@@ -29,7 +29,8 @@ public:
     // Mid-frame pass interception: called when the main geometry pass completes, before post-processing / UI.
     // Runs the reconstruction AT MOST ONCE per frame: extra matching passes in the same frame
     // (reflections, mirrors, cubemaps) are ignored, so history ping-pong cannot desynchronize.
-    void OnScenePassEnd(void* cmdBufferOrContext);
+    // Returns true only when a reconstruction dispatch was actually recorded this call (H-06).
+    bool OnScenePassEnd(void* cmdBufferOrContext);
     void OnPrePresent(void* queueOrContext, const void* presentInfo);
     void OnPostPresent(void* presentTarget);
     // Call when the game (re)creates its swapchain: resets frame parity, history, and updates dimensions if provided

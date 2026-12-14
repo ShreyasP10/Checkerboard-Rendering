@@ -44,6 +44,7 @@ set(CBR_HEADERS
     ${CBR_INCLUDE_DIR}/cbr/crash_handler.h
     ${CBR_INCLUDE_DIR}/cbr/depth_convention.h
     ${CBR_INCLUDE_DIR}/cbr/hooks.h
+    ${CBR_INCLUDE_DIR}/cbr/hooks_fsr2.h
     ${CBR_INCLUDE_DIR}/cbr/jitter_manager.h
     ${CBR_INCLUDE_DIR}/cbr/limits.h
     ${CBR_INCLUDE_DIR}/cbr/logger.h
@@ -60,6 +61,7 @@ set(CBR_SOURCES
     ${CBR_SOURCE_DIR}/config.cpp
     ${CBR_SOURCE_DIR}/crash_handler.cpp
     ${CBR_SOURCE_DIR}/hooks.cpp
+    ${CBR_SOURCE_DIR}/hooks_fsr2.cpp
     ${CBR_SOURCE_DIR}/hooks_vulkan.cpp
     ${CBR_SOURCE_DIR}/hooks_dx12.cpp
     ${CBR_SOURCE_DIR}/jitter_manager.cpp
@@ -155,7 +157,9 @@ set(CBR_SHADER_OUT_DIR "$<TARGET_FILE_DIR:rdr2-cbr>/shaders")
 set(CBR_COMPILED_SHADERS "")
 
 if(CBR_GLSLANG)
-    foreach(shader cbr_reconstruct cbr_reconstruct_quad cbr_guided_present cbr_resolve_simple)
+    # M-05/M-06: cbr_reconstruct_quad and cbr_resolve_simple are source-only (never loaded
+    # by ReconstructionPass); do not compile/ship their SPIR-V.
+    foreach(shader cbr_reconstruct cbr_guided_present)
         add_custom_command(
             OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/${shader}.spv
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>

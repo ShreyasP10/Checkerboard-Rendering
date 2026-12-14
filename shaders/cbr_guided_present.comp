@@ -40,7 +40,7 @@ layout(std140, set = 0, binding = 7) uniform CBRCameraData {
     uint  u_HasCameraMatrices;
     uint  u_CameraReserved; // bit 0: active, bit 1: hasGuide, bit 2: encodeSrgb, bit 3: hasCbrHistory, bit 4: forceHistoryReset
     vec2  u_VelocityScale;
-    vec2  u_VelocityPad;
+    vec2  u_JitterOffset;
 } cam;
 
 layout(push_constant) uniform CBRConstants {

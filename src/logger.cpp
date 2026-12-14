@@ -21,12 +21,9 @@ Logger::~Logger() {
         m_cv.notify_all();
         m_flushCv.notify_all();
         m_workerThread.detach();
-        if (m_initialized && m_logFile.is_open()) {
-            m_logFile.flush();
-            m_logFile.close();
-        }
-        m_initialized = false;
-        m_disabled = true;
+        // Do NOT touch m_logFile/m_initialized here: the detached worker may still
+        // be writing via m_queue/m_logFile. The OS closes handles at process exit;
+        // orderly teardown must go through Logger::Shutdown() (which joins).
     } else {
         Shutdown();
     }
@@ -106,8 +103,7 @@ void Logger::Shutdown() {
 }
 
 void Logger::SetMinLevel(LogLevel level) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_minLevel = level;
+    m_minLevel.store(level, std::memory_order_release);
 }
 
 void Logger::Flush() {
@@ -178,12 +174,7 @@ void Logger::WorkerThread() {
 }
 
 void Logger::Log(LogLevel level, const std::string& message) {
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (level < m_minLevel) {
-            return;
-        }
-    }
+    if (level < m_minLevel.load(std::memory_order_acquire)) return; // M-10: no lock on the level check
 
     const char* levelStr = "INFO";
     switch (level) {

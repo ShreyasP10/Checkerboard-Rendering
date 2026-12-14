@@ -211,6 +211,9 @@ bool CBREngine::Initialize() {
         if (api == GraphicsApi::Vulkan) {
             ReconstructionPass::Get().InitializeVulkan(nullptr, nullptr);
         } else {
+            // C-01: DX12 attachment capture is not implemented yet (kDx12AttachmentCaptureReady=false).
+            // Fail loudly instead of silently no-oping so users switch PreferredApi=Vulkan.
+            CBR_LOG_ERROR("PreferredApi=D3D12 selected, but the DX12 backend is not functional yet (attachment capture pending). CBR will remain INACTIVE and the game will render natively. Set PreferredApi=Vulkan.");
             ReconstructionPass::Get().InitializeDX12(nullptr);
         }
 
@@ -264,7 +267,10 @@ bool CBREngine::TryInstallHooks() {
         if (detected != m_activeApi.load()) {
             m_activeApi.store(detected);
             if (detected == GraphicsApi::Vulkan) ReconstructionPass::Get().InitializeVulkan(nullptr, nullptr);
-            else                                 ReconstructionPass::Get().InitializeDX12(nullptr);
+            else {
+                CBR_LOG_ERROR("Auto-detected D3D12, but the DX12 backend is not functional yet (C-01). CBR inactive; set PreferredApi=Vulkan to enable.");
+                ReconstructionPass::Get().InitializeDX12(nullptr);
+            }
         }
         m_apiPending.store(false);
         CBR_LOG_INFO("PreferredApi=Auto resolved to %s.", detected == GraphicsApi::Vulkan ? "Vulkan" : "D3D12");
@@ -341,11 +347,11 @@ void CBREngine::OnPostRender() {
     // Geometry pass complete, intermediate quarter-res 2x MSAA buffer ready for resolve
 }
 
-void CBREngine::OnScenePassEnd(void* cmdBufferOrContext) {
-    if (!m_enabled.load()) return;
+bool CBREngine::OnScenePassEnd(void* cmdBufferOrContext) {
+    if (!m_enabled.load()) return false;
 
     // At most one reconstruction attempt per frame (TryClaimFrameDispatch prevents duplicate dispatches).
-    if (!TryClaimFrameDispatch()) return;
+    if (!TryClaimFrameDispatch()) return false;
 
     const uint32_t currentFrame = m_frameIndex.load();
 
@@ -361,7 +367,7 @@ void CBREngine::OnScenePassEnd(void* cmdBufferOrContext) {
     const auto dispatchEnd = std::chrono::steady_clock::now();
 
     if (!dispatched) {
-        return;
+        return false;
     }
 
     static std::atomic<bool> s_firstPassLogged{ false };
@@ -379,6 +385,7 @@ void CBREngine::OnScenePassEnd(void* cmdBufferOrContext) {
 
     // Swap history buffers only when reconstruction actually dispatched (M-NEW-06)
     RenderTargetManager::Get().SwapHistoryBuffers();
+    return true;
 }
 
 void CBREngine::OnPrePresent(void* queueOrSwapchain, const void* /*presentInfo*/) {
@@ -412,7 +419,9 @@ void CBREngine::OnPostPresent(void* presentTarget) {
             SetLastStageDurationsMs(0.0f, 0.0f);
         }
 
-        // Section 4: Periodic late-loaded anti-cheat & crash module cache check (every 300 frames, ~5s at 60 FPS)
+        // Section 4: Periodic late-loaded anti-cheat check (cheap GetModuleHandle probes every 300 frames).
+        // H-09: the Toolhelp snapshot behind RefreshModuleCache is NOT run here — it hitch­es the
+        // present thread. The crash cache is refreshed at init and on swapchain recreation instead.
         if ((currentFrame % 300u) == 0u && m_enabled.load()) {
             if (CheckAntiCheatModules()) {
                 CBR_LOG_ERROR("CRITICAL: Late-loaded anti-cheat / online security module detected during gameplay! Self-disabling CBR immediately to protect account standing.");
@@ -420,7 +429,6 @@ void CBREngine::OnPostPresent(void* presentTarget) {
                 RenderTargetManager::Get().ResetHistory();
                 return;
             }
-            CrashHandler::RefreshModuleCache();
         }
 
         OnBeginFrame();
@@ -428,6 +436,7 @@ void CBREngine::OnPostPresent(void* presentTarget) {
 }
 
 void CBREngine::OnSwapchainRecreated(uint32_t width, uint32_t height) {
+    CrashHandler::RefreshModuleCache(); // H-09: snapshot here (rare), not on the present path
     m_mainPresentTarget.store(nullptr);
     m_activeCandidateCmdBuffer.store(nullptr);
     m_frameIndex.store(0);

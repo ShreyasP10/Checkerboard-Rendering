@@ -1,5 +1,6 @@
 #include "cbr/hooks.h"
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -167,9 +168,11 @@ long __stdcall Hooked_D3D12Present(void* swapChain, unsigned int syncInterval, u
 
     long result = g_Original_D3D12Present(swapChain, syncInterval, flags);
 
-    try {
-        CBREngine::Get().OnPostPresent(swapChain);
-    } catch (...) {
+    if (result >= 0) {
+        try {
+            CBREngine::Get().OnPostPresent(swapChain);
+        } catch (...) {
+        }
     }
     return result;
 }
@@ -186,9 +189,11 @@ long __stdcall Hooked_D3D12Present1(void* swapChain, unsigned int syncInterval, 
 
     long result = g_Original_D3D12Present1(swapChain, syncInterval, flags, pPresentParameters);
 
-    try {
-        CBREngine::Get().OnPostPresent(swapChain);
-    } catch (...) {
+    if (result >= 0) {
+        try {
+            CBREngine::Get().OnPostPresent(swapChain);
+        } catch (...) {
+        }
     }
     return result;
 }
@@ -408,6 +413,7 @@ void __stdcall Hooked_D3D12RSSetViewports(void* commandList, unsigned int numVie
     std::memcpy(&firstVp, pViewports, sizeof(firstVp));
     const auto dims = RenderTargetManager::Get().GetDimensions();
     if (numViewports == 1 &&
+        std::isfinite(firstVp.Width) && std::isfinite(firstVp.Height) &&
         firstVp.Width > 0.0f && firstVp.Height > 0.0f &&
         !CBREngine::Get().HasDispatchedThisFrame() &&
         RenderTargetManager::Get().IsTargetInterceptCandidate(
@@ -419,12 +425,7 @@ void __stdcall Hooked_D3D12RSSetViewports(void* commandList, unsigned int numVie
         if (config.samplingStrategy == SamplingStrategy::StrategyA && config.jitterDirection != 0) {
             PatternScanner::UpdateCameraJitter(currentFrame, false);
         }
-        if (config.cameraMatrixVerified) {
-            float* camProj = PatternScanner::GetCameraProjectionMatrix();
-            if (camProj) {
-                ReconstructionPass::Get().SetCameraMatrices(camProj, nullptr);
-            }
-        }
+        // H-03: projection-only matrix must not be fed to the shader as ViewProj (see hooks_vulkan.cpp).
 
         DX12CmdListSlot* slot = GetOrCreateDX12Slot(commandList);
         if (slot) {

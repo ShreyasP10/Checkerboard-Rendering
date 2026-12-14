@@ -68,7 +68,7 @@ cbuffer CBRCameraData : register(b1)
     uint   g_HasCameraMatrices;
     uint   g_CameraReserved;        // bit 4 (16u) = one-shot forceHistoryReset
     float2 g_VelocityScale;
-    float2 g_VelocityPad;
+    float2 g_JitterOffset;
 };
 
 // =============================================================================
@@ -389,7 +389,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
     }
     // JitterCompensation (C-01 / H-01): Zero-velocity dampener and pre-clamp screen bounds test.
     float jitterDampener = (dot(velocity, velocity) < 1e-9f) ? 0.0f : 1.0f;
-    float2 rawHistoryUV = uv - velocity - (g_JitterDelta * (g_JitterCompensation * jitterDampener));
+    float2 rawHistoryUV = uv - velocity - (g_JitterDelta * (g_JitterCompensation * jitterDampener)) + g_JitterOffset;
     bool offScreen = rawHistoryUV.x < 0.0f || rawHistoryUV.x > 1.0f || rawHistoryUV.y < 0.0f || rawHistoryUV.y > 1.0f;
     float2 minUV = 0.5f * g_InvTargetResolution;
     float2 maxUV = float2(1.0f, 1.0f) - minUV;
@@ -523,13 +523,15 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
             finalColor = currentColor;
         }
     } else {
-        if (!isDisoccluded && historyColor.a > 0.0f) {
-            finalColor = historyColor.rgb;
-        } else {
+        {
+            // H-02: blend valid history with the spatial estimate by g_HistoryWeight.
+            float3 spatialColor = cardinalColor[0];
+            const bool needSpatial = isDisoccluded || historyColor.a <= 0.0f || g_HistoryWeight < 0.999f;
+            if (needSpatial) {
             // Spatial reconstruction from the 4 cardinal (natively shaded) neighbours.
             // When spatial fallback is disabled, copy the nearest cardinal neighbour directly (Item M-04).
             if (g_EnableSpatialFallback == 0u) {
-                finalColor = cardinalColor[0];
+                spatialColor = cardinalColor[0];
                 spatialDepth = cardinalDepth[0];
             } else {
                 // Sony / Decima contour-directed edge resolve: combine luminance gradient and linear-depth boundary proxy
@@ -565,14 +567,20 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
                 }
 
                 if (accumWeight > 1e-4f) {
-                    finalColor = accumColor / accumWeight;
+                    spatialColor = accumColor / accumWeight;
                     spatialDepth = accumDepth / accumWeight;
                 } else {
-                    finalColor = isCurrentSampleActive ? currentColor : (
+                    spatialColor = isCurrentSampleActive ? currentColor : (
                         cardinalColor[0] + cardinalColor[1] + cardinalColor[2] + cardinalColor[3]
                     ) * 0.25f;
                     spatialDepth = isCurrentSampleActive ? currentDepth : (cardinalDepth[0] + cardinalDepth[1] + cardinalDepth[2] + cardinalDepth[3]) * 0.25f;
                 }
+            }
+            } // needSpatial
+            if (!isDisoccluded && historyColor.a > 0.0f) {
+                finalColor = lerp(spatialColor, historyColor.rgb, clamp(g_HistoryWeight, 0.0f, 1.0f));
+            } else {
+                finalColor = spatialColor;
             }
         }
     }
@@ -665,6 +673,11 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         finalColor = isCurrentSampleActive ? currentColor : (
             cardinalColor[0] + cardinalColor[1] + cardinalColor[2] + cardinalColor[3]
         ) * 0.25f;
+    } else if (g_DebugView == 6u) {
+        if ((g_CameraReserved & 32u) == 0u) {
+            float3 hdr6 = max(finalColor * 1.15f, float3(0.0f, 0.0f, 0.0f));
+            finalColor = hdr6 / (1.0f + hdr6);
+        }
     } else if (g_DebugView == 7u) {
         // Mode 7: 2x MSAA Sub-Pixel Sample Difference Map
         int2 qMax = max(int2(g_TargetResolution * 0.5f) - int2(1, 1), int2(0, 0));

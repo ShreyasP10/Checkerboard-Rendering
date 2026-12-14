@@ -217,7 +217,8 @@ def test_source_code_consistency():
 
     # Verify Strategy A shifted quarter-res velocity sampling & VelocityScale across ALL three shaders
     for label, src in (("cbr_reconstruct.comp", comp_src), ("cbr_reconstruct_quad.comp", quad_src)):
-        assert "MapPixelToSample(motionCoord, frameParity).quarter" in src, f"Shifted velCoord mapping missing in {label}"
+        assert ("MapPixelToSample(motionCoord, frameParity).quarter" in src or
+                "velSample = MapPixelToSample(motionCoord, frameParity)" in src), f"Shifted velCoord mapping missing in {label}"
         assert "u_VelocityScale" in src, f"u_VelocityScale uniform missing in {label}"
         assert "texelFetch(u_Velocity, velCoord, 0)" in src, f"C-05 texelFetch(u_Velocity, velCoord, 0) missing in {label}"
         assert "fallback = vec3(0.0);" in src, f"H-05 double-guarded fallback missing in {label}"

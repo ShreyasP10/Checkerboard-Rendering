@@ -25,7 +25,11 @@ layout(set = 0, binding = 1) uniform sampler2DMS u_QuarterDepthMSAA;
 #endif
 layout(set = 0, binding = 2) uniform sampler2D   u_HistoryColor;
 layout(set = 0, binding = 3) uniform sampler2D   u_HistoryDepth;
+#ifdef CBR_SINGLE_SAMPLE
 layout(set = 0, binding = 4) uniform sampler2D   u_Velocity;
+#else
+layout(set = 0, binding = 4) uniform sampler2DMS u_Velocity;
+#endif
 layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D u_OutputImage;
 layout(set = 0, binding = 6, r32f) writeonly uniform image2D u_OutputDepth;
 
@@ -37,7 +41,7 @@ layout(std140, set = 0, binding = 7) uniform CBRCameraData {
     uint  u_HasCameraMatrices;
     uint  u_CameraReserved;        // bit 4 (16u) = one-shot forceHistoryReset
     vec2  u_VelocityScale;
-    vec2  u_VelocityPad;
+    vec2  u_JitterOffset;
 } cam;
 
 // =============================================================================
@@ -308,8 +312,13 @@ void ResolvePixel(
     }
 
     // Point-sample quarter-resolution velocity buffer aligned to Strategy A shifted rasterization grid
-    ivec2 velCoord = MapPixelToSample(motionCoord, frameParity).quarter;
+    CbrSample velSample = MapPixelToSample(motionCoord, frameParity);
+    ivec2 velCoord = velSample.quarter;
+#ifdef CBR_SINGLE_SAMPLE
     vec2 rawVel = texelFetch(u_Velocity, velCoord, 0).xy;
+#else
+    vec2 rawVel = texelFetch(u_Velocity, velCoord, velSample.sampleIdx).xy;
+#endif
     bool velFinite = !isinf(rawVel.x) && !isnan(rawVel.x) && !isinf(rawVel.y) && !isnan(rawVel.y);
     vec2 scaledVel = velFinite ? (rawVel * cam.u_VelocityScale) : vec2(0.0);
     velFinite = velFinite && !isinf(scaledVel.x) && !isnan(scaledVel.x) && !isinf(scaledVel.y) && !isnan(scaledVel.y);
@@ -336,7 +345,7 @@ void ResolvePixel(
     }
     // JitterCompensation (C-01 / H-01): Zero-velocity dampener and pre-clamp screen bounds test.
     float jitterDampener = (dot(velocity, velocity) < 1e-9) ? 0.0 : 1.0;
-    vec2 rawHistoryUV = uv - velocity - (pc.u_JitterDelta * (pc.u_JitterCompensation * jitterDampener));
+    vec2 rawHistoryUV = uv - velocity - (pc.u_JitterDelta * (pc.u_JitterCompensation * jitterDampener)) + cam.u_JitterOffset;
     bool offScreen = rawHistoryUV.x < 0.0 || rawHistoryUV.x > 1.0 || rawHistoryUV.y < 0.0 || rawHistoryUV.y > 1.0;
     vec2 minUV = 0.5 * pc.u_InvTargetResolution;
     vec2 maxUV = vec2(1.0) - minUV;
@@ -447,13 +456,15 @@ void ResolvePixel(
             finalColor = currentColor;
         }
     } else {
-        if (!isDisoccluded && historyColor.a > 0.0) {
-            finalColor = historyColor.rgb;
-        } else {
+        {
+            // H-02: blend valid history with the spatial estimate by u_HistoryWeight.
+            vec3 spatialColor = cardinalColor[0];
+            const bool needSpatial = isDisoccluded || historyColor.a <= 0.0 || pc.u_HistoryWeight < 0.999;
+            if (needSpatial) {
             // Spatial reconstruction from the 4 cardinal (natively shaded) neighbours.
             // When spatial fallback is disabled, copy the nearest cardinal neighbour directly (Item M-04).
             if (pc.u_EnableSpatialFallback == 0u) {
-                finalColor = cardinalColor[0];
+                spatialColor = cardinalColor[0];
                 spatialDepth = cardinalDepth[0];
             } else {
                 // Sony / Decima contour-directed edge resolve: combine luminance gradient and linear-depth boundary proxy
@@ -485,12 +496,18 @@ void ResolvePixel(
                 }
 
                 if (accumWeight > 1e-4) {
-                    finalColor = accumColor / accumWeight;
+                    spatialColor = accumColor / accumWeight;
                     spatialDepth = accumDepth / accumWeight;
                 } else {
-                    finalColor = isCurrentSampleActive ? currentColor : (cardinalColor[0] + cardinalColor[1] + cardinalColor[2] + cardinalColor[3]) * 0.25;
+                    spatialColor = isCurrentSampleActive ? currentColor : (cardinalColor[0] + cardinalColor[1] + cardinalColor[2] + cardinalColor[3]) * 0.25;
                     spatialDepth = isCurrentSampleActive ? currentDepth : (cardinalDepth[0] + cardinalDepth[1] + cardinalDepth[2] + cardinalDepth[3]) * 0.25;
                 }
+            }
+            } // needSpatial
+            if (!isDisoccluded && historyColor.a > 0.0) {
+                finalColor = mix(spatialColor, historyColor.rgb, clamp(pc.u_HistoryWeight, 0.0, 1.0));
+            } else {
+                finalColor = spatialColor;
             }
         }
     }
@@ -571,6 +588,11 @@ void ResolvePixel(
         finalColor = FetchColor(dbg);
     } else if (pc.u_DebugView == 5u) {
         finalColor = isCurrentSampleActive ? currentColor : (cardinalColor[0] + cardinalColor[1] + cardinalColor[2] + cardinalColor[3]) * 0.25;
+    } else if (pc.u_DebugView == 6u) {
+        if ((cam.u_CameraReserved & 32u) == 0u) {
+            vec3 hdr6 = max(finalColor * 1.15, vec3(0.0));
+            finalColor = hdr6 / (1.0 + hdr6);
+        }
     } else if (pc.u_DebugView == 7u) {
         // Mode 7: 2x MSAA Sub-Pixel Sample Difference Map
         ivec2 qCoord = clamp(pixelCoord >> 1, ivec2(0), max(ivec2(pc.u_TargetResolution * 0.5) - ivec2(1), ivec2(0)));

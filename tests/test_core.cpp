@@ -198,10 +198,13 @@ static void TestConfigMissingFileAndRoundTrip(const fs::path& dir) {
     // Verify DebugView = 7 (SampleDiff), Strategy A scoping flags & VelocityScale save/load round-trip cleanly
     const fs::path scopingIni = dir / "scoping.ini";
     WriteFile(scopingIni,
-        "[Reconstruction]\nVelocityScaleX = -1.0\nVelocityScaleY = 0.75\n"
+        "[General]\nInterceptFsr2 = false\n"
+        "[Reconstruction]\nVelocityScaleX = -1.0\nVelocityScaleY = 0.75\nSkipStage2Guide = true\n"
         "[Jitter]\nScopeSampleRateShading = false\nShiftOnlyGeometryPasses = false\n"
         "[Debug]\nDebugView = 7\n");
     CHECK(ConfigManager::Get().Load(scopingIni));
+    CHECK(!ConfigManager::Get().GetConfig().interceptFsr2);
+    CHECK(ConfigManager::Get().GetConfig().skipStage2Guide);
     CHECK(!ConfigManager::Get().GetConfig().scopeSampleRateShading);
     CHECK(!ConfigManager::Get().GetConfig().shiftOnlyGeometryPasses);
     CHECK(ConfigManager::Get().GetConfig().debugView == 7);
@@ -210,9 +213,13 @@ static void TestConfigMissingFileAndRoundTrip(const fs::path& dir) {
     const fs::path scopingRoundtrip = dir / "scoping_roundtrip.ini";
     CHECK(ConfigManager::Get().Save(scopingRoundtrip));
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
+    CHECK(!ConfigManager::Get().GetConfig().interceptFsr2); // default OFF (see config.h)
+    CHECK(!ConfigManager::Get().GetConfig().skipStage2Guide);
     CHECK(ConfigManager::Get().GetConfig().velocityScaleX == 1.0f);
     CHECK(ConfigManager::Get().GetConfig().velocityScaleY == 1.0f);
     CHECK(ConfigManager::Get().Load(scopingRoundtrip));
+    CHECK(!ConfigManager::Get().GetConfig().interceptFsr2);
+    CHECK(ConfigManager::Get().GetConfig().skipStage2Guide);
     CHECK(!ConfigManager::Get().GetConfig().scopeSampleRateShading);
     CHECK(!ConfigManager::Get().GetConfig().shiftOnlyGeometryPasses);
     CHECK(ConfigManager::Get().GetConfig().debugView == 7);

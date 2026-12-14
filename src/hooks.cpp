@@ -1,4 +1,5 @@
 #include "cbr/hooks.h"
+#include "cbr/hooks_fsr2.h"
 #include "cbr/logger.h"
 
 #if defined(_WIN32)
@@ -45,6 +46,7 @@ bool HookManager::Initialize() {
 }
 
 void HookManager::Shutdown() {
+    RemoveFsr2Hooks();
     UninstallVulkanHooks();
     UninstallDX12Hooks();
 #if defined(_WIN32)

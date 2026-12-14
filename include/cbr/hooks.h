@@ -35,4 +35,12 @@ private:
     std::atomic<bool> m_dx12Hooked{ false };
 };
 
+// Read-only lookup of tracked VkImage metadata (true VkFormat/samples/usage as
+// created through the hooks). Used by hooks_fsr2.cpp to avoid guessing Vulkan
+// formats from FfxSurfaceFormat (e.g. D32_SFLOAT_S8_UINT=130 vs R32_FLOAT=126).
+bool LookupTrackedVulkanImageMetadata(const void* vkImage,
+                                      uint32_t& outFormat,
+                                      uint32_t& outSamples,
+                                      uint32_t& outUsage);
+
 } // namespace cbr
