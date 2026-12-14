@@ -2675,7 +2675,7 @@ bool ReconstructionPass::DispatchVulkanInternal(void* vkCommandBuffer, uint32_t 
 
     // C-02: fail open if this slot's previous frame is still executing on the GPU
     // (descriptor update + UBO write below would otherwise race that CB).
-    if (!IsInFlightSlotRetired(frameIndex % kMaxInFlightFrames)) {
+    if (!IsInFlightSlotRetired(frameIndex % kMaxInFlightFrames, frameIndex)) {
         static std::atomic<bool> s_warnedSlotBusy{ false };
         if (!s_warnedSlotBusy.exchange(true)) {
             CBR_LOG_WARN("DispatchVulkan skipped: in-flight slot %u still executing on GPU (fail-open).", frameIndex % kMaxInFlightFrames);
@@ -2840,12 +2840,12 @@ bool ReconstructionPass::QueryRangeAvailable(void* queryPool, uint32_t firstQuer
     return res == 0;
 }
 
-bool ReconstructionPass::IsInFlightSlotRetired(uint32_t slot) {
+bool ReconstructionPass::IsInFlightSlotRetired(uint32_t slot, uint32_t currentFrameIndex) {
     if (slot >= kMaxInFlightFrames) return true;
     void* pool = m_vkQueryPools[slot];
     if (!pool) return true;
-    if (m_vkQueryRecorded[0][slot] && !QueryRangeAvailable(pool, 0u, 2u)) return false;
-    if (m_vkQueryRecorded[1][slot] && !QueryRangeAvailable(pool, 2u, 2u)) return false;
+    if (m_vkQueryRecorded[0][slot] && m_vkQueryLastFrame[0][slot] != currentFrameIndex && !QueryRangeAvailable(pool, 0u, 2u)) return false;
+    if (m_vkQueryRecorded[1][slot] && m_vkQueryLastFrame[1][slot] != currentFrameIndex && !QueryRangeAvailable(pool, 2u, 2u)) return false;
     return true;
 }
 
@@ -2891,7 +2891,8 @@ void ReconstructionPass::RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint3
     void* activeQueryPool = m_vkQueryPools[qpIdx];
     bool gpuTimestampReady = false;
     bool prevQueryPending = false;
-    if (activeQueryPool && m_vkQueryRecorded[sIdx][qpIdx] && pfnGetQueryPoolResults && m_vkTimestampPeriodNs > 0.0f) {
+    if (activeQueryPool && m_vkQueryRecorded[sIdx][qpIdx] && m_vkQueryLastFrame[sIdx][qpIdx] != frameIndex &&
+        pfnGetQueryPoolResults && m_vkTimestampPeriodNs > 0.0f) {
         uint64_t timestamps[2]{ 0, 0 };
         const int qRes = pfnGetQueryPoolResults(m_device, activeQueryPool, firstQuery, 2,
                                                 sizeof(timestamps), timestamps, sizeof(uint64_t),
@@ -2918,6 +2919,7 @@ void ReconstructionPass::RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint3
     if (canRecordGpuTs) {
         pfnCmdWriteTimestamp(vkCommandBuffer, kVkPipelineStageComputeShaderBit, activeQueryPool, firstQuery + 1u);
         m_vkQueryRecorded[sIdx][qpIdx] = true;
+        m_vkQueryLastFrame[sIdx][qpIdx] = frameIndex;
     }
 
     if (!gpuTimestampReady) {
@@ -2939,7 +2941,7 @@ bool ReconstructionPass::ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer
         !gameColorImage || !swapchainImage) {
         return false;
     }
-    if (!IsInFlightSlotRetired(frameIndex % kMaxInFlightFrames)) return false; // C-02 fail-open
+    if (!IsInFlightSlotRetired(frameIndex % kMaxInFlightFrames, frameIndex)) return false; // C-02 fail-open
 
     EnsureInitialLayoutsTransitioned(vkCommandBuffer);
 
@@ -3159,7 +3161,7 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
         renderWidth == 0u || renderHeight == 0u || outputWidth == 0u || outputHeight == 0u) {
         return false;
     }
-    if (!IsInFlightSlotRetired(frameIndex % kMaxInFlightFrames)) return false; // C-02 fail-open
+    if (!IsInFlightSlotRetired(frameIndex % kMaxInFlightFrames, frameIndex)) return false; // C-02 fail-open
 
     const auto& res = RenderTargetManager::Get().GetVulkanResources();
     const auto dims = RenderTargetManager::Get().GetDimensions();
@@ -3367,7 +3369,7 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
         return false;
     }
     // C-02: before ANY barrier/copy is recorded, so a busy slot fails open cleanly.
-    if (!IsInFlightSlotRetired(frameIndex % kMaxInFlightFrames)) return false;
+    if (!IsInFlightSlotRetired(frameIndex % kMaxInFlightFrames, frameIndex)) return false;
 
     EnsureInitialLayoutsTransitioned(vkCommandBuffer);
 
@@ -3860,7 +3862,7 @@ void ReconstructionPass::DispatchVulkanTonemapPresent(void* vkCommandBuffer, uin
         !RenderTargetManager::Get().AreVulkanResourcesCreated()) {
         return;
     }
-    if (!IsInFlightSlotRetired(frameIndex % kMaxInFlightFrames)) return; // C-02 fail-open
+    if (!IsInFlightSlotRetired(frameIndex % kMaxInFlightFrames, frameIndex)) return; // C-02 fail-open
 
     EnsureInitialLayoutsTransitioned(vkCommandBuffer);
 
