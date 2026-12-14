@@ -445,9 +445,9 @@ float DecodeRg11B10Channel(uint32_t bits, int shift, int totalBits) {
 // historyColor is now B10G11R11 (4 B/px, alpha synthesized as 1).
 void LoadHistoryPixel(const void* mapped, size_t pixelIdx, float out[4]) {
     const uint32_t packed = static_cast<const uint32_t*>(mapped)[pixelIdx];
-    out[0] = DecodeRg11B10Channel(packed, 21, 10); // R10 (bits 31:21)
-    out[1] = DecodeRg11B10Channel(packed, 10, 11); // G11 (bits 20:10)
-    out[2] = DecodeRg11B10Channel(packed, 0, 10);  // B10 (bits 9:0)
+    out[0] = DecodeRg11B10Channel(packed, 0, 11);  // R11 (bits 10:0)
+    out[1] = DecodeRg11B10Channel(packed, 11, 11); // G11 (bits 21:11)
+    out[2] = DecodeRg11B10Channel(packed, 22, 10); // B10 (bits 31:22)
     out[3] = 1.0f;
 }
 
