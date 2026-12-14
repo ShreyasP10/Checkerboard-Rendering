@@ -52,7 +52,7 @@ layout(set = 0, binding = 4) uniform sampler2DMS u_Velocity;
 
 // Full-resolution reconstructed output target (B10G11R11_UFLOAT_PACK32: half the
 // bandwidth of RGBA16F; no alpha channel, so history validity uses the depth sentinel)
-layout(set = 0, binding = 5, rg11b10f) writeonly uniform image2D u_OutputImage;
+layout(set = 0, binding = 5, r11f_g11f_b10f) writeonly uniform image2D u_OutputImage;
 
 // Full-resolution depth written for the NEXT frame's disocclusion test (becomes u_HistoryDepth)
 layout(set = 0, binding = 6, r32f) writeonly uniform image2D u_OutputDepth;
