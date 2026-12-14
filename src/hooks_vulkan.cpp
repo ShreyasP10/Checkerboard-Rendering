@@ -359,6 +359,8 @@ struct MinimalVkPhysicalDeviceFeatures {
 };
 static_assert(sizeof(MinimalVkPhysicalDeviceFeatures) == 220, "VkPhysicalDeviceFeatures ABI size mismatch");
 constexpr size_t kVkFeatureSampleRateShadingIndex = 6u;
+// index 29 = shaderStorageImageExtendedFormats (gates B10G11R11 storage images)
+constexpr size_t kVkFeatureShaderStorageImageExtendedFormatsIndex = 29u;
 
 struct MinimalVkPhysicalDeviceFeatures2 {
     uint32_t                      sType; // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000
@@ -1592,6 +1594,7 @@ ResetScenePassConfirmation();
 
     bool sampleRateSupported = false;
     bool float16Supported = false;
+    bool storageImageExtendedSupported = false;
     uint32_t physApiVersion = 0u;
     if (physicalDevice) {
         PFN_vkGetPhysicalDeviceFeatures pfnGetFeats = nullptr;
@@ -1632,6 +1635,8 @@ ResetScenePassConfirmation();
             MinimalVkPhysicalDeviceFeatures supported{};
             pfnGetFeats(physicalDevice, &supported);
             sampleRateSupported = (supported.features[kVkFeatureSampleRateShadingIndex] != 0u);
+            storageImageExtendedSupported =
+                (supported.features[kVkFeatureShaderStorageImageExtendedFormatsIndex] != 0u);
         }
         constexpr uint32_t kVkApiVersion11 = (1u << 22) | (1u << 12);
         if (physApiVersion >= kVkApiVersion11 && pfnGetFeats2) {
@@ -1650,6 +1655,8 @@ ResetScenePassConfirmation();
             MinimalVkPhysDevFeatures2Query qF2{ 1000059000u, &qF16, {} };
             pfnGetFeats2(physicalDevice, &qF2);
             float16Supported = (qF16.shaderFloat16 != 0u);
+            storageImageExtendedSupported = storageImageExtendedSupported ||
+                (qF2.features.features[kVkFeatureShaderStorageImageExtendedFormatsIndex] != 0u);
         }
     }
 
@@ -1664,6 +1671,7 @@ ResetScenePassConfirmation();
     bool extFloat16Int8Found = false;
     bool sampleRateShadingEnabled = false;
     bool float16Enabled = false;
+    bool storageImageExtendedEnabled = false;
     bool hasF16Int8Node = false;
     bool hasVk12FeaturesNode = false;
     MinimalVkDeviceCreateInfo modDevInfo{};
@@ -1780,6 +1788,63 @@ ResetScenePassConfirmation();
                     sampleRateShadingEnabled = true;
                 }
             }
+            // shaderStorageImageExtendedFormats gates storage-image use of the
+            // B10G11R11 history format (r11f_g11f_b10f), so enable it whenever the
+            // device supports it, independent of MSAA mode (unlike sample-rate above).
+            if (storageImageExtendedSupported) {
+                if (modDevInfo.pEnabledFeatures != nullptr) {
+                    if (modDevInfo.pEnabledFeatures != &modFeatures) {
+                        std::memcpy(&modFeatures, modDevInfo.pEnabledFeatures, sizeof(modFeatures));
+                    }
+                    modFeatures.features[kVkFeatureShaderStorageImageExtendedFormatsIndex] = 1u;
+                    modDevInfo.pEnabledFeatures = &modFeatures;
+                    useModifiedDevInfo = true;
+                    storageImageExtendedEnabled = true;
+                } else if (modDevInfo.pNext != nullptr) {
+                    uint32_t headSType = 0u;
+                    std::memcpy(&headSType, modDevInfo.pNext, sizeof(headSType));
+                    if (headSType == kVkStructureTypePhysicalDeviceFeatures2) {
+                        if (modDevInfo.pNext != &modFeatures2) {
+                            std::memcpy(&modFeatures2, modDevInfo.pNext, sizeof(modFeatures2));
+                        }
+                        modFeatures2.features.features[kVkFeatureShaderStorageImageExtendedFormatsIndex] = 1u;
+                        modDevInfo.pNext = &modFeatures2;
+                        useModifiedDevInfo = true;
+                        storageImageExtendedEnabled = true;
+                    } else {
+                        // Features2 deeper in the chain (or absent): only allocate
+                        // pEnabledFeatures when no Features2 node exists at all.
+                        bool chainHasFeatures2 = false;
+                        const void* cursor = modDevInfo.pNext;
+                        for (int hop = 0; hop < 16 && cursor != nullptr; ++hop) {
+                            uint32_t nodeSType = 0u;
+                            std::memcpy(&nodeSType, cursor, sizeof(nodeSType));
+                            if (nodeSType == kVkStructureTypePhysicalDeviceFeatures2) { chainHasFeatures2 = true; break; }
+                            struct MinimalVkBaseInStructure2 { uint32_t sType; const void* pNext; };
+                            MinimalVkBaseInStructure2 base{};
+                            std::memcpy(&base, cursor, sizeof(base));
+                            cursor = base.pNext;
+                        }
+                        if (!chainHasFeatures2) {
+                            modFeatures = {};
+                            modFeatures.features[kVkFeatureShaderStorageImageExtendedFormatsIndex] = 1u;
+                            modDevInfo.pEnabledFeatures = &modFeatures;
+                            useModifiedDevInfo = true;
+                            storageImageExtendedEnabled = true;
+                        } else {
+                            CBR_LOG_WARN("shaderStorageImageExtendedFormats: Features2 node is not at chain head; leaving game-managed feature state untouched.");
+                        }
+                    }
+                } else {
+                    modFeatures = {};
+                    modFeatures.features[kVkFeatureShaderStorageImageExtendedFormatsIndex] = 1u;
+                    modDevInfo.pEnabledFeatures = &modFeatures;
+                    useModifiedDevInfo = true;
+                    storageImageExtendedEnabled = true;
+                }
+            } else {
+                CBR_LOG_WARN("Physical device does not support shaderStorageImageExtendedFormats; B10G11R11 history storage images may fail pipeline creation.");
+            }
             constexpr uint32_t kVkApiVersion11 = (1u << 22) | (1u << 12);
             constexpr uint32_t kVkApiVersion12 = (1u << 22) | (2u << 12);
             // physApiVersion is the DRIVER's max version, not the game's instance version:
@@ -1844,6 +1909,7 @@ ResetScenePassConfirmation();
         res = g_Original_vkCreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
         sampleRateShadingEnabled = false;
         float16Enabled = false;
+        storageImageExtendedEnabled = false;
     }
     if (res == 0 && pDevice && *pDevice) {
         g_activeDevice.store(*pDevice, std::memory_order_release);
@@ -1856,9 +1922,10 @@ ResetScenePassConfirmation();
         const char* effStrat = (devCfg.samplingStrategy == SamplingStrategy::StrategyB && extSampleLocationsFound)
                                    ? "StrategyB"
                                    : "StrategyA";
-        CBR_LOG_INFO("vkCreateDevice succeeded: device=%p (physDev=%p, sampleRateShading=%d, float16=%d[sup=%d], extSampleLocations=%d, requestedStrategy=%s, effectiveStrategy=%s).",
+        CBR_LOG_INFO("vkCreateDevice succeeded: device=%p (physDev=%p, sampleRateShading=%d, float16=%d[sup=%d], storageExtFmt=%d[sup=%d], extSampleLocations=%d, requestedStrategy=%s, effectiveStrategy=%s).",
                      *pDevice, physicalDevice, sampleRateShadingEnabled ? 1 : 0,
                      float16Enabled ? 1 : 0, float16Supported ? 1 : 0,
+                     storageImageExtendedEnabled ? 1 : 0, storageImageExtendedSupported ? 1 : 0,
                      extSampleLocationsFound ? 1 : 0, reqStrat, effStrat);
         InstallFsr2Hooks();
         if (devCfg.samplingStrategy == SamplingStrategy::StrategyB && !extSampleLocationsFound) {
