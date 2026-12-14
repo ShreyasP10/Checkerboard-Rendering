@@ -427,9 +427,11 @@ float HalfToFloat(uint16_t h) {
     return out;
 }
 
-// Decode one B10G11R11_UFLOAT_PACK32 channel (5-bit exponent, bias 15, no sign).
-float DecodeRg11B10Channel(uint32_t bits, int shift, int mantBits) {
-    const uint32_t chanMask = (mantBits == 11) ? 0xFFFFu : 0x7FFFu;
+// Decode one B10G11R11_UFLOAT_PACK32 channel: totalBits includes the 5-bit
+// exponent (bias 15, no sign), so mantissa bits = totalBits - 5 (5 or 6).
+float DecodeRg11B10Channel(uint32_t bits, int shift, int totalBits) {
+    const int mantBits = totalBits - 5;
+    const uint32_t chanMask = (1u << totalBits) - 1u;
     const uint32_t chan = (bits >> shift) & chanMask;
     const uint32_t exp = (chan >> mantBits) & 0x1Fu;
     const uint32_t man = chan & ((1u << mantBits) - 1u);
