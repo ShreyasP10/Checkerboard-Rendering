@@ -1133,6 +1133,36 @@ inline void ResetScenePassConfirmation() {
     g_candidateSceneRpLastFrame.store(0xFFFFFFFFu, std::memory_order_release);
 }
 
+// H-01 gate shared by the downscale paths (immediate vkCmdSetViewport/Scissor
+// rewrite and the deferred rewrite in FinalizeCandidatePassBegin). The dispatch
+// gate in vkCmdEndRenderPass only dispatches once the pass is confirmed, so
+// downscaling must be withheld until confirmation is certain for THIS pass
+// instance; otherwise the scene is squeezed into the quarter viewport while no
+// reconstruction runs (the old code did exactly that for the first two frames
+// of every new candidate RP, and after every confirmation reset).
+// "Certain" means one of:
+//   - the RP is already the verified scene RP, or the user pinned it via
+//     ForcedSceneRenderPassHandle (EndRenderPass confirms those immediately);
+//   - the RP is the current candidate with streak >= 2 from earlier frames and
+//     this pass instance is in a new frame, so EndRenderPass will increment
+//     the streak to 3 and confirm (mirroring that code exactly, including the
+//     same-frame no-increment rule), allowing dispatch in this same frame.
+// A null RP (dynamic rendering, where the EndRenderPass H-01 block is skipped
+// entirely) keeps the legacy always-allowed behaviour so both gates stay aligned.
+inline bool ScenePassDownscaleConfirmed(const void* activeRp) {
+    if (!activeRp) return true;
+    if (g_verifiedSceneRenderPass.load(std::memory_order_acquire) == activeRp) return true;
+    if (g_candidateSceneRenderPass.load(std::memory_order_acquire) == activeRp) {
+        const uint32_t streak = g_candidateSceneRpStreak.load(std::memory_order_acquire);
+        if (streak >= 3u) return true;
+        const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+        return streak >= 2u &&
+               g_candidateSceneRpLastFrame.load(std::memory_order_acquire) != curFrame;
+    }
+    const uint64_t forcedRp = CBREngine::Get().GetCachedFrameConfig().forcedSceneRenderPassHandle;
+    return forcedRp != 0u && forcedRp == reinterpret_cast<uint64_t>(activeRp);
+}
+
 // FSR2 lazy-install retry state (file-scope so UninstallVulkanHooks can reset it).
 static std::atomic<bool>     g_fsr2InstallDone{ false };
 static std::atomic<uint32_t> g_fsr2PresentTick{ 0 };
@@ -1342,6 +1372,11 @@ inline bool CanDownscaleCommandBuffer(void* commandBuffer) {
     void* verifiedRp = g_verifiedSceneRenderPass.load(std::memory_order_acquire);
     void* activeRp   = slot->activeRenderPass.load(std::memory_order_acquire);
     if (verifiedRp != nullptr && activeRp != nullptr && activeRp != verifiedRp) {
+        return false;
+    }
+    // H-01: never downscale before the EndRenderPass confirmation gate will
+    // dispatch for this pass instance (see ScenePassDownscaleConfirmed).
+    if (!ScenePassDownscaleConfirmed(activeRp)) {
         return false;
     }
     return true;
@@ -2635,6 +2670,7 @@ void Hooked_vkCmdSetScissorWithCountEXT(void* commandBuffer, uint32_t scissorCou
 struct BeginPassQualifyResult {
     PassSlot*         slot{ nullptr };
     bool              passCandidate{ false };
+    bool              downscaleConfirmed{ false };
     bool              nativeQuarter2xShift{ false };
     bool              restoreViewport{ false };
     bool              restoreScissor{ false };
@@ -3057,6 +3093,11 @@ inline BeginPassQualifyResult PrepareCandidatePassBegin(void* commandBuffer,
                                !resolved.colorIsSwapchain &&
                                !CBREngine::Get().HasDispatchedThisFrame() &&
                                (!verifiedRp || !renderPass || renderPass == verifiedRp);
+    // H-01: passCandidate only describes tracking/qualification; the deferred
+    // viewport/scissor rewrite in FinalizeCandidatePassBegin must additionally
+    // wait for ScenePassDownscaleConfirmed so it never downscales a pass that
+    // EndRenderPass will refuse to dispatch (unconfirmed streak < 3).
+    const bool downscaleConfirmed = passCandidate && ScenePassDownscaleConfirmed(renderPass);
     const bool isFullscreenSingleTargetQuad =
         CBREngine::Get().GetCachedFrameConfig().shiftOnlyGeometryPasses &&
         resolved.rpTracked &&
@@ -3127,12 +3168,16 @@ inline BeginPassQualifyResult PrepareCandidatePassBegin(void* commandBuffer,
     slot->rpCandidateGeometryPass.store(candidateAllowed, std::memory_order_release);
     slot->isCandidateActive.store(passCandidate, std::memory_order_release);
     out.passCandidate = passCandidate;
+    out.downscaleConfirmed = downscaleConfirmed;
     out.nativeQuarter2xShift = nativeQuarter2xShift;
     return out;
 }
 
 inline void FinalizeCandidatePassBegin(void* commandBuffer, const BeginPassQualifyResult& q) {
-    if (q.slot && (q.passCandidate || q.nativeQuarter2xShift)) {
+    // H-01: passCandidate alone must not downscale; require the same
+    // confirmation predicate as CanDownscaleCommandBuffer (native-quarter
+    // shift is exempt: the EndRenderPass H-01 block never applies there).
+    if (q.slot && (q.nativeQuarter2xShift || (q.passCandidate && q.downscaleConfirmed))) {
         if (q.slot->hasSavedViewport.load(std::memory_order_acquire)) {
             const auto dims = RenderTargetManager::Get().GetDimensions();
             const float shiftX = ComputeStrategyJitterOrSampleLoc(commandBuffer);
@@ -3886,7 +3931,13 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                 }
             }
 
-            if (isScenePass && !colorIsSwapchain) {
+            // Require an actual quarter downscale for this pass instance: a merely
+            // extent-matching (full-res) pass must fail open to native rendering
+            // instead of reconstructing from full-resolution input as if it were
+            // quarter-resolution checkerboard data. The downscale paths above now
+            // only fire when this dispatch is certain to be reached (H-01), so
+            // the two gates cannot diverge in either direction.
+            if (isScenePass && downscaled && !colorIsSwapchain) {
                 if (activeRp) {
                     g_verifiedSceneRenderPass.store(activeRp, std::memory_order_release);
                 }
