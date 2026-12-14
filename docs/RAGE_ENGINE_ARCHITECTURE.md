@@ -27,13 +27,18 @@ While Rockstar's internal **RAGE Technology Group** (Rockstar San Diego, formerl
 - **CBR Mod Implementation**: In `shaders/cbr_reconstruct.comp`, the depth linearization function handles this directly (and caches cardinal linearized depths in `cardinalLinear[4]` for Step-5 spatial fallback):
   ```glsl
   float LinearizeDepth(float d) {
+      if (isnan(d) || isinf(d) || pc.u_DepthNear <= 0.0) return uintBitsToFloat(0x7fc00000u); // quiet NaN
       float n = pc.u_DepthNear;
       float f = pc.u_DepthFar;
-      if (pc.u_DepthMode == 1u) {
-          if (f <= 0.0) return n / max(d, 1e-7); // Infinite far plane Reversed-Z
-          return (n * f) / max(f + d * (n - f), 1e-7);
+      if (pc.u_DepthMode == 1u) { // Reversed-Z: 1.0 near -> 0.0 far (0.0 = infinite far plane)
+          if (f <= 0.0) return n / max(d, 1e-7);
+          float denom = (n + d * (f - n));
+          if (abs(denom) < 1e-7 || isnan(denom) || isinf(denom)) return uintBitsToFloat(0x7fc00000u);
+          return (n * f) / denom;
       }
-      return (n * f) / max(f - d * (f - n), 1e-7);
+      float denom = (f - d * (f - n)); // Standard-Z: 0.0 near -> 1.0 far
+      if (abs(denom) < 1e-7 || isinf(denom) || isnan(denom)) return uintBitsToFloat(0x7fc00000u);
+      return (n * f) / denom;
   }
   ```
   And `include/cbr/depth_convention.h` sets `DepthConvention::Reversed`, ensuring bilateral depth weighting and disocclusion detection operate in true linear metric space.
@@ -47,12 +52,7 @@ In RDR2, RAGE never binds a standalone depth format (`D32_SFLOAT`) for the main 
 - `0x07`: Sky dome and distant atmospheric background
 
 Downstream lighting passes (such as local lantern light cones, foliage lighting, and skin SSS) read this stencil byte via stencil test masking to apply material-specific shaders without branching.
-- **CBR Mod Implementation**: In `src/hooks_vulkan.cpp`, copying depth into `quarterDepth` strictly isolates `VK_IMAGE_ASPECT_DEPTH_BIT` (`2u`) without requesting `VK_IMAGE_ASPECT_STENCIL_BIT` (`4u`):
-  ```cpp
-  const uint32_t srcDepthAspect = (depthAspect & 2u) ? 2u : depthAspect;
-  const uint32_t dstDepthAspect = (res.quarterDepth.aspectMask & 2u) ? 2u : res.quarterDepth.aspectMask;
-  ```
-  This satisfies Vulkan validation rule `VUID-VkImageCopy-aspectMask-00142` while preserving the game's native stencil buffer untouched for deferred lighting.
+- **CBR Mod Implementation**: In `src/hooks_vulkan.cpp` and `src/render_target_manager.cpp`, copying depth isolates `VK_IMAGE_ASPECT_DEPTH_BIT` (`2u`) for `VkImageView`s and `vkCmdCopyImage`, while memory layout transitions (`GetBarrierDepthAspect`) supply `VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT` (`6u`) for `D24_UNORM_S8_UINT` (`129`) and `D32_SFLOAT_S8_UINT` (`130`) per Vulkan validation rules (`VUID-VkImageMemoryBarrier-image-03320` / `VUID-VkImageCopy-aspectMask-00142`), and Stage 1 Zero-Copy (`zeroCopy=1`) binds RDR2's `SAMPLED_BIT` depth image via a cached depth-only `VkImageView` without altering the stencil byte.
 
 ### C. Temporal-First Under-Sampling
 RAGE 8 was engineered around the PS4 Pro's hardware 2× MSAA checkerboard pipeline and temporal accumulation:
@@ -71,11 +71,11 @@ When `RDR2.exe` records a frame on Vulkan, it executes the following stages in s
 |---|---|---|---|---|
 | **1** | **Resource Streaming & Mud/Snow POM Map** | $2048\times 2048$ R16_UNORM | ~10–50 | **Ignored by CBR**: Viewport dimensions do not match full scene (`w != dims.fullWidth`) and draw count fails `drawThresholdMet`. Accumulates dynamic terrain deformation (footprints, wagon ruts). |
 | **2** | **Dynamic Environment Cubemap (6 Faces)** | $128\times 128$ per face (`RGBA8_SRGB`, `RGBA8_UNORM`, `D32S8` $\to$ `R11G11B10_FLOAT`) | ~30 / face | **Ignored by CBR**: Extent filter `extentMatchesMainScene == false` rejects 128×128 / 512×512 cubemap faces, preventing probe passes from corrupting temporal history. |
-| **3** | **Terrain Depth Pre-Pass & G-Buffer Pass** | Full or `1/2` Native Res (`D32S8` + 5 MRTs) | 12 – 3,000+ | **Primary Geometry Target**: `ScopeSampleRateShading` enables 2× sample shading on depth-writing / MRT pipelines; Strategy A shifts multi-draw geometry passes cleanly while full-res path downscales `vkCmdSetViewport`. |
-| **4** | **Shadow Map Array Generation** | 2D Texture Arrays & Cube Arrays (`D16_UNORM` / `D32_SFLOAT`) | 200 – 1,500 | **Filtered out by CBR**: `RecordTrackedRenderPass` verifies `hasHdrColor == true`; depth-only passes are discarded so shadow cascades never trigger reconstruction. |
-| **5** | **Deferred Lighting / Utility Quads (SSAO, SSR, Volumetrics)** | Half / Quarter Res | 1 – 5 each | **Scoped Out of Shift & 2× Shading**: `ShiftOnlyGeometryPasses` excludes single-target fullscreen passes (`maxDrawsSeen <= 2`), and `ScopeSampleRateShading` keeps non-depth-writing deferred lighting at 1× shader invocations. |
-| **6** | **HDR Lighting + MSAA Velocity (`#018`, `R16G16_SFLOAT`)** | Target Res (`R16G16B16A16_SFLOAT`, `R16G16_SFLOAT`) | 10 – 150 | **Captured & Resolved**: 2×/4× MSAA `R16G16_SFLOAT` velocity resolves via `vkCmdResolveImage` into `res.velocity` (`1x`); HDR color + `D32S8` depth feed Stage 1 (`cbr_reconstruct.spv`). |
-| **7** | **Forward Shading Stage & Mid-Frame Dispatch** | Main HDR Color + `D32S8` Depth | 8 – 400 | **Reconstruction Anchor**: `draws >= 8u` gates mid-frame compute on full-res interception; in native-quarter (`1/2`) mode, Stage 1 captures before post-FX and Stage 2 composites over the graded swapchain guide. |
+| **3** | **Terrain Depth Pre-Pass & G-Buffer Pass** | Full or `1/2` Native Res (`D32S8` + 5 MRTs) | 12 – 3,000+ | **Primary Geometry Target**: `ScopeSampleRateShading` enables 2× sample shading on depth-writing / MRT / HDR-2× pipelines (and `RecordTrackedRenderPass` tracks `hasMsaa2x` on depth pre-passes); Strategy A (`-0.5f * shiftDir`) shifts primary & secondary CB geometry passes identically. |
+| **4** | **Shadow Map Array Generation** | 2D Texture Arrays & Cube Arrays (`D16_UNORM` / `D32_SFLOAT`) | 200 – 1,500 | **Filtered out by CBR**: `RecordTrackedRenderPass` verifies `hasHdrColor == true` for scene capture; shadow cascades never trigger reconstruction. |
+| **5** | **Deferred Lighting / Utility Quads (SSAO, SSR, Volumetrics)** | Half / Quarter Res | 1 – 5 each | **Scoped Out of Shift & 2× Shading**: `ShiftOnlyGeometryPasses` excludes single-target fullscreen passes (`maxDrawsSeen <= 2`), and `ScopeSampleRateShading` keeps non-depth-writing fullscreen lighting at 1× shader invocations (`rpHdr2x` keeps 2× deferred lighting pipelines at sample rate when active). |
+| **6** | **HDR Lighting + MSAA Velocity (`#018`/`#019`, `R16G16_SFLOAT`)** | Target Res (`R16G16B16A16_SFLOAT`, `R16G16_SFLOAT`) | 10 – 150 | **Zero-Copy Captured & Per-Sample Velocity**: `res.velocity` is allocated at `dims.msaaSamples` (RG16F × samples) and sampled per-sample via `sampler2DMS` / `texelFetch(u_Velocity, velCoord, sampleIdx)`; `vkCmdResolveImage`/blit is only used on the 1× spatial path. When `VK_IMAGE_USAGE_SAMPLED_BIT` is present, HDR color + `D32S8` depth bind directly into Stage 1 via Zero-Copy `VkImageView`s (`cbr_reconstruct[_fp16].spv`). |
+| **7** | **Forward Shading Stage & Mid-Frame Dispatch** | Main HDR Color + `D32S8` Depth | 8 – 400 | **Reconstruction Anchor**: `draws >= 8u` gates mid-frame compute on full-res interception; in native-quarter (`1/2`) mode, Stage 1 reconstructs pre-post-FX HDR and Stage 2 (`cbr_guided_present[_fp16].spv`) composites over the graded swapchain guide. |
 | **8** | **Post-Processing, 7-Mip Bloom & UI/HUD** | Full Target Res (`R11G11B10_FLOAT` $\to$ Swapchain Backbuffer) | 20 – 200 | **Runs at Native Resolution**: Tonemapping, bloom, and UI overlay execute at unscaled display resolution ($1280\times 720$, $1920\times 1080$, or $3840\times 2160$), keeping text and HUD razor-sharp. |
 
 ---
@@ -117,30 +117,39 @@ Based on architectural breakdowns comparing **Death Stranding (Decima Engine / P
 - **The Issue in PS4 Pro CBR**: Standard 4-neighbor cardinal cross sampling (Left, Right, Up, Down) is densest horizontally and vertically, but structurally sparsest along $45^\circ$ diagonals. When history disoccludes, thin diagonal geometry (Saint Denis telegraph wires, wagon wheel spokes, gun barrels) exhibits stair-step aliasing.
 - **The Solution**: Step 5 calculates color gradients across opposite cardinal pairs to measure local edge orientation:
   ```glsl
-  vec3 horizDiff = abs(cardinalColor[0] - cardinalColor[1]);
-  vec3 vertDiff  = abs(cardinalColor[2] - cardinalColor[3]);
-  float horizGrad = dot(horizDiff, vec3(0.299, 0.587, 0.114));
-  float vertGrad  = dot(vertDiff,  vec3(0.299, 0.587, 0.114));
-  float dirBias[4] = float[](
-      1.0 / (1.0 + horizGrad * 8.0), // Left
-      1.0 / (1.0 + horizGrad * 8.0), // Right
-      1.0 / (1.0 + vertGrad  * 8.0), // Up
-      1.0 / (1.0 + vertGrad  * 8.0)  // Down
-  );
+  CBR_F16V3 horizDiff = abs(c0m - c1m);
+  CBR_F16V3 vertDiff  = abs(c2m - c3m);
+  CBR_F16V3 kDirLuma  = CBR_F16V3(CBR_F16_C(0.299), CBR_F16_C(0.587), CBR_F16_C(0.114));
+  CBR_F16 horizGrad = dot(horizDiff, kDirLuma);
+  CBR_F16 vertGrad  = dot(vertDiff,  kDirLuma);
+  float depthGradH = abs(cardinalLinear[0] - cardinalLinear[1]) / max(min(cardinalLinear[0], cardinalLinear[1]), 1e-5);
+  float depthGradV = abs(cardinalLinear[2] - cardinalLinear[3]) / max(min(cardinalLinear[2], cardinalLinear[3]), 1e-5);
+  CBR_F16 horizEdge = min(horizGrad + CBR_F16(clamp(depthGradH, 0.0, 2.0)), CBR_F16_C(32.0));
+  CBR_F16 vertEdge  = min(vertGrad  + CBR_F16(clamp(depthGradV, 0.0, 2.0)), CBR_F16_C(32.0));
+  CBR_F16 wH = CBR_F16_C(1.0) / (CBR_F16_C(1.0) + horizEdge * horizEdge * CBR_F16_C(64.0));
+  CBR_F16 wV = CBR_F16_C(1.0) / (CBR_F16_C(1.0) + vertEdge  * vertEdge  * CBR_F16_C(64.0));
+  float dirBias[4] = float[](float(wH), float(wH), float(wV), float(wV));
   ```
   Interpolation weights preferentially follow the contour with lower gradient (along the edge) rather than blurring across it, preserving thin diagonal wires cleanly.
 
-### Upgrade C: Dual-Metric Hair, Beard & Moss Disocclusion Fix
+### Upgrade C: Multi-Metric Hair, Beard & Moss Disocclusion Fix (Average / Closest / Coplanar + Skybox)
 - **The Issue in PS4 Pro CBR**: RDR2 renders hair cards, beards, horse manes, and moss using alpha-to-coverage / stippled dither masks where adjacent pixels intentionally alternate between foreground hair depth ($0.5\,\text{m}$) and background sky/skin depth ($50.0\,\text{m}$). On reconstructed pixels, averaging cardinal depths produces a false intermediate depth ($25.25\,\text{m}$), causing Step 3 to falsely trigger disocclusion (`depthDelta > dynamicTolerance`), discarding temporal history and leaving a raw 1-pixel checkerboard pattern on Arthur's beard and hair.
-- **The Solution**: In Step 1, inactive pixels track the closest foreground cardinal linear depth (`closestCardinalLin = min(closestCardinalLin, lin)`). In Step 3, the depth disocclusion delta tests both average and closest depth:
+- **The Solution**: In Step 1, inactive pixels track the closest foreground cardinal linear depth (`closestCardinalLin = min(closestCardinalLin, lin)`). In Step 3, the depth disocclusion delta tests average, closest, and coplanar-cardinal-pair depth, and any skybox/foreground transition forces disocclusion:
   ```glsl
   float deltaAvg     = abs(currentLinear - prevLin) / max(currentLinear, 1e-5);
   float deltaClosest = abs(closestCardinalLin - prevLin) / max(closestCardinalLin, 1e-5);
-  depthDelta = isCurrentSampleActive ? deltaAvg : min(deltaAvg, deltaClosest);
+  float coplanarLin  = (abs(cardinalLinear[0] - cardinalLinear[1]) < abs(cardinalLinear[2] - cardinalLinear[3]))
+      ? (0.5 * (cardinalLinear[0] + cardinalLinear[1]))
+      : (0.5 * (cardinalLinear[2] + cardinalLinear[3]));
+  float deltaCoplanar = abs(coplanarLin - prevLin) / max(coplanarLin, 1e-5);
+  depthDelta = isCurrentSampleActive ? deltaAvg : min(min(deltaAvg, deltaClosest), deltaCoplanar);
+  bool currIsSky = (pc.u_DepthMode == 1u) ? (currentDepth <= 1e-6) : (currentDepth >= 1.0 - 1e-6);
+  bool prevIsSky = (pc.u_DepthMode == 1u) ? (previousDepth <= 1e-6) : (previousDepth >= 1.0 - 1e-6);
+  bool skyboxTransition = (currIsSky != prevIsSky);
   ```
-  Stippled hair and foliage matching either average depth or individual foreground hair strands remain temporally accumulated, eliminating checkerboard holes on hair and beards.
+  Stippled hair and foliage matching the active-sample average depth, the closest foreground strand, or the coplanar cardinal-pair depth remain temporally accumulated, eliminating checkerboard holes on hair and beards. A `currIsSky != prevIsSky` skybox/foreground transition always forces disocclusion so the infinite-far Reversed-Z sky cannot smear across geometry.
 
-### Upgrade D: Stage-2 Guided Present (`18×18` Seam-Free RCAS & Luminance/Chroma Fusion)
-- **The Issue in PS4 Pro / Early Single-Pass Composite:** Running RCAS recursively into Stage 1's temporal history rings/sharpens feedback across frames, while a `540p` EASU + `±0.20` Laplacian present pass throws away Stage 1's full-res texture and chromatic detail and suffers 16×16 tile border clamping seams.
-- **The Solution:** During two-stage native-quarter composite, Stage 1 suppresses RCAS (`sharpeningStrength = 0.0f` in UBO) to keep temporal history clean, and standalone [`shaders/cbr_guided_present.comp`](../shaders/cbr_guided_present.comp) transfers Stage 1's bandwidth-matched HDR-to-SDR luminance ratio and high-frequency chroma delta onto RAGE's graded swapchain guide, followed by a seam-free **`18×18` `s_rcasTile[324]`** display-space RCAS pass whenever `SharpeningStrength > 0.0`.
+### Upgrade D: Stage-2 Guided Present (`cbr_guided_present.comp`, Mode-0 Chroma/Contrast & `18×18` RCAS)
+- **The Issue in PS4 Pro / Early Single-Pass Composite:** Running RCAS recursively into Stage 1's temporal history rings/sharpens feedback across frames, while a `540p` EASU + `±0.20` Laplacian present pass discards Stage 1's full-res texture and chromatic detail and suffers 16×16 tile border clamping seams.
+- **The Solution:** During two-stage native-quarter composite, Stage 1 suppresses RCAS (`u_CameraReserved |= 32u`) to keep temporal history clean, and standalone [`shaders/cbr_guided_present.comp`](../shaders/cbr_guided_present.comp) transfers Stage 1's bandwidth-matched HDR-to-SDR luminance ratio, bounded chromatic detail (`chromaDelta` in `[-0.28, +0.28]`), and shadow `addContrast` onto RAGE's graded swapchain guide via a single-barrier packed-FP16 fast path when `SharpeningStrength <= 0` or a seam-free **`18×18` `s_rcasTile[324]`** display-space RCAS pass whenever `SharpeningStrength > 0.0`.
 

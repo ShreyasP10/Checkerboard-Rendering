@@ -25,9 +25,9 @@ $$\text{Risk Score} = \text{Probability (1–5)} \times \text{Impact (1–5)}$$
 
 | Risk ID | Category | Description | Prob (1-5) | Imp (1-5) | Score | Severity | Mitigation Status |
 |---|---|---|---|---|---|---|---|
-| **RSK-01** | Technical | RAGE internal motion vectors are inaccessible or encrypted in memory. | 4 | 5 | **20** | **Critical** | In Progress (GBuffer hook wired, fallback queued) |
-| **RSK-02** | Technical | RAGE render target allocation calls use custom heap allocators bypassing standard API hooks. | 3 | 4 | **12** | **High** | **MITIGATED** (Detoured `vkCmdSetViewport`/`vkCmdSetScissor`/`vkCmdEndRenderPass`) |
-| **RSK-03** | Technical | Pascal GPU architecture memory bandwidth overhead negates frame-time savings at 4K. | 3 | 4 | **12** | **High** | **MITIGATED** (Quad-subgroup shader `cbr_reconstruct_quad.comp` + `EnableMotionDilation` toggle) |
+| **RSK-01** | Technical | RAGE internal motion vectors are inaccessible or require axis/alignment matching. | 4 | 5 | **20** | **Critical** | **MITIGATED (Vulkan)** (per-sample `R16G16_SFLOAT` velocity + shifted `velCoord` + `VelocityScaleX`/`Y`; camera fallback gated) |
+| **RSK-02** | Technical | RAGE render target allocation calls use custom heap allocators bypassing standard API hooks. | 3 | 4 | **12** | **High** | **MITIGATED** (Detoured `vkCmdSetViewport`/`vkCmdSetScissor`/`vkCmdEndRenderPass` + primary & secondary CBs) |
+| **RSK-03** | Technical | Pascal/Vega memory bandwidth overhead erases quarter-res frame-time savings. | 3 | 4 | **12** | **High** | **ACTIVE / PARTIALLY MITIGATED** (Stage-2 split, Zero-Copy `VkImageView` binding, `#ifdef CBR_USE_FP16`, `ScopeSampleRateShading`, and `1×` EASU mode; see [`AMD_VEGA_OPTIMIZATION.md`](AMD_VEGA_OPTIMIZATION.md)) |
 | **RSK-04** | Technical | Hair and foliage dithering in RDR2 clashes with subpixel checkerboard patterns. | 4 | 3 | **12** | **High** | **MITIGATED** (Early pass before native TAA + YCoCg variance clipping) |
 | **RSK-05** | Platform | RDR2 title updates alter memory layout, invalidating hook patterns and offsets. | 4 | 3 | **12** | **High** | **MITIGATED** (AOB pattern scanner with SEH safe bounds) |
 | **RSK-06** | Legal/Policy | Accidental loading into Red Dead Online triggers BattlEye or Rockstar anti-cheat ban. | 2 | 5 | **10** | **High** | Active Warning & Offline Check |
@@ -46,9 +46,8 @@ $$\text{Risk Score} = \text{Probability (1–5)} \times \text{Impact (1–5)}$$
 ### RSK-01: Inaccessible Internal Motion Vectors
 - **Root Cause:** RDR2 computes motion vectors internally for its native TAA pass, but does not expose an accessible render target name or uniform buffer binding.
 - **Impact:** Without accurate per-pixel velocity, moving objects (horses, NPCs, trees) will exhibit severe ghosting, smearing, and trailing artifacts.
-- **Mitigation Strategy:**
-  1. *Primary Plan:* Hook the exact vertex/pixel shaders used by the engine's velocity pre-pass or G-Buffer pass, duplicating the output into a custom mod-allocated `RG16F` velocity texture.
-  2. *Contingency Fallback:* Implement a Camera Reprojection Depth-Unproject Fallback pass. By tracking $\mathbf{M}_{\text{viewproj}}(t)$ and $\mathbf{M}_{\text{inv\_viewproj}}(t-1)$ alongside the depth buffer, static geometry velocity can be calculated with 100% mathematical accuracy. Dynamic objects are then detected via depth discontinuities and filtered with a spatial cross-bilateral blur.
+- **Current Primary Mitigation (`R16G16_SFLOAT` Per-Sample + Aligned Lookup):** `hooks_vulkan.cpp` captures RAGE 8's 2×/4× MSAA `R16G16_SFLOAT` (`fmt=83`) velocity target into `res.velocity` allocated at `dims.msaaSamples` (sampled per-sample via `sampler2DMS` / `texelFetch(..., sampleIdx)`; `vkCmdResolveImage` only on the 1× spatial path), Stage 1 reads `velCoord = MapPixelToSample(motionCoord, frameParity).quarter`, and `VelocityScaleX`/`VelocityScaleY` allow live sign/scale tuning in `cbr.ini`.
+- **Fallback Strategy (Optional Gated):** Camera ViewProj depth unprojection (`binding = 7` / `b1`) remains behind `CameraMatrixVerified = false` until exact RAGE camera matrix offsets are verified per patch.
 
 ---
 

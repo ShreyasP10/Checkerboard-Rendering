@@ -47,20 +47,20 @@ The architecture is composed of six modular subsystems:
 ## 2. API Interception & Hooking Strategy
 
 For comprehensive step-by-step guidance, refer to:
-* **Engineering Master Plan:** [nextImplementationPhase.md](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/nextImplementationPhase.md)
-* **Vulkan Technical Guide:** [docs/VULKAN_HOOKING_GUIDE.md](file:///c:/Users/Dinesh%20B%20Pawar/OneDrive/Desktop/Checkerboard-Rendering/docs/VULKAN_HOOKING_GUIDE.md)
+* **Engineering Master Plan:** [nextImplementationPhase.md](../nextImplementationPhase.md)
+* **Vulkan Technical Guide:** [VULKAN_HOOKING_GUIDE.md](VULKAN_HOOKING_GUIDE.md)
 
 ### 2.1 Vulkan Interception Architecture
-The mod intercepts the Vulkan runtime via `vulkan-1.dll` (located at `0x00007FFE66510000` in RDR2 build `1.0.1491.50`):
-1. **Dynamic DLL Hooking via MinHook:** Intercepts exported symbols from `vulkan-1.dll`:
-   - `vkQueuePresentKHR`: Coordinates frame lifecycle, tracking presentation intervals and frame index.
-   - `vkCreateSwapchainKHR` & `vkDestroySwapchainKHR`: Captures backbuffer resolution, format, and swapchain recreation events.
-   - `vkAcquireNextImageKHR`: Tracks the active presentation backbuffer index.
-   - `vkCmdSetViewport` & `vkCmdSetScissor`: Intercepts 4K geometry passes, downscaling them to 1080p 2× MSAA while keeping UI/HUD overlays at native 4K.
-   - `vkCmdBeginRenderPass` / `2` & `vkCmdEndRenderPass` / `2`: Detects scene geometry pass completion mid-frame (`draws >= 8u || (hasIndirectCnt && draws >= 2u)`), and via `ShiftOnlyGeometryPasses` excludes single-target fullscreen quads (`maxDrawsSeen <= 2`) from Strategy A `+0.5 px` shift.
-   - `vkCreateGraphicsPipelines`: With `ScopeSampleRateShading = true`, scopes forced 2× per-sample shading (`minSampleShading = 1.0f`) to depth-writing / MRT / alpha-to-coverage geometry pipelines.
-   - `vkCmdSetSampleLocationsEXT`: Toggles hardware subpixel sample locations on alternate frames when Strategy B is active.
-2. **Hook Table & Resource Tracking:** Wraps device dispatch table (`vkGetDeviceProcAddr`), `vkCreateDevice`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdDraw*`, `vkCmdResolveImage`, `vkCreateImage`/`View`, `vkCreateFramebuffer`, and `vkCreateSampler`.
+The mod intercepts the Vulkan runtime via `vulkan-1.dll` (`src/hooks_vulkan.cpp`):
+1. **Dynamic DLL Hooking via MinHook:** Intercepts exported symbols and device proc tables (`vkGetDeviceProcAddr`, `vkGetInstanceProcAddr`):
+   - `vkCreateDevice` & `vkDestroyDevice`: Probes physical device `sampleRateShading`, `shaderFloat16` (`VK_KHR_shader_float16_int8` / Vulkan 1.2 features), and `VK_EXT_sample_locations` (forcing Strategy A fallback when absent), and cleans up cached resources on teardown.
+   - `vkQueuePresentKHR`: Coordinates frame lifecycle (`OnPrePresent`, `OnPostPresent`), tracking presentation intervals, hotkeys (even while bypassed), and swapchain parity.
+   - `vkCreateSwapchainKHR` & `vkDestroySwapchainKHR`: Captures backbuffer resolution, linear/sRGB format (`VK_FORMAT_R16G16B16A16_SFLOAT` = 97 properly handled as linear scRGB), and swapchain recreation events while preserving persistent `VkRenderPass` maps.
+   - `vkAcquireNextImageKHR` / `vkAcquireNextImage2KHR`: Tracks active swapchain image index.
+   - `vkCmdSetViewport` / `WithCount` & `vkCmdSetScissor` / `WithCount`: Intercepts scene geometry passes for quarter-res downscaling or Strategy A **`-0.5f * shiftDir`** odd-frame viewport shifting while keeping UI/HUD passes unshifted.
+   - `vkCmdBeginRenderPass` / `2`, `vkCmdEndRenderPass` / `2`, `vkCmdBeginRendering` / `KHR`, `vkCmdEndRendering` / `KHR`, `vkBeginCommandBuffer`, `vkCmdExecuteCommands`: Detects candidate scene geometry passes across primary and secondary command buffers (`rpHasDepth && (rpHasMsaa2x || rpColorCount >= 2u)`), and via `ShiftOnlyGeometryPasses` excludes single-target fullscreen quads (`maxDrawsSeen <= 2`) from Strategy A shifting.
+   - `vkCreateGraphicsPipelines`: With `ScopeSampleRateShading = true`, scopes forced 2× per-sample shading (`minSampleShading = 1.0f`) to depth-writing / MRT / alpha-to-coverage / HDR-2× pipelines, and injects Strategy B `VkPipelineSampleLocationsStateCreateInfoEXT` dynamic state when active.
+   - `vkCreateImage`, `vkDestroyImage`, `vkCreateImageView`, `vkDestroyImageView`, `vkCreateFramebuffer`, `vkCreateSampler`, `vkCmdResolveImage`, `vkCmdSetSampleLocationsEXT`: Tracks attachment metadata, invalidates Zero-Copy cached `VkImageView`s, resolves MSAA velocity, and biases tiling scene samplers (`-1.0f`).
 
 ```cpp
 // Hook prototype for vkQueuePresentKHR with safe fallback
@@ -86,11 +86,11 @@ int Hooked_vkQueuePresentKHR(void* queue, const void* pPresentInfo) {
 ### 2.2 Sampling Strategy Differentiation
 To prevent destructive sample cancellation, the mod strictly isolates two mutually exclusive sampling mechanisms:
 1. **Strategy A (Viewport Shift Jitter):**
-   - Applies a ±0.5px horizontal subpixel jitter offset in `vkCmdSetViewport` on alternate frames.
+   - Applies a **`-0.5f * shiftDir`** horizontal quarter-pixel offset in `vkCmdSetViewport` on odd frames (`u_target = 2*(qx + sx - vpShiftX) = 2*(qx + sx) + shiftDir`).
    - Works universally across all Vulkan drivers without requiring extension support.
 2. **Strategy B (Programmable Sample Locations):**
-   - Keeps the viewport stationary at integer pixel coordinates.
-   - Programmatically alters 2× MSAA sample positions using `vkCmdSetSampleLocationsEXT` (`VK_EXT_sample_locations`).
+   - Keeps the viewport stationary at integer pixel coordinates (`u_ShiftDirection = 0`).
+   - Programmatically alters 2× MSAA sample positions using `vkCmdSetSampleLocationsEXT` (`VK_EXT_sample_locations`) and dynamic state wired in `vkCreateGraphicsPipelines`, falling back to Strategy A automatically when unsupported.
    - Even frames: $(0.75, 0.75)$ and $(0.25, 0.25)$; Odd frames: $(0.25, 0.75)$ and $(0.75, 0.25)$.
 
 ### 2.3 AOB Camera Pattern Scanner
@@ -100,10 +100,7 @@ For automated camera projection matrix interception:
 - Protected by Structured Exception Handling (`__try` / `__except`) and `VirtualQuery` memory page bounds checking.
 
 ### 2.4 DirectX 12 Interception Architecture
-On DX12, the mod hooks the VMT (Virtual Method Table) of:
-- `IDXGISwapChain3::Present` (VMT Index 8, obtained via lightweight dummy device)
-- `ID3D12CommandQueue::ExecuteCommandLists`
-- `ID3D12Device::CreateCommittedResource`
+On DX12, [`src/hooks_dx12.cpp`](../src/hooks_dx12.cpp) resolves MSVC VMT indices via a dummy device/swapchain (`Present` 8, `ExecuteCommandLists` 10, `RSSetViewports` 21, `OMSetRenderTargets` 46, etc.). Because `kDx12AttachmentCaptureReady` is `false`, the DX12 backend fails open cleanly and skips allocating intermediate DX12 VRAM until live attachment capture is implemented in Phase 3.
 
 ---
 
@@ -121,73 +118,55 @@ On DX12, the mod hooks the VMT (Virtual Method Table) of:
 | `OutputColor/Depth` | — | *(Omitted via Item M-06; writes directly to ping-pong history)* | — | 0.00 MiB |
 | **Total Core 4K CBR** | | | | **237.30 MiB (248.83 MB)** |
 
-*All memory is allocated via `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` using a dedicated sub-allocator.*
+*All memory is allocated via `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` (`D24_UNORM_S8_UINT` / `D32_SFLOAT_S8_UINT` barriers include `VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT` = `0x6`, while views/copies isolate `DEPTH_BIT` = `0x2`). When game `hdrColor` and `depth` expose `VK_IMAGE_USAGE_SAMPLED_BIT`, Stage 1 uses cached Zero-Copy `VkImageView`s directly without copying into `QuarterColorMSAA` / `QuarterDepthMSAA`.*
 
 ---
 
 ## 4. Mathematical Formulation of the Checkerboard Reconstruction
 
-### 4.1 Subpixel Sample Offset
-For a target output canvas of size $W \times H$:
-$$\delta_x = \frac{1.0}{W}, \quad \delta_y = \frac{1.0}{H}$$
-In the 2× MSAA quarter-resolution pass, the two sample positions in normalized pixel space are:
-$$S_0 = \left(-0.25 \delta_x, -0.25 \delta_y\right), \quad S_1 = \left(+0.25 \delta_x, +0.25 \delta_y\right)$$
-Between consecutive frames $t$ and $t-1$, the viewport projection matrix is perturbed by:
-$$\mathbf{Jitter}(t) = \begin{cases} (+0.5 \delta_x, +0.5 \delta_y) & \text{if } t \pmod 2 = 1 \\ (-0.5 \delta_x, -0.5 \delta_y) & \text{if } t \pmod 2 = 0 \end{cases}$$
+### 4.1 Subpixel Sample & Viewport Offset
+Under the quarter-resolution 2× MSAA rasterizer grid (`kStandardSample2x`), standard sample offsets are $S_0 = (0.75, 0.75)$ and $S_1 = (0.25, 0.25)$ in `[0, 1]` quarter-texel coordinates (`y`-down). On odd frames under Strategy A (`vp.x += GetQuarterViewportShiftX`), the viewport transform $x_{\text{fb}} = \frac{1}{2} u_{\text{target}} + \text{vp.x}$ maps each hardware sample to target coordinate:
+$$u_{\text{target}} = 2(q_x + s_x - \text{vpShiftX}), \qquad \text{vpShiftX}(t) = \begin{cases} -0.5 \cdot \text{dir} & \text{if } t \bmod 2 = 1 \\ 0.0 & \text{if } t \bmod 2 = 0 \text{ or Strategy B} \end{cases}$$
 
 ### 4.2 Parity Test
 For any full-resolution pixel coordinate $(x, y) \in [0, W-1] \times [0, H-1]$:
-$$\text{Phase}(x, y) = (x + y) \pmod 2$$
-$$\text{ActiveFramePhase}(t) = t \pmod 2$$
-- If $\text{Phase}(x, y) == \text{ActiveFramePhase}(t)$:
-  The pixel coordinate directly corresponds to a sampled pixel in the current frame's 2× MSAA buffer.
-- If $\text{Phase}(x, y) \neq \text{ActiveFramePhase}(t)$:
-  The pixel was not shaded in the current frame and must be reconstructed temporally or spatially.
+$$\text{Phase}(x, y) = (x + y) \pmod 2, \qquad \text{ActiveFramePhase}(t) = t \pmod 2$$
+`MapPixelToSample(p, parity, shiftDir, targetW)` additionally marks left/right border columns where unclamped $q_x \notin [0, q_{\max,x}]$ as `isActive = false` (falling back cleanly rather than clamping duplicate neighbors).
 
-### 4.3 Motion Vector Reprojection & Velocity Sampling
-Using screen-space coordinates $(u, v) \in [0, 1]^2$:
-$$\mathbf{v} = \text{Sample}(\text{VelocityTexture}, u, v).\text{xy}$$
-$$(u_{\text{hist}}, v_{\text{hist}}) = (u, v) - \mathbf{v}$$
+### 4.3 Motion Vector Reprojection & Shifted Velocity Sampling
+Motion vectors are point-fetched at the nearest-depth Strategy A shifted quarter coordinate:
+$$\mathbf{q}_{\text{vel}} = \text{MapPixelToSample}(\text{motionCoord}, t \bmod 2).\text{quarter}$$
+$$\mathbf{v} = \text{clamp}\big(\text{rawVel} \cdot (v_{\text{scaleX}}, v_{\text{scaleY}}),\; -0.5,\; +0.5\big)$$
+$$(u_{\text{hist}}, v_{\text{hist}}) = (u, v) - \mathbf{v} - \Delta\mathbf{J} \cdot (\text{JitterCompensation} \cdot \text{jitterDampener})$$
+Non-finite finiteness (`isnan` / `isinf`) is tested **before** clamping so `±Inf` velocities force disocclusion cleanly rather than saturating at `±0.5`.
 
-### 4.4 Disocclusion & Linearized Depth Delta Validation
-Let $Z_{\text{lin,curr}} = \text{LinearizeDepth}(Z_{\text{curr}})$ and $Z_{\text{lin,prev}} = \text{LinearizeDepth}(Z_{\text{prev}})$ (supporting standard and Reversed-Z with infinite far plane via `depth_convention.h`):
-$$\Delta Z_{\text{lin}} = \frac{|Z_{\text{lin,curr}} - Z_{\text{lin,prev}}|}{\max(Z_{\text{lin,curr}}, 10^{-5}) \cdot \max(\text{DepthTolerance}, 10^{-4})}$$
-If $\Delta Z_{\text{lin}} > 1.0$:
-- **Disocclusion Triggered:** History sample is invalid. Color is derived via spatial cross-bilateral filter from the cardinal/diagonal active samples:
-  $$C_{\text{spatial}} = \frac{\sum_{k=1}^4 w_k \cdot C_k}{\sum_{k=1}^4 w_k}, \quad w_k = \exp\left(-\frac{|Z_{\text{lin,curr}} - Z_{\text{lin},k}|}{\max(Z_{\text{lin,curr}}, 10^{-5}) \cdot \max(\text{DepthTolerance}, 10^{-4})}\right)$$
-  - For active samples triggering fallback, the native current color and depth are preserved directly rather than reading uninitialized neighbor buffers.
+### 4.4 Disocclusion, Skybox Detection & Linearized Depth Delta Validation
+Let $Z_{\text{lin,curr}} = \text{LinearizeDepth}(Z_{\text{curr}})$ and $Z_{\text{lin,prev}} = \text{LinearizeDepth}(Z_{\text{prev}})$ (with `bool cardinalValid[4]` replacing magic sentinel bounds and $Z_{\text{lin}} \to \text{NaN}$ if all 4 cardinal depths are invalid). Skybox/infinite-far transitions (`currIsSky != prevIsSky`, with Reversed-Z $d \le 10^{-6}$ or Standard $d \ge 1 - 10^{-6}$) trigger disocclusion directly, and `dynamicTolerance` scales safely with capped distance (`min(1 + 0.0005 * currentLinear, 5.0)`). Odd-frame history resets carry bit `4` (`16u`) in `CBRCameraUniforms::reservedPad` so `u_FrameIndex & 1u` stays uncorrupted.
 
-### 4.5 Neighborhood Variance Color Clipping
-To eliminate ghosting on dynamic objects and moving shadows across static surfaces without over-clamping sharp details, the temporal history sample $C_{\text{hist}}$ is converted to YCoCg (or RGB when configured):
-$$Y = \frac{R}{4} + \frac{G}{2} + \frac{B}{4}, \quad Co = \frac{R}{2} - \frac{B}{2}, \quad Cg = -\frac{R}{4} + \frac{G}{2} - \frac{B}{4}$$
-The sample neighborhood mean $\mathbf{\mu}$ and standard deviation $\mathbf{\sigma}$ are computed across the active samples:
-$$\mathbf{\mu} = \frac{1}{N} \sum_{i=1}^N \mathbf{YCoCg}_i, \quad \mathbf{\sigma} = \sqrt{\frac{1}{N} \sum_{i=1}^N (\mathbf{YCoCg}_i - \mathbf{\mu})^2}$$
-$$\mathbf{YCoCg}_{\min} = \mathbf{\mu} - \gamma \mathbf{\sigma}, \quad \mathbf{YCoCg}_{\max} = \mathbf{\mu} + \gamma \mathbf{\sigma} \quad (\gamma = 1.25\text{ via } \texttt{kVarianceClipGamma})$$
-$$\mathbf{YCoCg}_{\text{clamped}} = \text{clamp}(\mathbf{YCoCg}_{\text{hist}}, \mathbf{YCoCg}_{\min}, \mathbf{YCoCg}_{\max})$$
-Converted back to RGB before history blending and output image storage.
-- Variance clipping is applied unconditionally (without `isMoving` guards) to maintain checkerboard stability on static frames.
+### 4.5 Karis Inverse-Luma Neighborhood Variance Color Clipping
+Neighborhood moments `m1`/`m2` are accumulated in FP32 weighted by Karis inverse luma $w_i = \frac{1}{1 + \max(0, L_i)}$ in `YCoCg`, `RGB`, or specialized `ICtCp` (`kEnableICtCp`), using $\gamma = 2.0$ on static pixels and $\gamma = 1.25$ (`kVarianceClipGamma`) on moving pixels before clamping history inside $[C_{\min}, C_{\max}] \cap [\mu - \gamma\sigma, \mu + \gamma\sigma]$.
 
-### 4.6 Debug Visualization Modes (Modes 0–6, Cycle via `F9`)
+### 4.6 Debug Visualization Modes (Modes 0–7, Cycle via `F9`)
 All shaders implement diagnostic modes controlled via `u_DebugView` (cycled live via `VK_F9` with passthrough in `cbr_guided_present.comp`):
-- **Mode 0 (Normal):** Fully reconstructed high-fidelity CBR image (+ Stage 2 Guided Present when active).
-- **Mode 1 (Checkerboard Mask):** White ($1.0, 1.0, 1.0$) for natively shaded samples this frame; dark grey ($0.05, 0.05, 0.05$) for temporally reconstructed pixels.
-- **Mode 2 (Disocclusion Heatmap):** Green ($0.1, 0.9, 0.1$) for valid temporal history reprojection; Red ($1.0, 0.1, 0.1$) for disoccluded pixels resolving via spatial cross-bilateral filter.
-- **Mode 3 (Motion Vectors):** Directional color wheel (`velocity * 20.0`, RG = direction, B = speed).
-- **Mode 4 (Raw Quarter-Resolution):** Unfiltered quarter-resolution color showing raw native samples.
-- **Mode 5 (Spatial Baseline Resolve):** Pure spatial resolve (unweighted average of 4 cardinal native samples) enabling direct A/B image quality comparisons against temporal CBR.
-- **Mode 6 (Raw Stage 1 HDR):** Raw Stage 1 full-resolution HDR reconstruction with Filmic tonemapping only (bypasses Stage 2 swapchain guide).
+- **Mode 0 (Normal):** Full reconstructed image (+ Stage 2 Guided Present luminance ratio, bounded `chromaDelta`, shadow `addContrast`, and optional `18×18` RCAS). Cycling back to `0` triggers `ResetHistory()` (`reservedPad |= 16u`).
+- **Mode 1 (Checkerboard Mask):** White ($1.0$) for natively shaded samples this frame; dark grey ($0.05$) for temporally reconstructed pixels.
+- **Mode 2 (Disocclusion Heatmap):** Green -> Yellow -> Red gradient (`Red` = disoccluded / skybox edge / bad velocity / frame reset).
+- **Mode 3 (Motion Vectors):** Directional color wheel (`RG` = direction around `0.5`, `B` = speed).
+- **Mode 4 (Raw Quarter-Resolution):** Nearest-upsampled raw quarter-resolution color (filmic tonemapped in Stage 2).
+- **Mode 5 (Spatial Baseline Resolve):** Pure 4-cardinal spatial average baseline (filmic tonemapped in Stage 2 for A/B comparison).
+- **Mode 6 (Raw Stage 1 HDR):** Raw Stage-1 full-resolution HDR reconstruction via `FilmicLuminanceToneMap` (bypasses Stage-2 swapchain guide).
+- **Mode 7 (`SampleDiff`):** Compares 2× MSAA Sample `0` vs Sample `1` per quarter texel (**Green** = color delta `|s0-s1|*8`, **Red** = depth delta `|d0-d1|*500`, **Dark Blue** `(0,0,0.08)` = identical 1× shading rate).
 
 ---
 
 ## 5. GPU Architecture Optimizations & Compute Kernels
 
-### 5.1 Stage 1 (`cbr_reconstruct.comp` / `.hlsl`) & Stage 2 (`cbr_guided_present.comp`)
-1. **Warp Size & Thread Group Dimensions:**
-   - Workgroup size configured to $16 \times 16 = 256$ threads ($8$ warps per workgroup on Pascal Wave32, $4$ full wavefronts on AMD GCN 5.0 Wave64).
-2. **Specialization & Cache Optimizations:**
+### 5.1 Stage 1 (`cbr_reconstruct[_fp16].comp` / `.hlsl`) & Stage 2 (`cbr_guided_present[_fp16].comp`)
+1. **Warp / Wavefront Sizing:** Workgroups are $16 \times 16 = 256$ threads ($8$ warps on Pascal Wave32, $4$ full wavefronts on AMD GCN 5.0 Wave64), with cooperative `10×10` Stage-1 LDS preloading executed prior to bounds-check returns.
+2. **Specialization, Explicit FP16 & Cache Optimizations:**
    - Stage 1 declares `layout(constant_id = 0) const uint kEnableICtCp = 0u;` (`VkSpecializationInfo`), keeping `pow(..., 0.25)` stripped out of VGPRs unless `ColorSpace = ICtCp`.
-   - Step-5 spatial fallback reuses cached Step-1 `cardinalLinear[4]` depths (0 extra `LinearizeDepth` calls).
-   - Stage 2 lives standalone in `cbr_guided_present.comp` using a `12×12` `s_easuTile[144]` and seam-free **`18×18` `s_rcasTile[324]`**, computing bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma delta over `swapchainGuide` (with Stage 1 RCAS suppressed to protect temporal history).
+   - `#ifdef CBR_USE_FP16` enables `GL_EXT_shader_explicit_arithmetic_types_float16` (`_fp16.spv` targets compiled with `--target-env vulkan1.1`) for color, RCAS, and packed `uvec2` LDS tiles (`s_auxTile[324]`/`s_rcasTile[324]`) while preserving 32-bit floats for depth/UVs/moments.
+   - Stage 2 lives standalone in `cbr_guided_present.comp` using a single-barrier `s_auxTile[324]` fast path when `SharpeningStrength <= 0.0`, an `18×18` packed FP16 RCAS apron when `> 0.0`, and `12×12` EASU fallback in `1×` spatial mode.
 
 ### 5.2 Quad-Based Compute Pipeline (`cbr_reconstruct_quad.comp`)
 1. **1 Quad (2×2 Pixels) per Thread:**
@@ -202,17 +181,11 @@ All shaders implement diagnostic modes controlled via `u_DebugView` (cycled live
 
 - **Compiler:** MSVC v143 (Visual Studio 2022) with `/std:c++20` and `/O2 /Oi /Ot`, or MinGW-w64 with `-std=c++20`.
 - **Target Platform:** `x64` Windows.
-- **ABI Safety & Assertions:**
-  - Headerless ABI extraction struct `MinimalVkSwapchainCreateInfoKHR` is asserted at compile time:
-    ```cpp
-    static_assert(offsetof(MinimalVkSwapchainCreateInfoKHR, imageExtent) == (sizeof(void*) == 8 ? 44 : 28), "ABI drift: imageExtent offset");
-    ```
-  - `sType` validation verifies `sType == 1000001000` (`VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR`) before pointer dereferencing.
-  - Push-constant struct `ReconstructionPushConstants` is `static_assert`ed to 80 bytes (16-byte aligned) matching shader layouts.
-- **Thread Safety & Deadlock Prevention:**
-  - `RenderTargetManager`: `m_initialized` write is guarded within `std::unique_lock<std::shared_mutex>` to prevent stale dimension reads.
-  - `JitterManager`: Acquires `ConfigManager::GetConfig()` prior to taking `m_mutex`, enforcing a strict lock hierarchy to prevent deadlocks.
-  - `Logger`: Disk `flush()` executed exclusively on `Warning` and `Error` to eliminate render-thread I/O stalls during frame execution.
+- **ABI Safety, Ring Buffering & Loader-Lock Discipline:**
+  - `MinimalVkSwapchainCreateInfoKHR`, `MinimalVkPresentInfoKHR`, and `MinimalVkPipelineSampleLocationsStateCreateInfoEXT` are verified via `static_assert` on sizes and offsets.
+  - `ReconstructionPushConstants` (`80` B) and `CBRCameraUniforms` (`160` B, ring-buffered across `kMaxInFlightFrames = 4` slots at stride `256` B) are `static_assert`ed against shader blocks.
+  - `CrashHandler::Install()` and hook installation never execute under `DllMain`'s OS loader lock; logger teardown avoids unsafe exit-time joins.
+  - Detailed math & shader contracts live in [`SHADER_PIPELINE_AND_MATH.md`](SHADER_PIPELINE_AND_MATH.md).
 
 ## 7. Industry References & Prior Art
 

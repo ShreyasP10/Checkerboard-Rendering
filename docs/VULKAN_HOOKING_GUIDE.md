@@ -34,7 +34,9 @@ Vulkan uses an Explicit Multi-Layer Loader Architecture. Unlike DirectX, where i
 | **C. Implicit Vulkan Layer** | Register custom JSON manifest layer in Windows registry (`VK_LAYER_PATH`) | ⭐⭐⭐ Medium | High | Overkill for ASI mod |
 
 ### Selected Strategy: Export Detour + ProcAddr + Pipeline/RenderPass Interception
-Because `vulkan-1.dll` exports entry points while RAGE also resolves device dispatch functions via `vkGetDeviceProcAddr`, `hooks_vulkan.cpp` installs MinHook detours across loader exports (`vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkCreateDevice`, `vkAcquireNextImageKHR`/`2KHR`, `vkCreateRenderPass`/`2`, `vkCreateGraphicsPipelines`, `vkCreateSampler`, `vkCreateImage`/`View`, `vkCreateFramebuffer`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`/`2`, `vkCmdEndRenderPass`/`2`, `vkCmdResolveImage`, `vkCmdSetSampleLocationsEXT`) and wraps `vkGetDeviceProcAddr` / `vkGetInstanceProcAddr` cleanly.
+Because `vulkan-1.dll` exports entry points while RAGE also resolves device dispatch functions via `vkGetDeviceProcAddr`, [`src/hooks_vulkan.cpp`](../src/hooks_vulkan.cpp) installs MinHook detours across loader exports (`vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkDestroySwapchainKHR`, `vkCreateDevice`, `vkDestroyDevice`, `vkAcquireNextImageKHR`/`2KHR`, `vkCreateRenderPass`/`2`/`2KHR`, `vkCreateGraphicsPipelines`, `vkCreateSampler`, `vkCreateImage`, `vkDestroyImage`, `vkCreateImageView`, `vkDestroyImageView`, `vkCreateFramebuffer`, `vkBeginCommandBuffer`, `vkCmdExecuteCommands`, `vkCmdSetViewport`/`WithCount`, `vkCmdSetScissor`/`WithCount`, `vkCmdBeginRenderPass`/`2`, `vkCmdEndRenderPass`/`2`, `vkCmdBeginRendering`/`KHR`, `vkCmdEndRendering`/`KHR`, `vkCmdResolveImage`, `vkCmdSetSampleLocationsEXT`) and wraps `vkGetDeviceProcAddr` / `vkGetInstanceProcAddr` cleanly. Note also that internal allocations use `SetRawVulkanDeviceProcResolver` so CBR's own Vulkan calls never re-enter hooked entry points.
+
+> **Device Feature & Extension Chaining (`Hooked_vkCreateDevice`):** When creating the logical device, CBR probes physical device support and preserves or appends `sampleRateShading` (when `MsaaSamples = 2`), checks `VK_EXT_sample_locations` (calling `SetForceStrategyA(!extSampleLocationsFound)` if Strategy B is unavailable), and checks `VK_KHR_shader_float16_int8` / `VkPhysicalDeviceVulkan12Features::shaderFloat16` to advertise FP16 compute support (`SetVulkanFloat16Enabled`).
 
 ---
 
@@ -130,19 +132,22 @@ int Hooked_vkQueuePresentKHR(void* queue, const void* pPresentInfo) {
 ### Step 3.3: Dynamic Viewport/Scissor Downscaling & Pipeline Scoping
 To handle both full-res interception and native quarter-resolution (`Resolution Scale = 1/2`) passes cleanly:
 
-1. **Geometry Pass & Native-Quarter Detection:** `HandleBeginRenderPassCommon` / `PrepareCandidatePassBegin` tracks full-resolution candidate passes (`rpCandidateGeometryPass`) as well as native quarter-resolution (`quarterWidth × quarterHeight`) 2× MSAA geometry passes.
-2. **Strategy A (Odd-Frame +0.5 px Viewport Shift) & `ShiftOnlyGeometryPasses`:** For `SamplingStrategy::StrategyA`, odd frames apply `+0.5f * shiftSign` (`BuildQuarterViewport`) while even frames stay at integer coordinates. When `ShiftOnlyGeometryPasses = true`, per-`VkRenderPass` `maxDrawsSeen` is tracked and single-target (`rpColorCount == 1`) fullscreen passes with `maxDrawsSeen <= 2` are excluded from the +0.5 px shift to prevent deferred post-FX edge clipping and UV drift.
-3. **Strategy B (Stationary Viewport):** Keeps viewport stationary and configures `vkCmdSetSampleLocationsEXT` (`VK_EXT_sample_locations`); auto-falls back to Strategy A when unsupported (e.g., Vega APUs).
-4. **Pipeline Sample-Rate Shading (`vkCreateGraphicsPipelines`):** In 2× MSAA mode with `ScopeSampleRateShading = true`, forced `sampleShadingEnable = VK_TRUE, minSampleShading = 1.0f` is applied only to 2× MSAA pipelines with `depthWriteEnable != 0`, MRT (`attachmentCount >= 2` / `colorCount >= 2`), or `alphaToCoverageEnable != 0`, keeping single-target deferred fullscreen passes at 1× shading.
-5. **UI/HUD Pass Passthrough:** Swapchain and non-matching utility passes remain untouched at full native resolution.
+1. **Primary & Secondary Geometry Pass Detection:** `HandleBeginRenderPassCommon` / `PrepareCandidatePassBegin` tracks full-resolution candidate passes (`rpCandidateGeometryPass`) as well as native quarter-resolution (`quarterWidth × quarterHeight`) 2× MSAA geometry passes. `RecordTrackedRenderPass` records `hasMsaa2x` across both depth and color attachments (so depth-only pre-passes preserve 2× metadata), and `Hooked_vkBeginCommandBuffer` + `Hooked_vkCmdExecuteCommands` propagate candidate geometry classification cleanly to secondary command buffers (`rpHasDepth && (rpHasMsaa2x || rpColorCount >= 2u)`, without requiring `rpHasHdrColor`), refreshing `PassSlot::lastFrame` on acquisition/reuse.
+2. **Strategy A (Odd-Frame `-0.5f * dir` Viewport Shift) & `ShiftOnlyGeometryPasses`:** Under `x_fb = 0.5 * u_target + vp.x`, shifting the 2× MSAA sampling grid right by `+1` target pixel (`shiftDir = +1`) requires shifting `vp.x` by **`-0.5f * shiftDir`** (`JitterManager::GetQuarterViewportShiftX` / `BuildQuarterViewport`) on odd frames while even frames stay unshifted (`0.0f`). When `ShiftOnlyGeometryPasses = true`, per-`VkRenderPass` `maxDrawsSeen` is tracked and single-target (`rpColorCount == 1`) fullscreen passes with `maxDrawsSeen <= 2` are excluded from the shift to prevent deferred post-FX edge clipping and UV drift.
+3. **Strategy B (Stationary Viewport + Dynamic `VK_EXT_sample_locations`):** Keeps the viewport unshifted (`shiftDir = 0`), enables `VkPipelineSampleLocationsStateCreateInfoEXT` and appends `VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT` in `Hooked_vkCreateGraphicsPipelines` for geometry PSOs, and calls `vkCmdSetSampleLocationsEXT` per pass. Automatically falls back to Strategy A (`SetForceStrategyA(true)`) on hardware/drivers lacking `VK_EXT_sample_locations` (e.g., Vega 7 APUs).
+4. **Pipeline Sample-Rate Shading (`vkCreateGraphicsPipelines`):** In 2× MSAA mode with `ScopeSampleRateShading = true`, forced `sampleShadingEnable = VK_TRUE, minSampleShading = 1.0f` is applied only to 2× MSAA pipelines with `depthWriteEnable != 0` (static or dynamic), MRT (`attachmentCount >= 2` / `colorCount >= 2`), `alphaToCoverageEnable != 0`, or HDR+2× render passes (`rpHdr2x`), keeping single-target non-depth deferred fullscreen quads at 1× shader rate.
+5. **Selective Sampler `MipLodBias` (`Hooked_vkCreateSampler`) & UI Passthrough:** Applies `MipLodBias` (`-1.0f`) selectively to tiling (`REPEAT`/`MIRRORED_REPEAT`), mipmapped (`maxLod > 1.0`, anisotropic or trilinear) samplers while skipping shadow compare samplers and `CLAMP_TO_EDGE` LUT/bloom/IBL chains. Swapchain and utility passes remain at native resolution.
 
 ---
 
 ### Step 3.4: Mid-Frame & Pre-Present Two-Stage Execution (`vkCmdEndRenderPass` & `vkQueuePresentKHR`)
 CBR supports two paths depending on whether RDR2 renders natively at full resolution or `1/2` (`960×540`) quarter resolution:
 
-1. **Full-Res Interception (`OnScenePassEnd`):** Copies quarter color/depth/velocity (`ValidateImageTransfer` gated), dispatches `cbr_reconstruct.comp` / `cbr_reconstruct_quad.comp`, and blits back to the offscreen 1× scene target before UI.
-2. **Native-Quarter 2× MSAA Two-Stage Composite (`ExecuteNativeQuarter2xCbrComposite`):** Captures 2× MSAA HDR color + depth (`D32S8` / `D32F`) + MSAA-resolved velocity (`R16G16_SFLOAT`, `vkCmdResolveImage`), runs **Stage 1** (`cbr_reconstruct.spv`, RCAS suppressed, `kEnableICtCp` specialization constant), transitions `historyColor` to `SHADER_READ_ONLY_OPTIMAL`, and runs **Stage 2** (`cbr_guided_present.spv`) over `swapchainGuide` (HDR-to-SDR luminance ratio + high-frequency chroma delta + seam-free `18×18` RCAS, with `DebugView = 1..6` passthrough) before blitting to the swapchain. Target timings for `Stage 1` (`0..1`) and `Stage 2` (`2..3`) are recorded via `VkQueryPool`.
+1. **Full-Res Interception (`OnScenePassEnd`):** Copies quarter color/depth/velocity (`ValidateImageTransfer` gated), dispatches `cbr_reconstruct[_fp16].spv` / `cbr_reconstruct_quad.comp`, and blits back to the offscreen 1× scene target before UI.
+2. **Native-Quarter 2× MSAA Two-Stage Composite (`ExecuteNativeQuarter2xCbrComposite`):**
+   - **Zero-Copy Direct View Binding (when `zeroCopyEligible`):** When game quarter `hdrColor` and `D32S8`/`D32F` depth both expose `VK_IMAGE_USAGE_SAMPLED_BIT` (`0x4`) with matching `2×` samples, CBR creates/caches `VkImageView`s (`GetOrCreateCachedVulkanImageView`, invalidated cleanly inside `Hooked_vkDestroyImage` / `vkDestroyDevice`), transitions game attachments directly to `SHADER_READ_ONLY_OPTIMAL` (including both `DEPTH | STENCIL = 0x6` aspects on `D24_S8` / `D32_S8` barriers per `VUID-VkImageMemoryBarrier-image-03320`), binds them straight into the active `uboSlot`, and restores them afterward — bypassing both 2× `CopyImageRegion` transfers (`CopyImageRegion` remains active as automatic fallback when `SAMPLED_BIT` is absent).
+   - **Stage 1 (`cbr_reconstruct[_fp16].spv`):** Runs 2× temporal checkerboard reconstruction (`suppressRcas = true` via `u_CameraReserved` bit `32u`, `kEnableICtCp` specialization constant, parity-preserving `forceHistoryReset` bit `16u`), fetching velocity resolved from `R16G16_SFLOAT` MSAA (`vkCmdResolveImage`).
+   - **Stage 2 (`cbr_guided_present[_fp16].spv`):** Transitions `historyColor` to `SHADER_READ_ONLY_OPTIMAL` (while keeping bindings `0..1` bound to valid `1×` views per `VUID-vkCmdDispatch-OpTypeImage-07027`), signals `hasCbrHistory` (`| 8u`), transfers HDR-to-SDR luminance ratio + bounded `chromaDelta` + shadow `addContrast` over `swapchainGuide` (with single-barrier fast path when `SharpeningStrength <= 0`, or `18×18` packed-FP16 `s_rcasTile[324]` RCAS when `> 0`), passes through `DebugView 1..7`, and blits `presentOut` to the swapchain. Independent GPU timestamps (`Stage 1: 0..1`, `Stage 2: 2..3`) are read via `VkQueryPool`.
 
 ---
 
@@ -161,25 +166,25 @@ When `SamplingStrategy = StrategyB` is configured in `cbr.ini`, CBR utilizes the
 
 In `reconstruction_pass.cpp`, CBR manages compute pipeline resources dynamically:
 
-### Descriptor Set Layout (Bindings 0–7)
-* Binding 0: `u_QuarterColorMSAA` (`sampler2DMS` / `sampler2D`)
-* Binding 1: `u_QuarterDepthMSAA` (`sampler2DMS` / `sampler2D`)
-* Binding 2: `u_HistoryColor` (`sampler2D`, Linear Clamp; Stage 1 reconstructed HDR in Stage 2)
+### Descriptor Set Layout (Bindings 0–7, Ring-Buffered `kMaxInFlightFrames = 4`)
+* Binding 0: `u_QuarterColorMSAA` (`sampler2DMS` / `sampler2D` in Stage 1, Zero-Copy `VkImageView` when eligible; `1×` dummy/history view in Stage 2)
+* Binding 1: `u_QuarterDepthMSAA` (`sampler2DMS` / `sampler2D` in Stage 1, Zero-Copy depth-only view when eligible; `1×` dummy/history depth view in Stage 2)
+* Binding 2: `u_HistoryColor` (`sampler2D`, Linear Clamp; Stage-1 reconstructed HDR in Stage 2)
 * Binding 3: `u_HistoryDepth` (`sampler2D`, Point Clamp)
-* Binding 4: `u_Velocity` (`sampler2D`, Point Clamp; graded quarter-res `swapchainGuide` in Stage 2)
+* Binding 4: `u_Velocity` (`sampler2DMS` at `dims.msaaSamples` in 2× mode, point-fetched per `sampleIdx`; `sampler2D` on the 1× path; graded quarter-res `swapchainGuide` in Stage 2)
 * Binding 5: `u_OutputImage` (`image2D rgba16f`, write-only storage; `presentOut` in Stage 2)
 * Binding 6: `u_OutputDepth` (`image2D r32f`, write-only storage)
-* Binding 7: `CBRCameraData` (`UNIFORM_BUFFER`, std140 matrices, sharpening, and present flags)
+* Binding 7: `CBRCameraData` (`UNIFORM_BUFFER`, `160`-byte `std140` matrices, sharpening, `VelocityScaleX`/`Y`, and `u_CameraReserved` flags, ring-buffered across 4 slots at stride `256` B)
 
 ### Execution Barriers (Two-Stage Native-Quarter Flow)
 ```
 [RDR2 Geometry + PostFX + Swapchain Guide Captured]
           │
-          ▼  (Batched Transfer + Layout Barriers)
-  [Stage 1 Compute: cbr_reconstruct.spv (10x10 LDS, kEnableICtCp spec)]
+          ▼  (Batched Transfer + Sync2/Depth|Stencil 0x6 Barriers; Zero-Copy or Copy fallback)
+  [Stage 1 Compute: cbr_reconstruct[_fp16].spv (10x10 LDS, kEnableICtCp spec)]
           │
-          ▼  (Compute -> Compute Read/Write Barrier on historyColor/Depth)
-  [Stage 2 Compute: cbr_guided_present.spv (12x12 EASU + 18x18 RCAS)]
+          ▼  (Compute -> Compute Read/Write Barrier + Zero-Copy Game Color/Depth Restore)
+  [Stage 2 Compute: cbr_guided_present[_fp16].spv (18x18 packed-FP16 fast path or RCAS)]
           │
           ▼  (Compute Write -> Transfer Src -> Final Swapchain Blit)
   [vkQueuePresentKHR Presentation]
@@ -189,8 +194,9 @@ In `reconstruction_pass.cpp`, CBR manages compute pipeline resources dynamically
 
 ## 5. Fallback & Anti-Crash Invariants
 
-1. **Loader Lock Isolation:** Hook installation must never execute inside `DllMain`. It must run on the dedicated `CBRInitThread`.
-2. **Device Lost Handling:** If `VK_ERROR_DEVICE_LOST` or `VK_SUBOPTIMAL_KHR` occurs, tear down intermediate buffers immediately and defer reconstruction until the swapchain is re-established.
-3. **SEH Safe Memory Scanning:** Memory signature scans for camera matrices use structured exception handling and `VirtualQuery` bounds verification to prevent access violations.
-4. **Strict Exception Suppression:** Graphics APIs expect pure C calling conventions (`VKAPI_CALL`). Never leak a C++ exception into RDR2's render thread.
+1. **Loader Lock Isolation:** Neither `CrashHandler::Install()` (`LoadLibraryExA("dbghelp.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)` + snapshot helpers) nor hook installation executes inside `DllMain`. `CrashHandler::Install()` and hooks execute safely on `CBREngine::Initialize()` / `CBRInitThread`.
+2. **Swapchain Recreation & Teardown Integrity:** `Hooked_vkDestroySwapchainKHR` purges only swapchain handles while keeping persistent `VkRenderPass`, `VkImage`, `VkImageView`, and `VkFramebuffer` maps intact across Alt+Tab and fullscreen transitions; `Hooked_vkDestroyDevice` / `vkDestroyImage` purge cached Zero-Copy `VkImageView`s.
+3. **Device Lost Handling:** If `VK_ERROR_DEVICE_LOST` or `VK_SUBOPTIMAL_KHR` occurs, tear down intermediate buffers safely and defer reconstruction until the swapchain is re-established.
+4. **SEH Safe Memory Scanning:** Memory signature scans for camera matrices use structured exception handling (`__try`/`__except`) and `VirtualQuery` bounds verification to prevent access violations.
+5. **Strict Exception Suppression:** Graphics APIs expect pure C calling conventions (`VKAPI_CALL`). Never leak a C++ exception into RDR2's render thread.
 

@@ -1,5 +1,8 @@
 # RDR2 CBR Mod: Code Review & Fix Report
 
+> [!NOTE]
+> **Historical Snapshot:** This review predates the live Vulkan hooks. For the current implementation status see [`README.md`](README.md) and [`AUDIT_RESOLUTION_LOG.md`](AUDIT_RESOLUTION_LOG.md).
+
 Scope: `CODEBASE.md` + `readme.md` (second revision). `docs/` was not provided.
 
 ## How the fixes were verified

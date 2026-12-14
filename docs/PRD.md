@@ -45,7 +45,7 @@ This mod targets Pascal-era and mid-range PC hardware—specifically the **NVIDI
 | Persona | Description | Primary Hardware | Use Case |
 |---|---|---|---|
 | **Enthusiast Gamer** | Plays RDR2 on a 4K TV or high-res monitor using older hardware. | GTX 1070 Ti, GTX 1080, RX 590 | Desires 4K presentation with smooth 45–60 FPS. |
-| **APU / Budget Gamer** | Plays RDR2 on laptops or budget PCs with integrated graphics. | AMD Radeon Vega 7 (Ryzen 5 4600G/5600G/5700U), Vega 8 | Desires 1080p 48–60 FPS reconstructed from 540p. |
+| **APU / Budget Gamer** | Plays RDR2 on laptops or budget PCs with integrated graphics. | AMD Radeon Vega 7 (Ryzen 5 4600G/5600G/5700U), Vega 8 | Uses 2× MSAA CBR for 1080p fidelity testing; for gameplay FPS, prefers in-game AMD FSR 2 or the 1× spatial EASU+RCAS path (Vega 7 ~51.2 GB/s DDR4 caps deferred 2× at ~17–22 FPS, per `AMD_VEGA_OPTIMIZATION.md`). |
 | **Graphics Modder / Researcher** | Graphics engineers, modders, and computer vision students. | Pascal, Turing, RDNA2, GCN 5.0 | Benchmarking temporal reconstruction vs FSR/DLSS. |
 | **Console Purist** | Players wanting the authentic PS4 Pro aesthetic on PC. | Any Vulkan/DX12 GPU | Nostalgic/authentic visual recreation. |
 
@@ -62,7 +62,7 @@ This mod targets Pascal-era and mid-range PC hardware—specifically the **NVIDI
    - Suppression of ghosting on high-contrast moving edges and moving lights on static geometry via unconditional variance color clipping ($\mu \pm 1.25\sigma$).
 3. **Stability & Usability:**
    - 100% crash-free operation over a 2-hour continuous open-world gameplay session.
-   - Thread-safe runtime configuration via `cbr.ini` with deadlock prevention and an in-game ImGui overlay.
+   - Thread-safe runtime configuration via `cbr.ini` with deadlock prevention; telemetry is currently delivered through `cbr.log` and the `F11`/`Insert` OSD (the visual Dear ImGui swapchain overlay remains an open item, see §8).
 
 ---
 
@@ -73,9 +73,9 @@ This mod targets Pascal-era and mid-range PC hardware—specifically the **NVIDI
 - Interception of main scene G-Buffer / forward render targets and dynamic viewport/scissor downscaling in Vulkan and DirectX 12.
 - Subpixel projection jitter injector and programmable sample locations (**Strategy A** viewport shift, **Strategy B** `VK_EXT_sample_locations`) with strict mutual exclusivity.
 - Automated camera projection matrix scanning via AOB pattern scanner with RIP-relative address calculation and SEH memory protection.
-- **FR-02:** Two-stage compute reconstruction: Stage 1 (`cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl`) + standalone Stage 2 Guided Present (`cbr_guided_present.comp`, seam-free `18×18` RCAS + HDR-to-SDR luminance ratio & chroma delta fusion).
-- 7 diagnostic visualization modes (`0..6` cycled live via `F9`: Normal, Mask, Disocclusion Heatmap, Motion Vectors, Raw Quarter-Resolution, Spatial Baseline Resolve, Raw Stage 1 HDR).
-- Vulkan 8-binding descriptor set layout (bindings 0–6 for images/storage, binding 7 for `CBRCameraData` UBO), `VkSpecializationInfo` `kEnableICtCp` specialization dead-stripping, dual-stage `VkQueryPool` GPU timing, and pipeline/pass scoping (`ScopeSampleRateShading`, `ShiftOnlyGeometryPasses`).
+- **FR-02:** Two-stage compute reconstruction: Stage 1 (`cbr_reconstruct[_fp16].comp`, `cbr_reconstruct_quad.comp`, `cbr_reconstruct.hlsl`) + standalone Stage 2 Guided Present (`cbr_guided_present[_fp16].comp`, single-barrier fast composite, bounded `chromaDelta` + `addContrast`, and `18×18` RCAS), with Zero-Copy Stage-1 direct `VkImageView` binding when `VK_IMAGE_USAGE_SAMPLED_BIT` is present.
+- 8 diagnostic visualization modes (`0..7` cycled live via `F9`: Normal, Mask, Disocclusion Heatmap, Motion Vectors, Raw Quarter-Resolution, Spatial Baseline Resolve, Raw Stage 1 HDR, SampleDiff).
+- Vulkan 8-binding ring-buffered descriptor set layout (bindings 0–6 images/storage, binding 7 for `160`-byte `CBRCameraData` UBO across `kMaxInFlightFrames = 4`), `VkSpecializationInfo` `kEnableICtCp` specialization dead-stripping, dual-stage `VkQueryPool` GPU timing, primary + secondary CB interception (`vkBeginCommandBuffer`/`vkCmdExecuteCommands`), Strategy A `-0.5f * shiftDir` sign alignment, and pipeline/pass scoping (`ScopeSampleRateShading`, `ShiftOnlyGeometryPasses`).
 - Texture MIP LOD bias injection (-1.0f bias) to preserve fine texture details.
 - Centralized limits and boundaries in `include/cbr/limits.h`.
 - Automated CI build pipeline distributing pre-compiled SPIR-V shaders and release binaries via GitHub Releases.
@@ -102,4 +102,4 @@ This mod targets Pascal-era and mid-range PC hardware—specifically the **NVIDI
 - **Phase 3 (Jitter Manager & Limits Centralization):** **COMPLETE**.
 - **Phase 4 (Reconstruction Compute Shaders & Variance Clipping):** **COMPLETE** (Single-pixel GLSL/HLSL and Quad-based GLSL).
 - **Phase 4.5 (Code Audit & System Hardening):** **COMPLETE** (`80382d5` & `c56621a` security, MSAA velocity resolve, and transfer gating).
-- **Phase 5 & Two-Stage Native-Quarter 2× MSAA (`705c8e1`):** **VULKAN COMPLETE** (`cbr_guided_present.comp` Stage 2 split, luminance+chroma composite, `ScopeSampleRateShading`, `ShiftOnlyGeometryPasses`, `F11`/`F9` telemetry & debug cycler); visual ImGui draw backend & live DX12 attachment capture open.
+- **Phase 5 & Two-Stage Native-Quarter 2× MSAA (`dd6206b`, `1d6fff8`, `438657a`, `04f37c2`):** **VULKAN COMPLETE; `438657a` CI-VERIFIED, `04f37c2` FIX PASS PENDING CI** (`cbr_guided_present[_fp16].comp`, Stage-1 Zero-Copy `VkImageView` binding, explicit `#ifdef CBR_USE_FP16`, Strategy A `-0.5f * shiftDir` & shifted `velCoord`, per-sample `sampler2DMS` velocity, optional `InterceptFsr2`/`SkipStage2Guide`, `ScopeSampleRateShading`, `ShiftOnlyGeometryPasses`, secondary CB support, `F11`/`F9` `DebugView 0..7`, and `VK_LAYER_KHRONOS_validation` CI; visual ImGui draw backend & live DX12 attachment capture open — see [`AUDIT_RESOLUTION_LOG.md`](AUDIT_RESOLUTION_LOG.md)).
