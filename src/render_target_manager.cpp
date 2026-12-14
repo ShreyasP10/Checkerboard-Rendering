@@ -36,6 +36,11 @@ constexpr uint32_t kVkImageViewType2D                     = 1;
 constexpr uint32_t kVkFormatR16G16Sfloat                   = 83;
 // VK_FORMAT_R16G16B16A16_SFLOAT = 97
 constexpr uint32_t kVkFormatR16G16B16A16Sfloat            = 97;
+// VK_FORMAT_B10G11R11_UFLOAT_PACK32 = 122 (history color: 4 B/px HDR, no alpha;
+// validity is carried by the history-depth sentinel instead, see shaders)
+constexpr uint32_t kVkFormatB10G11R11UfloatPack32         = 122;
+// VK_FORMAT_R8G8B8A8_UNORM = 37 (presentOut: tonemapped LDR, 4 B/px)
+constexpr uint32_t kVkFormatR8G8B8A8Unorm                 = 37;
 // VK_FORMAT_R32_SFLOAT = 100
 constexpr uint32_t kVkFormatR32Sfloat                     = 100;
 // VK_FORMAT_D32_SFLOAT = 126
@@ -348,13 +353,13 @@ void RenderTargetManager::Initialize(uint32_t width, uint32_t height) {
     // Calculate VRAM footprint:
     size_t qColor = static_cast<size_t>(dims.quarterWidth) * dims.quarterHeight * 8 * dims.msaaSamples;
     size_t qDepth = static_cast<size_t>(dims.quarterWidth) * dims.quarterHeight * 4 * dims.msaaSamples;
-    size_t histColor = static_cast<size_t>(dims.fullWidth) * dims.fullHeight * 8 * 2;
+    size_t histColor = static_cast<size_t>(dims.fullWidth) * dims.fullHeight * 4 * 2; // B10G11R11 (4 B/px)
     size_t histDepth = static_cast<size_t>(dims.fullWidth) * dims.fullHeight * 4 * 2;
     // M-07: swapchainGuide + presentOut + velocity are allocated in BOTH modes
     // (CreateVulkanResources), so count them unconditionally.
     const size_t presentGuideBytes =
         (static_cast<size_t>(dims.quarterWidth) * dims.quarterHeight * 8u) +   // swapchainGuide RGBA16F
-        (static_cast<size_t>(dims.fullWidth) * dims.fullHeight * 8u) +          // presentOut RGBA16F
+        (static_cast<size_t>(dims.fullWidth) * dims.fullHeight * 4u) +          // presentOut RGBA8 (4 B/px)
         (static_cast<size_t>(dims.quarterWidth) * dims.quarterHeight * 4u * dims.msaaSamples); // velocity RG16F x samples
     // Item M-06: Auxiliary output storage color and depth are omitted because reconstruction writes directly
     // to alternating history targets; saves ~95 MiB at 4K.
@@ -604,9 +609,13 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
         return false;
     }
 
-    // 2. Create Ping-Pong History Color (A & B)
+    // 2. Create Ping-Pong History Color (A & B). B10G11R11_UFLOAT_PACK32 halves
+    // history traffic vs RGBA16F (4 vs 8 B/px read+write every frame), which is
+    // the dominant bandwidth cost on shared-DDR4 iGPUs. It has no alpha channel:
+    // history validity is signalled by the history-depth sentinel (-1 = cleared)
+    // instead of the old alpha<0.5 check (see cbr_reconstruct.comp).
     for (int i = 0; i < 2; ++i) {
-        if (!createTexture(dims.fullWidth, dims.fullHeight, kVkFormatR16G16B16A16Sfloat,
+        if (!createTexture(dims.fullWidth, dims.fullHeight, kVkFormatB10G11R11UfloatPack32,
                            colorUsage, kVkImageAspectColorBit, m_vkResources.historyColor[i])) {
             CBR_LOG_ERROR("Failed to allocate device-local HistoryColor buffer [%d]", i);
             DestroyVulkanResources();
@@ -634,7 +643,9 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
         DestroyVulkanResources();
         return false;
     }
-    if (!createTexture(dims.fullWidth, dims.fullHeight, kVkFormatR16G16B16A16Sfloat,
+    // presentOut holds tonemapped LDR in [0,1] (Stage 2 output), so RGBA8
+    // halves its write + blit traffic vs RGBA16F on bandwidth-bound devices.
+    if (!createTexture(dims.fullWidth, dims.fullHeight, kVkFormatR8G8B8A8Unorm,
                        colorUsage, kVkImageAspectColorBit, m_vkResources.presentOut)) {
         CBR_LOG_ERROR("Failed to allocate device-local PresentOut buffer");
         DestroyVulkanResources();

@@ -427,6 +427,38 @@ float HalfToFloat(uint16_t h) {
     return out;
 }
 
+// Decode one B10G11R11_UFLOAT_PACK32 channel (5-bit exponent, bias 15, no sign).
+float DecodeRg11B10Channel(uint32_t bits, int shift, int mantBits) {
+    const uint32_t chanMask = (mantBits == 11) ? 0xFFFFu : 0x7FFFu;
+    const uint32_t chan = (bits >> shift) & chanMask;
+    const uint32_t exp = (chan >> mantBits) & 0x1Fu;
+    const uint32_t man = chan & ((1u << mantBits) - 1u);
+    const float frac = static_cast<float>(man) / static_cast<float>(1u << mantBits);
+    if (exp == 0u) return std::ldexp(frac, -14);
+    if (exp == 31u) return (man == 0u) ? std::numeric_limits<float>::infinity()
+                                        : std::numeric_limits<float>::quiet_NaN();
+    return std::ldexp(1.0f + frac, static_cast<int>(exp) - 15);
+}
+
+// historyColor is now B10G11R11 (4 B/px, alpha synthesized as 1).
+void LoadHistoryPixel(const void* mapped, size_t pixelIdx, float out[4]) {
+    const uint32_t packed = static_cast<const uint32_t*>(mapped)[pixelIdx];
+    out[0] = DecodeRg11B10Channel(packed, 21, 10); // R10 (bits 31:21)
+    out[1] = DecodeRg11B10Channel(packed, 10, 11); // G11 (bits 20:10)
+    out[2] = DecodeRg11B10Channel(packed, 0, 10);  // B10 (bits 9:0)
+    out[3] = 1.0f;
+}
+
+// presentOut is now R8G8B8A8_UNORM (4 B/px).
+void LoadPresentPixel(const void* mapped, size_t pixelIdx, float out[4]) {
+    const uint8_t* bytes = static_cast<const uint8_t*>(mapped) + pixelIdx * 4u;
+    const float inv255 = 1.0f / 255.0f;
+    out[0] = static_cast<float>(bytes[0]) * inv255;
+    out[1] = static_cast<float>(bytes[1]) * inv255;
+    out[2] = static_cast<float>(bytes[2]) * inv255;
+    out[3] = static_cast<float>(bytes[3]) * inv255;
+}
+
 class DynamicVulkanLoader {
 public:
     bool Open() {
@@ -881,7 +913,8 @@ int main() {
         return 1;
     }
 
-    // Host-visible staging buffer for 64x32 RGBA16F readback (8 bytes/pixel)
+    // Host-visible staging buffer for 64x32 readback (oversized: historyColor is
+// B10G11R11 and presentOut is RGBA8 now, both 4 bytes/pixel)
     constexpr size_t kStagingSize = static_cast<size_t>(kTargetW) * kTargetH * 8u;
     VkBufferCreateInfoMin bufInfo{};
     bufInfo.sType = kVkStructureTypeBufferCreateInfo;
@@ -1029,17 +1062,17 @@ int main() {
             failed = true;
             break;
         }
-        const auto* halfPixels = static_cast<const uint16_t*>(mapped);
         size_t nonZeroCount = 0;
         size_t interiorExactCount = 0;
         size_t interiorTotalCount = 0;
         for (uint32_t y = 0; y < kTargetH; ++y) {
             for (uint32_t x = 0; x < kTargetW; ++x) {
-                const size_t base = (static_cast<size_t>(y) * kTargetW + x) * 4u;
-                const float r = HalfToFloat(halfPixels[base + 0]);
-                const float g = HalfToFloat(halfPixels[base + 1]);
-                const float b = HalfToFloat(halfPixels[base + 2]);
-                const float a = HalfToFloat(halfPixels[base + 3]);
+                float px[4];
+                LoadHistoryPixel(mapped, static_cast<size_t>(y) * kTargetW + x, px);
+                const float r = px[0];
+                const float g = px[1];
+                const float b = px[2];
+                const float a = px[3];
 
                 const bool finite = std::isfinite(r) && std::isfinite(g) && std::isfinite(b) && std::isfinite(a);
                 const bool nonzero = finite && (r > 0.1f && g > 0.1f && b > 0.1f) && (std::fabs(a - 1.0f) < 1e-2f);
@@ -1121,13 +1154,14 @@ int main() {
 
             void* mapped2xS2 = nullptr;
             if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mapped2xS2) == 0 && mapped2xS2) {
-                const auto* half2x = static_cast<const uint16_t*>(mapped2xS2);
                 size_t valid2xS2 = 0;
                 for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
-                    const float r = HalfToFloat(half2x[i * 4 + 0]);
-                    const float g = HalfToFloat(half2x[i * 4 + 1]);
-                    const float b = HalfToFloat(half2x[i * 4 + 2]);
-                    const float a = HalfToFloat(half2x[i * 4 + 3]);
+                    float px[4];
+                    LoadPresentPixel(mapped2xS2, i, px);
+                    const float r = px[0];
+                    const float g = px[1];
+                    const float b = px[2];
+                    const float a = px[3];
                     if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
                         (r > 0.05f || g > 0.05f || b > 0.05f) && std::fabs(a - 1.0f) < 1e-2f) {
                         ++valid2xS2;
@@ -1194,13 +1228,14 @@ int main() {
 
             void* mappedGuide = nullptr;
             if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mappedGuide) == 0 && mappedGuide) {
-                const auto* halfGuide = static_cast<const uint16_t*>(mappedGuide);
                 size_t validGuide = 0;
                 for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
-                    const float r = HalfToFloat(halfGuide[i * 4 + 0]);
-                    const float g = HalfToFloat(halfGuide[i * 4 + 1]);
-                    const float b = HalfToFloat(halfGuide[i * 4 + 2]);
-                    const float a = HalfToFloat(halfGuide[i * 4 + 3]);
+                    float px[4];
+                    LoadPresentPixel(mappedGuide, i, px);
+                    const float r = px[0];
+                    const float g = px[1];
+                    const float b = px[2];
+                    const float a = px[3];
                     if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
                         (r > 0.05f || g > 0.05f || b > 0.05f) && std::fabs(a - 1.0f) < 1e-2f) {
                         ++validGuide;
@@ -1324,10 +1359,11 @@ int main() {
 
             void* mPtr = nullptr;
             if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mPtr) != 0 || !mPtr) return false;
-            const auto* hp = static_cast<const uint16_t*>(mPtr);
             outRgba.resize(static_cast<size_t>(kTargetW) * kTargetH * 4u);
-            for (size_t i = 0; i < outRgba.size(); ++i) {
-                outRgba[i] = HalfToFloat(hp[i]);
+            for (size_t p = 0; p < static_cast<size_t>(kTargetW) * kTargetH; ++p) {
+                float px[4];
+                LoadHistoryPixel(mPtr, p, px);
+                for (int c = 0; c < 4; ++c) outRgba[p * 4u + static_cast<size_t>(c)] = px[c];
             }
             pfnUnmapMem(device, stagingMem);
             return true;
@@ -1456,12 +1492,12 @@ int main() {
                 pfnQueueWaitIdle(queue);
                 void* mappedMask = nullptr;
                 if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mappedMask) == 0 && mappedMask) {
-                    const auto* hMask = static_cast<const uint16_t*>(mappedMask);
                     size_t s2White = 0, s2Dark = 0;
                     for (uint32_t y = 0; y < kTargetH; ++y) {
                         for (uint32_t x = 0; x < kTargetW; ++x) {
-                            const size_t idx = (static_cast<size_t>(y) * kTargetW + x) * 4u;
-                            const float r = HalfToFloat(hMask[idx]);
+                            float px[4];
+                            LoadPresentPixel(mappedMask, static_cast<size_t>(y) * kTargetW + x, px);
+                            const float r = px[0];
                             const bool expActive = (((x ^ y) & 1u) == 0u);
                             if (expActive && r > 0.90f) ++s2White;
                             else if (!expActive && r < 0.10f) ++s2Dark;
@@ -1901,11 +1937,12 @@ int main() {
 
                 void* mapped = nullptr;
                 if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mapped) == 0 && mapped) {
-                    const auto* halfPixels = static_cast<const uint16_t*>(mapped);
                     size_t finiteCount = 0;
                     for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
-                        const float r = HalfToFloat(halfPixels[i * 4 + 0]);
-                        const float a = HalfToFloat(halfPixels[i * 4 + 3]);
+                        float px[4];
+                        LoadHistoryPixel(mapped, i, px);
+                        const float r = px[0];
+                        const float a = px[3];
                         if (std::isfinite(r) && std::isfinite(a)) ++finiteCount;
                     }
                     pfnUnmapMem(device, stagingMem);
@@ -1961,13 +1998,14 @@ int main() {
 
                         void* mappedS2 = nullptr;
                         if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mappedS2) == 0 && mappedS2) {
-                            const auto* halfS2 = static_cast<const uint16_t*>(mappedS2);
                             size_t finiteS2 = 0;
                             for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
-                                const float r = HalfToFloat(halfS2[i * 4 + 0]);
-                                const float g = HalfToFloat(halfS2[i * 4 + 1]);
-                                const float b = HalfToFloat(halfS2[i * 4 + 2]);
-                                const float a = HalfToFloat(halfS2[i * 4 + 3]);
+                                float px[4];
+                                LoadPresentPixel(mappedS2, i, px);
+                                const float r = px[0];
+                                const float g = px[1];
+                                const float b = px[2];
+                                const float a = px[3];
                                 if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
                                     (r > 0.05f || g > 0.05f || b > 0.05f) && std::fabs(a - 1.0f) < 1e-2f) {
                                     ++finiteS2;

@@ -2539,6 +2539,9 @@ void ReconstructionPass::EnsureInitialLayoutsTransitioned(void* vkCommandBuffer)
         kVkImageLayoutGeneral, kVkImageLayoutGeneral
     };
     const MinimalVkClearColorValue zeroColor{ { 0.0f, 0.0f, 0.0f, 0.0f } };
+    // History depth clears to -1 (invalid sentinel): the B10G11R11 history color
+    // has no alpha channel, so shaders detect cleared history via previousDepth < 0.
+    const MinimalVkClearColorValue negOneColor{ { -1.0f, 0.0f, 0.0f, 0.0f } };
     for (size_t i = 0; i < 4; ++i) {
         const VulkanTextureResource* tex = historyTargets[i];
         if (!tex->image) continue;
@@ -2554,7 +2557,9 @@ void ReconstructionPass::EnsureInitialLayoutsTransitioned(void* vkCommandBuffer)
             clearRange.levelCount = 1;
             clearRange.baseArrayLayer = 0;
             clearRange.layerCount = 1;
-            pfnCmdClearColorImage(vkCommandBuffer, tex->image, kVkImageLayoutTransferDstOptimal, &zeroColor, 1, &clearRange);
+            const bool isDepthTarget = (i == 1u || i == 3u); // order: color0, depth0, color1, depth1
+            pfnCmdClearColorImage(vkCommandBuffer, tex->image, kVkImageLayoutTransferDstOptimal,
+                                  isDepthTarget ? &negOneColor : &zeroColor, 1, &clearRange);
         }
         const uint32_t targetLayout = historyInitialLayouts[i];
         uint32_t dstStage = kVkPipelineStageComputeShaderBit;
