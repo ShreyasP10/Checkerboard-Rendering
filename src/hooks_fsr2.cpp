@@ -90,11 +90,13 @@ uint32_t FfxStateToVkLayout(uint32_t ffxState) {
     // FFX_RESOURCE_STATE_COPY_SRC         (1<<2)=4 -> TRANSFER_SRC_OPTIMAL (6)
     // FFX_RESOURCE_STATE_COPY_DEST        (1<<3)=8 -> TRANSFER_DST_OPTIMAL (7)
     // FFX_RESOURCE_STATE_GENERIC_READ     (2|4)   -> SHADER_READ_ONLY_OPTIMAL (5)
-    if (ffxState == 1u) return 1u;      // VK_IMAGE_LAYOUT_GENERAL
-    if (ffxState == 4u) return 6u;      // VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-    if (ffxState == 8u) return 7u;      // VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-    if (ffxState == 0u) return 0u;      // VK_IMAGE_LAYOUT_UNDEFINED
-    return 5u;                          // VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    if (ffxState == 1u) return 1u;              // VK_IMAGE_LAYOUT_GENERAL
+    if (ffxState == 4u) return 6u;              // VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    if (ffxState == 8u) return 7u;              // VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    if (ffxState == 32u) return 2u;             // VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL (RENDER_TARGET)
+    if (ffxState == 64u) return 1000001002u;    // VK_IMAGE_LAYOUT_PRESENT_SRC_KHR (PRESENT)
+    if (ffxState == 0u) return 0u;              // VK_IMAGE_LAYOUT_UNDEFINED
+    return 5u;                                  // VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
 }
 
 // Map FfxSurfaceFormat to VkFormat. Indices below are the AMD FSR 2.2.x
@@ -128,12 +130,13 @@ uint32_t FfxFormatToVkFormat(uint32_t ffxFormat) {
 }
 
 using PFN_ffxFsr2ContextDispatch = int32_t (*)(void* context, const FfxFsr2DispatchDescription* desc);
-PFN_ffxFsr2ContextDispatch g_Original_ffxFsr2ContextDispatch = nullptr;
+std::atomic<PFN_ffxFsr2ContextDispatch> g_Original_ffxFsr2ContextDispatch{ nullptr };
 void* g_fsr2DispatchTarget = nullptr;
 std::atomic<bool> g_fsr2HookInstalled{ false };
 
 int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescription* desc) {
-    if (!g_Original_ffxFsr2ContextDispatch) {
+    PFN_ffxFsr2ContextDispatch origFn = g_Original_ffxFsr2ContextDispatch.load(std::memory_order_acquire);
+    if (!origFn) {
         return -1;
     }
     const auto cfg = ConfigManager::Get().GetConfig();
@@ -173,8 +176,9 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
         }
     }
     if (!CBREngine::Get().IsEnabled() || !cfg.interceptFsr2 || !desc ||
-        !desc->commandList || !desc->color.resource || !desc->depth.resource || !desc->output.resource) {
-        return g_Original_ffxFsr2ContextDispatch(context, desc);
+        !desc->commandList || !desc->color.resource || !desc->depth.resource || !desc->output.resource ||
+        CBREngine::Get().HasDispatchedThisFrame()) {
+        return origFn(context, desc);
     }
 
     const uint32_t renderW = desc->renderSize.width;
@@ -182,7 +186,7 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
     const uint32_t outW = desc->output.description.width;
     const uint32_t outH = desc->output.description.height;
     if (renderW == 0u || renderH == 0u || outW == 0u || outH == 0u) {
-        return g_Original_ffxFsr2ContextDispatch(context, desc);
+        return origFn(context, desc);
     }
 
     // Only intercept when Vulkan backend is active and resources match target output dimensions
@@ -193,11 +197,7 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
             CBR_LOG_INFO("FSR2 dispatch rejected (first): output=%ux%u target=%ux%u -- set TargetWidth/TargetHeight in cbr.ini to the output size to intercept.",
                          outW, outH, dims.fullWidth, dims.fullHeight);
         }
-        return g_Original_ffxFsr2ContextDispatch(context, desc);
-    }
-
-    if (desc->reset) {
-        RenderTargetManager::Get().ResetHistory();
+        return origFn(context, desc);
     }
 
     // Prefer the true tracked VkFormat (FfxSurfaceFormat has no depth formats:
@@ -235,6 +235,9 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
             desc->jitterOffset.x, desc->jitterOffset.y,
             desc->motionVectorScale.x, desc->motionVectorScale.y,
             desc->cameraNear, desc->cameraFar, desc->reset)) {
+        if (desc->reset) {
+            RenderTargetManager::Get().ResetHistory();
+        }
         CBREngine::Get().TryClaimFrameDispatch();
         CBREngine::Get().SetLastStageDurationsMs(
             ReconstructionPass::Get().GetLastDispatchDurationMs(), 0.0f);
@@ -247,7 +250,7 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
         return 0; // FFX_OK
     }
 
-    return g_Original_ffxFsr2ContextDispatch(context, desc);
+    return origFn(context, desc);
 }
 
 } // namespace
@@ -260,6 +263,12 @@ bool InstallFsr2Hooks() {
     HMODULE fsr2Core = GetModuleHandleA("ffx_fsr2_api_x64.dll");
     HMODULE fsr2Vk   = GetModuleHandleA("ffx_fsr2_api_vk_x64.dll");
     if (!fsr2Core || !fsr2Vk) {
+        static std::atomic<bool> s_loggedMissingFsr2{ false };
+        if (!s_loggedMissingFsr2.exchange(true, std::memory_order_relaxed)) {
+            CBR_LOG_INFO("InstallFsr2Hooks: FSR2 DLLs not loaded yet (core=%p vk=%p).",
+                         static_cast<const void*>(fsr2Core),
+                         static_cast<const void*>(fsr2Vk));
+        }
         return false;
     }
     void* dispatchAddr = reinterpret_cast<void*>(GetProcAddress(fsr2Core, "ffxFsr2ContextDispatch"));
@@ -267,10 +276,13 @@ bool InstallFsr2Hooks() {
         CBR_LOG_WARN("InstallFsr2Hooks: ffx_fsr2_api_x64.dll loaded without ffxFsr2ContextDispatch export.");
         return false;
     }
+    void* origPtr = nullptr;
     if (MH_CreateHook(dispatchAddr,
                       reinterpret_cast<void*>(&Hooked_ffxFsr2ContextDispatch),
-                      reinterpret_cast<void**>(&g_Original_ffxFsr2ContextDispatch)) == MH_OK &&
+                      &origPtr) == MH_OK &&
         MH_EnableHook(dispatchAddr) == MH_OK) {
+        g_Original_ffxFsr2ContextDispatch.store(
+            reinterpret_cast<PFN_ffxFsr2ContextDispatch>(origPtr), std::memory_order_release);
         g_fsr2DispatchTarget = dispatchAddr;
         g_fsr2HookInstalled.store(true, std::memory_order_release);
         CBR_LOG_INFO("MinHook: Detoured ffxFsr2ContextDispatch at %p (Pre-Tonemap 1x Temporal ready).", dispatchAddr);
@@ -286,7 +298,6 @@ void RemoveFsr2Hooks() {
         MH_DisableHook(g_fsr2DispatchTarget);
         MH_RemoveHook(g_fsr2DispatchTarget);
         g_fsr2DispatchTarget = nullptr;
-        g_Original_ffxFsr2ContextDispatch = nullptr;
     }
 #endif
 }

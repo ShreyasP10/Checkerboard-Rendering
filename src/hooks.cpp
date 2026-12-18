@@ -34,8 +34,9 @@ bool HookManager::Initialize() {
     if (status == MH_OK) {
         m_ownsMinHook.store(true, std::memory_order_release);
     } else if (status == MH_ERROR_ALREADY_INITIALIZED) {
-        m_ownsMinHook.store(false, std::memory_order_release);
-        CBR_LOG_INFO("HookManager: MinHook was previously initialized by host or companion module (Item 87; coexistence mode).");
+        if (!m_ownsMinHook.load(std::memory_order_acquire)) {
+            CBR_LOG_INFO("HookManager: MinHook was previously initialized by host or companion module (Item 87; coexistence mode).");
+        }
     } else {
         CBR_LOG_ERROR("HookManager: MH_Initialize failed with code: %d", status);
         return false;

@@ -437,6 +437,7 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
     if (!pfnCreateImage || !pfnGetImageMemoryRequirements || !pfnAllocateMemory ||
         !pfnBindImageMemory || !pfnCreateImageView || !pfnCreateSampler) {
         CBR_LOG_ERROR("CreateVulkanResources: failed to resolve required Vulkan allocation functions.");
+        m_vkDevice = nullptr;
         return false;
     }
 
@@ -697,7 +698,16 @@ void RenderTargetManager::DestroyVulkanResources() {
     }
 
     void* vulkanModule = GetVulkanLoaderModule();
-    if (!vulkanModule) return;
+    if (!vulkanModule) {
+        {
+            std::unique_lock<std::shared_mutex> lock(m_mutex);
+            m_layoutByCmdBuffer.clear();
+        }
+        m_vkResources = {};
+        m_vkResourcesCreated.store(false);
+        m_vkDevice = nullptr;
+        return;
+    }
 
     RawVkDeviceProcFn rawResolver = m_rawVkDeviceProcFn.load(std::memory_order_acquire);
     auto pfnGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetVulkanLoaderSymbol(vulkanModule, "vkGetDeviceProcAddr"));

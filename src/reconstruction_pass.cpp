@@ -960,6 +960,7 @@ void ReconstructionPass::ClearCachedVulkanImageViews() {
 bool ReconstructionPass::BindStage1QuarterViewsForSlot(uint32_t readIdx, uint32_t uboSlot,
                                                        void* quarterColorView, void* quarterDepthView,
                                                        void* velocityView) {
+    std::lock_guard<std::mutex> lock(m_zeroCopyViewMutex);
     const uint32_t p = readIdx & 1u;
     const uint32_t s = uboSlot % kMaxInFlightFrames;
     void* dstSet = m_descriptorSets[p][s];
@@ -1322,6 +1323,9 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             if (!pfnCreateBuffer || !pfnGetBufMemReqs || !pfnAllocMem || !pfnBindBufMem || !pfnMapMem) {
                 return;
             }
+            if (!m_vkPhysicalDevice || !pfnGetPhysMemProps) {
+                return;
+            }
             MinimalVkBufferCreateInfo bufInfo{};
             bufInfo.sType = kVkStructureTypeBufferCreateInfo;
             bufInfo.size = static_cast<uint64_t>(kMaxInFlightFrames * kUboSlotStride);
@@ -1335,22 +1339,19 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             MinimalVkMemoryRequirements reqs{};
             pfnGetBufMemReqs(m_device, uboBuf, &reqs);
 
-            uint32_t memTypeIdx = 0;
+            uint32_t memTypeIdx = UINT32_MAX;
             MinimalVkPhysMemoryProps memProps{};
-            if (m_vkPhysicalDevice && pfnGetPhysMemProps) {
-                pfnGetPhysMemProps(m_vkPhysicalDevice, &memProps);
-                for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
-                    if ((reqs.memoryTypeBits & (1u << i)) &&
-                        (memProps.memoryTypes[i].propertyFlags & kVkMemoryPropertyHostVisibleCoherentBits) ==
-                            kVkMemoryPropertyHostVisibleCoherentBits) {
-                        memTypeIdx = i;
-                        break;
-                    }
+            pfnGetPhysMemProps(m_vkPhysicalDevice, &memProps);
+            for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+                if ((reqs.memoryTypeBits & (1u << i)) &&
+                    (memProps.memoryTypes[i].propertyFlags & kVkMemoryPropertyHostVisibleCoherentBits) ==
+                        kVkMemoryPropertyHostVisibleCoherentBits) {
+                    memTypeIdx = i;
+                    break;
                 }
-            } else {
-                for (uint32_t i = 0; i < 32; ++i) {
-                    if (reqs.memoryTypeBits & (1u << i)) { memTypeIdx = i; break; }
-                }
+            }
+            if (memTypeIdx == UINT32_MAX) {
+                return;
             }
 
             MinimalVkMemoryAllocateInfo allocInfo{};
@@ -3220,6 +3221,11 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
     const uint32_t activeSetIdx = RenderTargetManager::Get().GetCurrentHistoryIndex() & 1u;
     const uint32_t readIdx = activeSetIdx;
     const uint32_t writeIdx = 1u - activeSetIdx;
+    const uint32_t uboSlot = frameIndex % kMaxInFlightFrames;
+    void* activeSet = m_descriptorSets[activeSetIdx][uboSlot] ? m_descriptorSets[activeSetIdx][uboSlot] : m_descriptorSets[0][0];
+    if (!activeSet) {
+        return false;
+    }
     const uint32_t depthBarrierAspect = RenderTargetManager::GetBarrierDepthAspect(effectiveDepthFmt, 2u);
 
     uint32_t srcColorStage = kVkPipelineStageAllCommandsBit, srcColorAccess = kVkAccessShaderWriteBit | kVkAccessColorAttachmentWriteBit;
@@ -3247,7 +3253,6 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
                             kVkPipelineStageComputeShaderBit,
                             pre, 7u);
 
-    const uint32_t uboSlot = frameIndex % kMaxInFlightFrames;
     if (m_cameraUboMapped) {
         CBRCameraUniforms camUniforms = BuildCameraUniforms(true);
         camUniforms.jitterOffsetX = jitterOffsetX;
@@ -3271,17 +3276,25 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
 
     if (!BindStage1QuarterViewsForSlot(readIdx, uboSlot, colorView, depthView, velView)) {
         // H-04: restore game attachments transitioned by the pre-barrier above.
-        const VulkanImageTransition restoreGame[3] = {
-            { colorImage, kVkImageLayoutShaderReadOnlyOptimal, colorLayout, kVkAccessShaderReadBit, srcColorAccess, kVkImageAspectColorBit },
-            { depthImage, kVkImageLayoutShaderReadOnlyOptimal, depthLayout, kVkAccessShaderReadBit, srcDepthAccess, depthBarrierAspect },
-            { velocityImage, kVkImageLayoutShaderReadOnlyOptimal, velocityLayout, kVkAccessShaderReadBit, srcVelAccess, kVkImageAspectColorBit }
-        };
-        TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageComputeShaderBit,
-                                srcColorStage | srcDepthStage | srcVelStage, restoreGame, 3u);
-        return false;
-    }
-    void* activeSet = m_descriptorSets[activeSetIdx][uboSlot] ? m_descriptorSets[activeSetIdx][uboSlot] : m_descriptorSets[0][0];
-    if (!activeSet) {
+        VulkanImageTransition restoreGame[3]{};
+        size_t restoreCount = 0u;
+        uint32_t restoreDstStage = 0u;
+        if (colorLayout != 0u) {
+            restoreGame[restoreCount++] = { colorImage, kVkImageLayoutShaderReadOnlyOptimal, colorLayout, kVkAccessShaderReadBit, srcColorAccess, kVkImageAspectColorBit };
+            restoreDstStage |= srcColorStage;
+        }
+        if (depthLayout != 0u) {
+            restoreGame[restoreCount++] = { depthImage, kVkImageLayoutShaderReadOnlyOptimal, depthLayout, kVkAccessShaderReadBit, srcDepthAccess, depthBarrierAspect };
+            restoreDstStage |= srcDepthStage;
+        }
+        if (velocityLayout != 0u) {
+            restoreGame[restoreCount++] = { velocityImage, kVkImageLayoutShaderReadOnlyOptimal, velocityLayout, kVkAccessShaderReadBit, srcVelAccess, kVkImageAspectColorBit };
+            restoreDstStage |= srcVelStage;
+        }
+        if (restoreCount > 0u) {
+            TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageComputeShaderBit,
+                                    restoreDstStage, restoreGame, restoreCount);
+        }
         return false;
     }
 
@@ -3329,24 +3342,37 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
                     outputImage, kVkImageLayoutTransferDstOptimal,
                     1u, &outBlit, 0u /* VK_FILTER_NEAREST */);
 
-    const VulkanImageTransition post[8] = {
-        { colorImage, kVkImageLayoutShaderReadOnlyOptimal, colorLayout, kVkAccessShaderReadBit, srcColorAccess, kVkImageAspectColorBit },
-        { depthImage, kVkImageLayoutShaderReadOnlyOptimal, depthLayout, kVkAccessShaderReadBit, srcDepthAccess, depthBarrierAspect },
-        { velocityImage, kVkImageLayoutShaderReadOnlyOptimal, velocityLayout, kVkAccessShaderReadBit, srcVelAccess, kVkImageAspectColorBit },
-        { outputImage, kVkImageLayoutTransferDstOptimal, outputLayout, kVkAccessTransferWriteBit, srcOutAccess, kVkImageAspectColorBit },
-        { res.historyColor[justWrittenIdx].image, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutShaderReadOnlyOptimal,
-          kVkAccessTransferReadBit, kVkAccessShaderReadBit, res.historyColor[justWrittenIdx].aspectMask },
-        { res.historyDepth[justWrittenIdx].image, kVkImageLayoutGeneral, kVkImageLayoutShaderReadOnlyOptimal,
-          kVkAccessShaderWriteBit, kVkAccessShaderReadBit, res.historyDepth[justWrittenIdx].aspectMask },
-        { res.historyColor[otherIdx].image, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutGeneral,
-          0u, kVkAccessShaderWriteBit, res.historyColor[otherIdx].aspectMask },
-        { res.historyDepth[otherIdx].image, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutGeneral,
-          0u, kVkAccessShaderWriteBit, res.historyDepth[otherIdx].aspectMask }
-    };
+    VulkanImageTransition post[8]{};
+    size_t postCount = 0u;
+    uint32_t postDstStage = kVkPipelineStageComputeShaderBit;
+    if (colorLayout != 0u) {
+        post[postCount++] = { colorImage, kVkImageLayoutShaderReadOnlyOptimal, colorLayout, kVkAccessShaderReadBit, srcColorAccess, kVkImageAspectColorBit };
+        postDstStage |= srcColorStage;
+    }
+    if (depthLayout != 0u) {
+        post[postCount++] = { depthImage, kVkImageLayoutShaderReadOnlyOptimal, depthLayout, kVkAccessShaderReadBit, srcDepthAccess, depthBarrierAspect };
+        postDstStage |= srcDepthStage;
+    }
+    if (velocityLayout != 0u) {
+        post[postCount++] = { velocityImage, kVkImageLayoutShaderReadOnlyOptimal, velocityLayout, kVkAccessShaderReadBit, srcVelAccess, kVkImageAspectColorBit };
+        postDstStage |= srcVelStage;
+    }
+    if (outputLayout != 0u) {
+        post[postCount++] = { outputImage, kVkImageLayoutTransferDstOptimal, outputLayout, kVkAccessTransferWriteBit, srcOutAccess, kVkImageAspectColorBit };
+        postDstStage |= srcOutStage;
+    }
+    post[postCount++] = { res.historyColor[justWrittenIdx].image, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutShaderReadOnlyOptimal,
+                          kVkAccessTransferReadBit, kVkAccessShaderReadBit, res.historyColor[justWrittenIdx].aspectMask };
+    post[postCount++] = { res.historyDepth[justWrittenIdx].image, kVkImageLayoutGeneral, kVkImageLayoutShaderReadOnlyOptimal,
+                          kVkAccessShaderWriteBit, kVkAccessShaderReadBit, res.historyDepth[justWrittenIdx].aspectMask };
+    post[postCount++] = { res.historyColor[otherIdx].image, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutGeneral,
+                          0u, kVkAccessShaderWriteBit, res.historyColor[otherIdx].aspectMask };
+    post[postCount++] = { res.historyDepth[otherIdx].image, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutGeneral,
+                          0u, kVkAccessShaderWriteBit, res.historyDepth[otherIdx].aspectMask };
     TransitionImageBarriers(vkCommandBuffer,
                             kVkPipelineStageTransferBit | kVkPipelineStageComputeShaderBit,
-                            srcColorStage | srcDepthStage | srcVelStage | srcOutStage | kVkPipelineStageComputeShaderBit,
-                            post, 8u);
+                            postDstStage,
+                            post, postCount);
     return true;
 }
 
@@ -3765,18 +3791,26 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     const uint32_t hColOld = RenderTargetManager::Get().GetVulkanImageLayoutForCmdBuffer(vkCommandBuffer, res.historyColor[justWrittenIdx].image);
     const uint32_t hDepOld = RenderTargetManager::Get().GetVulkanImageLayoutForCmdBuffer(vkCommandBuffer, res.historyDepth[justWrittenIdx].image);
     const uint32_t oDepOld = RenderTargetManager::Get().GetVulkanImageLayoutForCmdBuffer(vkCommandBuffer, res.historyDepth[otherIdx].image);
-    VulkanImageTransition midStage[6] = {
-        { res.historyColor[justWrittenIdx].image, hColOld, kVkImageLayoutShaderReadOnlyOptimal,
-          kVkAccessShaderWriteBit, kVkAccessShaderReadBit, res.historyColor[justWrittenIdx].aspectMask },
-        { res.historyDepth[justWrittenIdx].image, hDepOld, kVkImageLayoutShaderReadOnlyOptimal,
-          kVkAccessShaderWriteBit, kVkAccessShaderReadBit, res.historyDepth[justWrittenIdx].aspectMask },
-        { res.historyDepth[otherIdx].image, oDepOld, kVkImageLayoutGeneral,
-          0u, kVkAccessShaderWriteBit, res.historyDepth[otherIdx].aspectMask },
-        {},
-        {},
-        {}
+    VulkanImageTransition midStage[6]{};
+    size_t midCount = 0u;
+    if (hColOld != kVkImageLayoutShaderReadOnlyOptimal) {
+        midStage[midCount++] = {
+            res.historyColor[justWrittenIdx].image, hColOld, kVkImageLayoutShaderReadOnlyOptimal,
+            (hColOld == kVkImageLayoutGeneral) ? kVkAccessShaderWriteBit : 0u,
+            kVkAccessShaderReadBit, res.historyColor[justWrittenIdx].aspectMask
+        };
+    }
+    if (hDepOld != kVkImageLayoutShaderReadOnlyOptimal) {
+        midStage[midCount++] = {
+            res.historyDepth[justWrittenIdx].image, hDepOld, kVkImageLayoutShaderReadOnlyOptimal,
+            (hDepOld == kVkImageLayoutGeneral) ? kVkAccessShaderWriteBit : 0u,
+            kVkAccessShaderReadBit, res.historyDepth[justWrittenIdx].aspectMask
+        };
+    }
+    midStage[midCount++] = {
+        res.historyDepth[otherIdx].image, oDepOld, kVkImageLayoutGeneral,
+        0u, kVkAccessShaderWriteBit, res.historyDepth[otherIdx].aspectMask
     };
-    size_t midCount = 3u;
     uint32_t midDstStage = kVkPipelineStageComputeShaderBit;
     if (zeroCopyActive) {
         midStage[midCount++] = {

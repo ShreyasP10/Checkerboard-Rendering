@@ -685,8 +685,8 @@ void main() {
                 CBR_F16 vertGrad  = dot(vertDiff,  kDirLuma);
                 float depthGradH = abs(cardinalLinear[0] - cardinalLinear[1]) / max(min(cardinalLinear[0], cardinalLinear[1]), 1e-5);
                 float depthGradV = abs(cardinalLinear[2] - cardinalLinear[3]) / max(min(cardinalLinear[2], cardinalLinear[3]), 1e-5);
-                CBR_F16 horizEdge = min(horizGrad + CBR_F16(clamp(depthGradH, 0.0, 2.0)), CBR_F16_C(32.0));
-                CBR_F16 vertEdge  = min(vertGrad  + CBR_F16(clamp(depthGradV, 0.0, 2.0)), CBR_F16_C(32.0));
+                CBR_F16 horizEdge = min(horizGrad + CBR_F16(clamp(depthGradH, 0.0, 2.0)), CBR_F16_C(31.0));
+                CBR_F16 vertEdge  = min(vertGrad  + CBR_F16(clamp(depthGradV, 0.0, 2.0)), CBR_F16_C(31.0));
                 CBR_F16 wH = CBR_F16_C(1.0) / (CBR_F16_C(1.0) + horizEdge * horizEdge * CBR_F16_C(64.0));
                 CBR_F16 wV = CBR_F16_C(1.0) / (CBR_F16_C(1.0) + vertEdge  * vertEdge  * CBR_F16_C(64.0));
                 float dirBias[4] = float[](float(wH), float(wH), float(wV), float(wV));
@@ -783,10 +783,10 @@ void main() {
         CBR_F16V3 amp = sqrt(clamp(min(max(mn5, CBR_F16V3(CBR_F16_C(0.0))), max(mx5 - mn5, CBR_F16V3(CBR_F16_C(0.0)))) / max(mx5, CBR_F16V3(CBR_F16_C(1e-4))),
                                    CBR_F16V3(CBR_F16_C(0.0)), CBR_F16V3(CBR_F16_C(1.0))));
         CBR_F16 w = max(CBR_F16_C(-0.1875) * CBR_F16(clamp(cam.u_SharpeningStrength, 0.0, 1.0)) * min(amp.r, min(amp.g, amp.b)), CBR_F16_C(-0.1875));
-        CBR_F16V3 sharpened = max((fc + w * (r0 + r1 + r2 + r3)) / max(CBR_F16_C(1.0) + CBR_F16_C(4.0) * w, CBR_F16_C(1e-3)),
-                                  CBR_F16V3(CBR_F16_C(0.0)));
-        if (!any(isnan(vec3(sharpened))) && !any(isinf(vec3(sharpened)))) {
-            finalColor = vec3(sharpened);
+        vec3 rSum = vec3(r0) + vec3(r1) + vec3(r2) + vec3(r3);
+        vec3 sharpened = max((vec3(fc) + float(w) * rSum) / max(1.0 + 4.0 * float(w), 1e-3), vec3(0.0));
+        if (!any(isnan(sharpened)) && !any(isinf(sharpened))) {
+            finalColor = sharpened;
         }
     }
 
@@ -808,7 +808,15 @@ void main() {
     } else if (pc.u_DebugView == 4u) {
         // Mode 4: Quarter-resolution raw color nearest-upsampled (Item M-03)
         // Shows the raw quarter-resolution texel without cardinal averaging
+#ifdef CBR_SINGLE_SAMPLE
+        ivec2 qSize4 = textureSize(u_QuarterColorMSAA, 0);
+        ivec2 qMax4 = max(qSize4 - ivec2(1), ivec2(0));
+        ivec2 qCoord = (qSize4.x > 0 && qSize4.y > 0)
+            ? clamp(ivec2((vec2(pixelCoord) + 0.5) * vec2(qSize4) * pc.u_InvTargetResolution), ivec2(0), qMax4)
+            : clamp(pixelCoord >> 1, ivec2(0), max(ivec2(pc.u_TargetResolution * 0.5) - ivec2(1), ivec2(0)));
+#else
         ivec2 qCoord = clamp(pixelCoord >> 1, ivec2(0), max(ivec2(pc.u_TargetResolution * 0.5) - ivec2(1), ivec2(0)));
+#endif
         CbrSample dbg;
         dbg.isActive = true;
         dbg.quarter = qCoord;
@@ -834,7 +842,15 @@ void main() {
     } else if (pc.u_DebugView == 7u) {
         // Mode 7: 2x MSAA Sub-Pixel Sample Difference Map
         // Green = Sample 0 != Sample 1 color (2x per-sample shading), Red = depth edge, Dark Blue = identical (1x)
+#ifdef CBR_SINGLE_SAMPLE
+        ivec2 qSize7 = textureSize(u_QuarterColorMSAA, 0);
+        ivec2 qMax7 = max(qSize7 - ivec2(1), ivec2(0));
+        ivec2 qCoord = (qSize7.x > 0 && qSize7.y > 0)
+            ? clamp(ivec2((vec2(pixelCoord) + 0.5) * vec2(qSize7) * pc.u_InvTargetResolution), ivec2(0), qMax7)
+            : clamp(pixelCoord >> 1, ivec2(0), max(ivec2(pc.u_TargetResolution * 0.5) - ivec2(1), ivec2(0)));
+#else
         ivec2 qCoord = clamp(pixelCoord >> 1, ivec2(0), max(ivec2(pc.u_TargetResolution * 0.5) - ivec2(1), ivec2(0)));
+#endif
         CbrSample dbg0; dbg0.isActive = true; dbg0.quarter = qCoord; dbg0.sampleIdx = 0;
         CbrSample dbg1; dbg1.isActive = true; dbg1.quarter = qCoord; dbg1.sampleIdx = 1;
         vec3 s0 = FetchColor(dbg0);

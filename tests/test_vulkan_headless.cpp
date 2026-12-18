@@ -2113,12 +2113,68 @@ int main() {
                         } else {
                             rtm.SwapHistoryBuffers();
                             const uint32_t w16 = rtm.GetCurrentHistoryIndex() & 1u;
-                            pass.DispatchVulkanTonemapPresent(cmd16, 0u, w16, false, true);
+                            if (!pass.DispatchVulkanTonemapPresent(cmd16, 0u, w16, false, true)) {
+                                failed = true;
+                            }
+                        }
+                        void* stg16Buf = nullptr;
+                        void* stg16Mem = nullptr;
+                        VkBufferCreateInfoMin stg16Info{ kVkStructureTypeBufferCreateInfo, nullptr, 0u, kStagingSize, kVkBufferUsageTransferDstBit, 0u, 0u, nullptr };
+                        if (!failed && pfnCreateBuffer(fp16Dev, &stg16Info, nullptr, &stg16Buf) == 0 && stg16Buf) {
+                            VkMemoryRequirementsMin req16{};
+                            pfnGetBufMemReqs(fp16Dev, stg16Buf, &req16);
+                            uint32_t mt16 = UINT32_MAX;
+                            for (uint32_t m = 0u; m < memProps.memoryTypeCount; ++m) {
+                                if ((req16.memoryTypeBits & (1u << m)) && (memProps.memoryTypes[m].propertyFlags & 0x6u) == 0x6u) {
+                                    mt16 = m;
+                                    break;
+                                }
+                            }
+                            if (mt16 != UINT32_MAX) {
+                                VkMemoryAllocateInfoMin ma16{ kVkStructureTypeMemoryAllocateInfo, nullptr, req16.size, mt16 };
+                                if (pfnAllocMem(fp16Dev, &ma16, nullptr, &stg16Mem) == 0 && stg16Mem) {
+                                    pfnBindBufMem(fp16Dev, stg16Buf, stg16Mem, 0u);
+                                    cbr::ReconstructionPass::TransitionImageLayout(
+                                        cmd16, r16.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutTransferSrcOptimal,
+                                        kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
+                                        kVkAccessShaderWriteBit, kVkAccessTransferReadBit, kVkImageAspectColorBit);
+                                    VkBufferImageCopyMin cp16{};
+                                    cp16.imageSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+                                    cp16.imageExtent = { kTargetW, kTargetH, 1u };
+                                    pfnCmdCopyImageToBuffer(cmd16, r16.presentOut.image, kVkImageLayoutTransferSrcOptimal, stg16Buf, 1u, &cp16);
+                                    cbr::ReconstructionPass::TransitionImageLayout(
+                                        cmd16, r16.presentOut.image, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutGeneral,
+                                        kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
+                                        kVkAccessTransferReadBit, kVkAccessShaderWriteBit, kVkImageAspectColorBit);
+                                }
+                            }
                         }
                         pfnEndCmdBuf(cmd16);
                         VkSubmitInfoMin sub16{ kVkStructureTypeSubmitInfo, nullptr, 0, nullptr, nullptr, 1, &cmd16, 0, nullptr };
                         pfnQueueSubmit(queueFp16, 1, &sub16, nullptr);
                         pfnQueueWaitIdle(queueFp16);
+                        if (!failed && stg16Mem) {
+                            void* m16 = nullptr;
+                            if (pfnMapMem(fp16Dev, stg16Mem, 0, kStagingSize, 0, &m16) == 0 && m16) {
+                                const auto* h16 = static_cast<const uint16_t*>(m16);
+                                size_t valid16 = 0u;
+                                for (uint32_t i = 0u; i < kTargetW * kTargetH; ++i) {
+                                    const float r = HalfToFloat(h16[i * 4u + 0u]);
+                                    const float g = HalfToFloat(h16[i * 4u + 1u]);
+                                    const float b = HalfToFloat(h16[i * 4u + 2u]);
+                                    if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+                                        ++valid16;
+                                    }
+                                }
+                                pfnUnmapMem(fp16Dev, stg16Mem);
+                                if (valid16 != static_cast<size_t>(kTargetW) * kTargetH) {
+                                    std::cerr << "[FAIL] FP16 readback had non-finite pixels: " << valid16 << "/" << (kTargetW * kTargetH) << "\n";
+                                    failed = true;
+                                }
+                            }
+                        }
+                        if (stg16Mem) pfnFreeMem(fp16Dev, stg16Mem, nullptr);
+                        if (stg16Buf) pfnDestroyBuffer(fp16Dev, stg16Buf, nullptr);
                         std::cout << "[INFO] Explicit FP16 SPIR-V pipeline & dispatch subtest passed on shaderFloat16 device.\n";
                     } else {
                         failed = true;

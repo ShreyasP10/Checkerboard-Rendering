@@ -1927,7 +1927,9 @@ ResetScenePassConfirmation();
                      float16Enabled ? 1 : 0, float16Supported ? 1 : 0,
                      storageImageExtendedEnabled ? 1 : 0, storageImageExtendedSupported ? 1 : 0,
                      extSampleLocationsFound ? 1 : 0, reqStrat, effStrat);
-        InstallFsr2Hooks();
+        if (InstallFsr2Hooks()) {
+            g_fsr2InstallDone.store(true, std::memory_order_release);
+        }
         if (devCfg.samplingStrategy == SamplingStrategy::StrategyB && !extSampleLocationsFound) {
             CBR_LOG_WARN("SamplingStrategy = StrategyB requested, but VK_EXT_sample_locations is absent on device (extSampleLocations=0). Effective strategy: StrategyA (viewport shift).");
         }
@@ -2151,9 +2153,6 @@ int Hooked_vkCreateImage(void* device, const MinimalVkImageCreateInfo* pCreateIn
 void Hooked_vkDestroyImage(void* device, void* image, const void* pAllocator) {
     if (image) {
         RenderTargetManager::Get().ForgetVulkanImageLayouts(image);
-        if (g_frameVelocity.image == image) {
-            g_frameVelocity = {};
-        }
         if (device == RenderTargetManager::Get().GetVulkanDevice()) {
             ReconstructionPass::Get().InvalidateCachedVulkanImageViews(image);
         }
@@ -2163,6 +2162,9 @@ void Hooked_vkDestroyImage(void* device, void* image, const void* pAllocator) {
         }
         {
             std::lock_guard<std::mutex> lock(g_nativeQuarterMutex);
+            if (g_frameVelocity.image == image) {
+                g_frameVelocity = {};
+            }
             if (g_nativeQuarterFrame.colorImage == image ||
                 g_nativeQuarterFrame.depthImage == image ||
                 g_nativeQuarterFrame.velocityImage == image) {
@@ -2967,9 +2969,17 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
         snap = g_nativeQuarterFrame;
     }
 
+    auto rollbackConsumed = [&]() {
+        std::lock_guard<std::mutex> lock(g_nativeQuarterMutex);
+        if (g_nativeQuarterFrame.frameIndex == snap.frameIndex) {
+            g_nativeQuarterFrame.consumed = false;
+        }
+    };
+
     try {
         const auto colorMeta = LookupImageMetadata(snap.colorImage);
         if (!rtm.CanCopyToQuarterColor(colorMeta)) {
+            rollbackConsumed();
             if (dims.msaaSamples == 2u && colorMeta.samples == 1u) {
                 static std::atomic<bool> s_warnedNative1xWith2xConfig{ false };
                 if (!s_warnedNative1xWith2xConfig.exchange(true)) {
@@ -2981,6 +2991,7 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
 
         const auto& res = rtm.GetVulkanResources();
         if (!res.presentOut.image) {
+            rollbackConsumed();
             return;
         }
 
@@ -2994,6 +3005,7 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
         if (dims.msaaSamples == 2u) {
             const auto depthMeta = LookupImageMetadata(snap.depthImage);
             if (!rtm.CanCopyToQuarterDepth(depthMeta)) {
+                rollbackConsumed();
                 return;
             }
             void* velImg = snap.velocityImage;
@@ -4282,7 +4294,7 @@ void Hooked_vkCmdResolveImage(void* commandBuffer, void* srcImage, uint32_t srcI
                 const auto dims = rtm.GetDimensions();
                 const uint32_t justWrittenIdx = rtm.GetCurrentHistoryIndex() & 1u;
                 void* blitSource = res.historyColor[justWrittenIdx].image ? res.historyColor[justWrittenIdx].image : res.outputColor.image;
-                if (blitSource && dstImage) {
+                if (blitSource && dstImage && dstImageLayout != 0u) {
                     const uint32_t blitSrcLayout = rtm.GetVulkanImageLayout(blitSource);
                     const VulkanImageMetadata dstMeta = LookupImageMetadata(dstImage);
                     const uint32_t dstW = (dstMeta.width > 0) ? dstMeta.width : dims.fullWidth;
@@ -4965,6 +4977,7 @@ void HookManager::UninstallVulkanHooks() {
         ResetDiagnosticsTrackers();
         g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
         ResetScenePassConfirmation();
+        RemoveFsr2Hooks();
         g_fsr2InstallDone.store(false, std::memory_order_release);
         g_fsr2PresentTick.store(0u, std::memory_order_release);
         g_loggedFirstScenePassSuccess.store(false, std::memory_order_relaxed);

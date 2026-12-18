@@ -56,11 +56,13 @@ void LogRageSettingsDiagnostics(const CBRConfig& cfg) {
                       0, KEY_READ, &hKey) == ERROR_SUCCESS) {
         wchar_t rawPath[MAX_PATH]{};
         DWORD type = 0;
-        DWORD size = sizeof(rawPath);
+        DWORD size = sizeof(rawPath) - sizeof(wchar_t);
         if (RegQueryValueExW(hKey, L"Personal", nullptr, &type, reinterpret_cast<LPBYTE>(rawPath), &size) == ERROR_SUCCESS &&
             (type == REG_SZ || type == REG_EXPAND_SZ)) {
+            rawPath[MAX_PATH - 1] = L'\0';
             wchar_t expanded[MAX_PATH]{};
-            if (ExpandEnvironmentStringsW(rawPath, expanded, MAX_PATH) > 0) {
+            const DWORD expLen = ExpandEnvironmentStringsW(rawPath, expanded, MAX_PATH);
+            if (expLen > 0 && expLen <= MAX_PATH) {
                 checkCandidate(std::filesystem::path(expanded));
             } else {
                 checkCandidate(std::filesystem::path(rawPath));
