@@ -376,12 +376,20 @@ void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int 
                         if (SUCCEEDED(CallVmt<PFN_GetDevice>(commandQueue, D3D12Vmt::CommandQueue::GetDevice, &kIID_ID3D12Device, &liveDev)) && liveDev) {
                             void* prevDev = g_liveD3D12Device.load(std::memory_order_acquire);
                             if (prevDev != liveDev || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
-                                g_liveD3D12Device.store(liveDev, std::memory_order_release);
+                                if (prevDev != liveDev) {
+                                    g_liveD3D12Device.store(liveDev, std::memory_order_release);
+                                    if (prevDev) {
+                                        ReleaseCom(prevDev);
+                                    }
+                                } else {
+                                    ReleaseCom(liveDev);
+                                }
                                 if (RenderTargetManager::Get().CreateDX12Resources(liveDev)) {
                                     ReconstructionPass::Get().InitializeDX12(liveDev);
                                 }
+                            } else {
+                                ReleaseCom(liveDev);
                             }
-                            ReleaseCom(liveDev);
                         }
                     }
                 }
@@ -732,14 +740,14 @@ bool HookManager::InstallDX12Hooks() {
         installVmtHook(swapChainVmt[D3D12Vmt::SwapChain::ResizeBuffers],           reinterpret_cast<LPVOID>(&Hooked_D3D12ResizeBuffers), reinterpret_cast<LPVOID*>(&g_Original_D3D12ResizeBuffers), "IDXGISwapChain::ResizeBuffers[13]");
     }
 
-    if (cmdQueue) {
+    if (hooked && cmdQueue) {
         void** queueVmt = *reinterpret_cast<void***>(cmdQueue);
         if (queueVmt) {
             installVmtHook(queueVmt[D3D12Vmt::CommandQueue::ExecuteCommandLists], reinterpret_cast<LPVOID>(&Hooked_D3D12ExecuteCommandLists), reinterpret_cast<LPVOID*>(&g_Original_D3D12ExecuteCommandLists), "ID3D12CommandQueue::ExecuteCommandLists[10]");
         }
     }
 
-    if (cmdList) {
+    if (hooked && cmdList) {
         void** listVmt = *reinterpret_cast<void***>(cmdList);
         if (listVmt) {
             installVmtHook(listVmt[D3D12Vmt::CommandList::Reset],                         reinterpret_cast<LPVOID>(&Hooked_D3D12CommandListReset),         reinterpret_cast<LPVOID*>(&g_Original_D3D12CommandListReset),         "ID3D12GraphicsCommandList::Reset[10]");
@@ -807,21 +815,10 @@ void HookManager::UninstallDX12Hooks() {
         }
         g_HookedDX12Targets.clear();
         m_dx12Hooked.store(false);
-        g_liveD3D12Device.store(nullptr, std::memory_order_release);
-        g_Original_D3D12Present = nullptr;
-        g_Original_D3D12Present1 = nullptr;
-        g_Original_D3D12ResizeBuffers = nullptr;
-        g_Original_D3D12ExecuteCommandLists = nullptr;
-        g_Original_D3D12RSSetViewports = nullptr;
-        g_Original_D3D12RSSetScissorRects = nullptr;
-        g_Original_D3D12OMSetRenderTargets = nullptr;
-        g_Original_D3D12DrawInstanced = nullptr;
-        g_Original_D3D12DrawIndexedInstanced = nullptr;
-        g_Original_D3D12SetPipelineState = nullptr;
-        g_Original_D3D12SetDescriptorHeaps = nullptr;
-        g_Original_D3D12SetComputeRootSignature = nullptr;
-        g_Original_D3D12SetGraphicsRootSignature = nullptr;
-        g_Original_D3D12CommandListReset = nullptr;
+        void* prevDev = g_liveD3D12Device.exchange(nullptr, std::memory_order_acq_rel);
+        if (prevDev) {
+            ReleaseCom(prevDev);
+        }
     }
 }
 

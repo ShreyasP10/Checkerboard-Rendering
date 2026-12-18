@@ -28,7 +28,7 @@ namespace cbr {
 
 namespace {
 
-LPTOP_LEVEL_EXCEPTION_FILTER g_previousFilter = nullptr;
+std::atomic<LPTOP_LEVEL_EXCEPTION_FILTER> g_previousFilter{ nullptr };
 std::filesystem::path        g_crashLogDirectory;
 HANDLE                       g_hCrashLogFile = INVALID_HANDLE_VALUE;
 HANDLE                       g_hMainLogFile  = INVALID_HANDLE_VALUE;
@@ -46,7 +46,7 @@ typedef BOOL(WINAPI* PFN_MiniDumpWriteDump)(
 );
 
 HMODULE                      g_hDbgHelp = nullptr;
-PFN_MiniDumpWriteDump        g_pfnMiniDumpWriteDump = nullptr;
+std::atomic<PFN_MiniDumpWriteDump>        g_pfnMiniDumpWriteDump{ nullptr };
 
 struct CachedModuleEntry {
     uintptr_t base{ 0 };
@@ -144,7 +144,7 @@ void FormatModuleAndOffset(void* address, char* outBuf, size_t outSize) {
 void WriteMinidump(EXCEPTION_POINTERS* pEx, const wchar_t* dumpPath) {
     // Use preloaded MiniDumpWriteDump pointer cached during CrashHandler::Install()
     // so the unhandled exception filter never acquires the PEB loader lock (Section 4.2).
-    PFN_MiniDumpWriteDump pfnDump = g_pfnMiniDumpWriteDump;
+    PFN_MiniDumpWriteDump pfnDump = g_pfnMiniDumpWriteDump.load(std::memory_order_acquire);
     if (!pfnDump) return;
 
     {
@@ -213,7 +213,8 @@ void AppendToReport(char* buf, size_t bufSize, size_t& offset, const char* forma
 
 LONG WINAPI CBRUnhandledExceptionFilter(EXCEPTION_POINTERS* pEx) {
     if (!pEx || !pEx->ExceptionRecord) {
-        return (g_previousFilter) ? g_previousFilter(pEx) : EXCEPTION_CONTINUE_SEARCH;
+        LPTOP_LEVEL_EXCEPTION_FILTER prevFilter = g_previousFilter.load(std::memory_order_acquire);
+        return prevFilter ? prevFilter(pEx) : EXCEPTION_CONTINUE_SEARCH;
     }
 
 #if defined(_MSC_VER)
@@ -331,8 +332,9 @@ LONG WINAPI CBRUnhandledExceptionFilter(EXCEPTION_POINTERS* pEx) {
     }
 #endif
 
-    if (g_previousFilter) {
-        return g_previousFilter(pEx);
+    LPTOP_LEVEL_EXCEPTION_FILTER prevFilter = g_previousFilter.load(std::memory_order_acquire);
+    if (prevFilter) {
+        return prevFilter(pEx);
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -391,14 +393,14 @@ void CrashHandler::Install(const std::filesystem::path& logDirectory) {
     if (!g_hDbgHelp) {
         g_hDbgHelp = LoadLibraryExA("dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
-    if (g_hDbgHelp && !g_pfnMiniDumpWriteDump) {
-        g_pfnMiniDumpWriteDump = reinterpret_cast<PFN_MiniDumpWriteDump>(
-            reinterpret_cast<void*>(GetProcAddress(g_hDbgHelp, "MiniDumpWriteDump")));
+    if (g_hDbgHelp && !g_pfnMiniDumpWriteDump.load(std::memory_order_acquire)) {
+        g_pfnMiniDumpWriteDump.store(reinterpret_cast<PFN_MiniDumpWriteDump>(
+            reinterpret_cast<void*>(GetProcAddress(g_hDbgHelp, "MiniDumpWriteDump"))), std::memory_order_release);
     }
 
     PopulateModuleCacheSafe();
 
-    g_previousFilter = SetUnhandledExceptionFilter(CBRUnhandledExceptionFilter);
+    g_previousFilter.store(SetUnhandledExceptionFilter(CBRUnhandledExceptionFilter), std::memory_order_release);
     CBR_LOG_INFO("CrashHandler installed. Unhandled exceptions & crash telemetry will be logged to cbr_crash.log.");
 }
 
@@ -408,13 +410,12 @@ void CrashHandler::RefreshModuleCache() {
 
 void CrashHandler::Uninstall() {
     if (!m_installed.exchange(false, std::memory_order_acq_rel)) return;
-    SetUnhandledExceptionFilter(g_previousFilter);
-    g_previousFilter = nullptr;
+    SetUnhandledExceptionFilter(g_previousFilter.exchange(nullptr, std::memory_order_acq_rel));
 
     g_moduleCacheCount[0].store(0, std::memory_order_release);
     g_moduleCacheCount[1].store(0, std::memory_order_release);
 
-    g_pfnMiniDumpWriteDump = nullptr;
+    g_pfnMiniDumpWriteDump.store(nullptr, std::memory_order_release);
     if (g_hDbgHelp) {
         FreeLibrary(g_hDbgHelp);
         g_hDbgHelp = nullptr;

@@ -1,5 +1,9 @@
 # Checkerboard Rendering
 
+> [!IMPORTANT]
+> **RDR2 CBR Mod Implementation Errata (Vulkan / D3D12 Strategy A Sign & Mixed Precision):**  
+> This foundational reference document preserves the original upstream write-up (where Section *Viewport* illustrates `cb_viewport.x += 0.5f * cb_frame_index` and an early 2020 FP16 experiment). In `rdr2-cbr.asi` (since commit `dd6206b`), Vulkan/D3D12 viewport math $x_{\text{fb}} = 0.5\,u_{\text{target}} + \text{vp.x}$ requires subtracting `0.5 * shiftDir` (`GetQuarterViewportShiftX = -0.5f * shiftDir`) on odd frames so the fixed 2× MSAA sample moves $+1$ target pixel right, and `#ifdef CBR_USE_FP16` (`--target-env vulkan1.1`) accelerates color/RCAS paths while keeping depth/UV/moment math in FP32. See [`docs/SHADER_PIPELINE_AND_MATH.md`](docs/SHADER_PIPELINE_AND_MATH.md).
+
 ## Background
 
 ### Forerunners
@@ -533,7 +537,7 @@ cb_viewport.y = height; // y-inverted
 // Set width, height, min/max depth
 
 uint32_t cb_frame_index = GetFrameIndex() % 2;
-cb_viewport.x += 0.5f * cb_frame_index;
+cb_viewport.x += -0.5f * cb_frame_index; // rdr2-cbr Strategy A: vp.x -= 0.5*dir shifts MSAA sample +dir target px
 
 VkCommandBuffer cmd_buf = GetCommandBuffer();
 vkCmdSetViewport(cmd_buf, 0, 1, &cb_viewport);

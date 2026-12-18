@@ -29,7 +29,8 @@ layout(set = 0, binding = 1) uniform sampler2D u_QuarterDepthMSAA;
 layout(set = 0, binding = 2) uniform sampler2D u_HistoryColor; // Stage 1 reconstructed 1080p/4K HDR
 layout(set = 0, binding = 3) uniform sampler2D u_HistoryDepth;
 layout(set = 0, binding = 4) uniform sampler2D u_Velocity;     // Quarter-res graded SDR swapchain guide
-layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D u_OutputImage;
+// presentOut is tonemapped LDR in [0,1], stored RGBA8 (half the traffic of RGBA16F)
+layout(set = 0, binding = 5, rgba8) writeonly uniform image2D u_OutputImage;
 layout(set = 0, binding = 6, r32f)    writeonly uniform image2D u_OutputDepth;
 
 layout(std140, set = 0, binding = 7) uniform CBRCameraData {

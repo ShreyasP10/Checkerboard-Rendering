@@ -679,24 +679,24 @@ static void TestRenderTargets() {
     hdr122.samples = 1u;
     hdr122.format = 122u; // VK_FORMAT_B10G11R11_UFLOAT_PACK32
     CHECK(r.ShouldBlitReconstructionToSceneColor(reinterpret_cast<void*>(0x1234), false, 3840u, 2160u, hdr122));
-    // 4K 2x MSAA: qColor(33,177,600) + qDepth(16,588,800) + histColor(132,710,400) + histDepth(66,355,200)
-    //           + swapchainGuide(16,588,800) + presentOut(66,355,200) + velocity2x(16,588,800) = 348,364,800 bytes (332.23 MiB)
-    CHECK(r.GetTotalAllocatedVramBytes() == 348364800u);
+    // 4K 2x MSAA: qColor(33,177,600) + qDepth(16,588,800) + histColorB10G11R11(66,355,200) + histDepth(66,355,200)
+    //           + swapchainGuide(16,588,800) + presentOutRGBA8(33,177,600) + velocity2x(16,588,800) = 248,832,000 bytes (237.30 MiB)
+    CHECK(r.GetTotalAllocatedVramBytes() == 248832000u);
     const double mib = static_cast<double>(r.GetTotalAllocatedVramBytes()) / (1024.0 * 1024.0);
-    CHECK(std::fabs(mib - 332.23) < 0.01);
+    CHECK(std::fabs(mib - 237.30) < 0.01);
 
-    // 1080p 2x MSAA (the AMD Vega 7 profile): 87,091,200 bytes = 83.06 MiB
+    // 1080p 2x MSAA (the AMD Vega 7 profile): 62,208,000 bytes = 59.33 MiB
     r.Initialize(1920, 1080);
-    CHECK(r.GetTotalAllocatedVramBytes() == 87091200u);
+    CHECK(r.GetTotalAllocatedVramBytes() == 62208000u);
 
     // Single-sample 1x ASO mode (includes SwapchainGuide + PresentOut + 1x velocity):
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 1; });
     r.Initialize(3840, 2160);
-    CHECK(r.GetTotalAllocatedVramBytes() == 315187200u);
+    CHECK(r.GetTotalAllocatedVramBytes() == 215654400u);
 
     // 720p 1x ASO mode:
     r.Initialize(1280, 720);
-    CHECK(r.GetTotalAllocatedVramBytes() == 35020800u);
+    CHECK(r.GetTotalAllocatedVramBytes() == 23961600u);
 
     // Reset back to 2x MSAA for subsequent tests
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg.msaaSamples = 2; });

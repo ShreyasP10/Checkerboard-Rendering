@@ -50,6 +50,12 @@ bool DetectAVX2() {
     return __builtin_cpu_supports("avx2");
     #else
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+    const bool osAvx = (ecx & (1u << 27)) != 0 && (ecx & (1u << 28)) != 0; // OSXSAVE, AVX
+    if (!osAvx) return false;
+    unsigned int xcr0Lo = 0, xcr0Hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xcr0Lo), "=d"(xcr0Hi) : "c"(0));
+    if ((xcr0Lo & 0x6u) != 0x6u) return false;
     if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
         return (ebx & (1u << 5)) != 0;
     }
@@ -191,7 +197,7 @@ const uint8_t* PatternScanner::FindPattern(const uint8_t* base, size_t size, con
     }
 
     const size_t maskLen = std::strlen(mask);
-    if (size < maskLen) {
+    if (maskLen == 0 || size < maskLen) {
         return nullptr;
     }
 
@@ -447,10 +453,18 @@ bool PatternScanner::InitializeCameraScanner() {
                 // In game, g_cameraManager points to camera struct containing projection matrix at offset 0x30 / 0x40
                 // Store base address for projection matrix access
                 MEMORY_BASIC_INFORMATION mbi{};
-                if (VirtualQuery(managerPtr, &mbi, sizeof(mbi)) && (mbi.State == MEM_COMMIT)) {
+                const uintptr_t managerAddr = reinterpret_cast<uintptr_t>(managerPtr);
+                if (VirtualQuery(managerPtr, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                    (mbi.State == MEM_COMMIT) &&
+                    !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+                    (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0 &&
+                    (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) >= managerAddr &&
+                    ((reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) - managerAddr) >= sizeof(void*)) {
                     void* targetManager = nullptr;
                     std::memcpy(&targetManager, managerPtr, sizeof(void*));
-                    if (targetManager && VirtualQuery(targetManager, &mbi, sizeof(mbi)) && (mbi.State == MEM_COMMIT) &&
+                    if (targetManager && VirtualQuery(targetManager, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                        (mbi.State == MEM_COMMIT) &&
+                        !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
                         (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))) {
                         const uintptr_t targetAddr = reinterpret_cast<uintptr_t>(targetManager);
                         const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
@@ -491,6 +505,7 @@ float* PatternScanner::GetCameraProjectionMatrix() {
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(mat, &mbi, sizeof(mbi)) != sizeof(mbi) ||
         mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 ||
         (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) == 0) {
         return nullptr;
     }

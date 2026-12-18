@@ -89,6 +89,8 @@ static_assert((!std::is_same_v<std::decay_t<Args>, std::string> && ...),
               "Pass std::string arguments as .c_str() to CBR_LOG_* macros");
 static_assert(sizeof(ReconstructionPushConstants) == 80,
               "Push constant layout drifted from shaders");
+static_assert(sizeof(CBRCameraUniforms) == 160,
+              "CBRCameraUniforms layout drifted from shader UBO/cbuffer");
 ```
 
 1. **Compile-Time Invariants (`static_assert`):** Catch bugs before the binary is even linked by asserting struct sizes (`sizeof`), constant buffer 16-byte alignment (`sizeof % 16 == 0`), struct member byte offsets (`offsetof`), and template parameter types.
@@ -121,9 +123,9 @@ To make software easy to verify and safe for multiple engineers to collaborate o
 * **Tier 2 — Link-Time Dependency Injection / Fakes (`tests/test_engine.cpp`):**
   By keeping `hooks_vulkan.cpp` and `hooks_dx12.cpp` in separate translation units from `hooks.cpp` and `cbr_engine.cpp`, `cbr_engine_tests` can supply fake `InstallVulkanHooks()` / `InstallDX12Hooks()` implementations at link time to test hook retry loops, frame parity, and swapchain recreation deterministically.
 * **Tier 3 — Cross-Language Single-Source Verification (`tests/check_shader_mapping.py`):**
-  When an algorithm must exist in both C++ (`checkerboard_mapping.h`) and GPU shaders (`cbr_reconstruct.comp`, `cbr_reconstruct.hlsl`), run an automated Python equivalence test in CI that proves all implementations produce identical outputs across tens of thousands of coordinate combinations.
+  When an algorithm must exist in both C++ (`checkerboard_mapping.h`) and GPU shaders (`cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_guided_present.comp`, `cbr_resolve_simple.comp`, `cbr_reconstruct.hlsl`), run automated Python equivalence & arithmetic proofs (`check_shader_mapping.py`, `scripts/audit_verify.py`) in CI across 55,296 coordinate combinations and viewport-transform invariants.
 * **Tier 4 — Headless GPU Pipeline Execution (`tests/test_vulkan_headless.cpp`):**
-  Execute the actual compiled SPIR-V compute shaders (`cbr_reconstruct.spv`) against a software Vulkan ICD (such as Mesa Lavapipe in Linux CI) to catch descriptor binding mismatches, barrier errors, and shader bugs automatically on every pull request.
+  Execute the compiled SPIR-V compute shaders (`cbr_reconstruct[_1x][_fp16].spv` and `cbr_guided_present[_fp16].spv`) against a software Vulkan ICD (Mesa Lavapipe in Linux CI) with **`VK_LAYER_KHRONOS_validation`** enforcing zero validation errors across 2× MSAA, 1× EASU, Zero-Copy direct views, skybox disocclusion, `+Inf`/`NaN` guards, and explicit FP16 execution.
 
 ---
 

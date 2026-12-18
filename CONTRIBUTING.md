@@ -23,8 +23,9 @@ Thank you for your interest in contributing to the **RDR2 Checkerboard Rendering
 
 ## 📋 Code Guidelines & Style
 
-- **Language Standard:** C++20.
-- **Shaders:** GLSL 4.50 / `#version 450` (Vulkan SPIR-V) and HLSL (Shader Model 6.0).
+- **Language Standard:** C++20 (`-std=c++20`, warnings clean under MinGW `-Wall -Wextra -Wpedantic -Wshadow -Werror`).
+- **Shaders:** GLSL 4.50 / `#version 450` (`#ifdef CBR_USE_FP16` targeting `--target-env vulkan1.1` when enabled) and HLSL (Shader Model 6.0).
+- **Testing & CI Standards:** All PRs must satisfy [`docs/TESTING_AND_CI_GUIDE.md`](docs/TESTING_AND_CI_GUIDE.md) (`cbr_tests`, `cbr_engine_tests`, `cbr_vulkan_headless` on Lavapipe + `VK_LAYER_KHRONOS_validation`, `check_shader_mapping.py`, `audit_verify.py`, MinGW syntax check, and Windows SDK `dxc.exe` SM 6.0 compiles) and the 7-point checklist in [`docs/ENGINEERING_STANDARDS.md`](docs/ENGINEERING_STANDARDS.md).
 - **Naming Conventions:**
   - Classes and Structs: `PascalCase` (e.g., `RenderTargetManager`)
   - Functions and Methods: `PascalCase` or `camelCase` (consistent within modules)

@@ -117,7 +117,7 @@ By installing the **CBR Mod**, the primary scene viewport is scaled down by $50\
 
 ### 4.1 Side-by-Side Benchmark Matrix (*Historical Pre-Live `1×` Estimates*)
 
-*Historical theoretical comparison against native rendering on ASUS VivoBook 16X M1603QA (Ryzen 5 5600H, Vega 7, 16 GB DDR4-3200, Vulkan API, High textures, Low/Off post effects). For observed live `v1491` `2× MSAA` Vega 7 telemetry (where `c56621a` showed ~14–16 FPS / 6.26–10.01 ms Stage 1 prior to `705c8e1`'s Stage 2 shader split, `kEnableICtCp` specialization dead-stripping, and `ScopeSampleRateShading`), see `cbr.log` & `docs/AMD_VEGA_OPTIMIZATION.md`.*
+*Note:* Native-Quarter composite also allocates `swapchainGuide` + `presentOut` and `1×` velocity (`73.17 MiB / 76.72 MB` tracked total in `1×` mode), while Zero-Copy Stage-1 binding (`a231f34`) skips copying into `quarterColor`/`quarterDepth` when game targets advertise `SAMPLED_BIT`. Live `e9b54bc` Vega 7 testing recorded **17.2–22.5 FPS** (`S1 = 3.70–6.13 ms`, `S2 = 2.38–2.61 ms`, `samplersBiased = 16/49`, `pso2x = 408(shaded=395,excl=13,staticVp=0)`), confirming that shared ~51.2 GB/s DDR4 caps 2× MSAA deferred CBR near native 1080p speed unless `1×` EASU (`cbr_reconstruct_1x[_fp16].spv`) or native FSR 2 is selected; live testing of `438657a` (`zeroCopy=1`, `fp16=1`, `-0.5f * shiftDir` clarity fix) is the current live test step. See [`docs/AMD_VEGA_OPTIMIZATION.md`](docs/AMD_VEGA_OPTIMIZATION.md).
 
 ```
 +------------------------------------+----------------+----------------+----------------+----------------+
@@ -258,9 +258,12 @@ SamplingStrategy = StrategyA
 ScopeSampleRateShading = true
 ShiftOnlyGeometryPasses = true
 
+VelocityScaleX = 1.0         ; Live motion vector X multiplier (-1.0 to invert without rebuild)
+VelocityScaleY = 1.0         ; Live motion vector Y multiplier (-1.0 to invert without rebuild)
+
 [Debug]
 ShowOverlay = false
-DebugView = 0                    ; Cycle 0..6 live via F9 (F11/Insert toggles Telemetry OSD)
+DebugView = 0                    ; Cycle 0..7 live via F9 (6 = RawStage1Hdr, 7 = SampleDiff; F11/Insert toggles OSD)
 LogToFile = true
 LogLevel = Info
 ```
@@ -282,7 +285,9 @@ ColorSpace = YCoCg
 HistoryWeight = 0.90
 EnableSpatialFallback = true
 EnableMotionDilation = true      ; Reuses Step-1 cardinalLinear depths on reconstructed pixels
-SharpeningStrength = 0.0         ; Stage 2 18x18 RCAS when > 0.0
+SharpeningStrength = 0.20        ; Stage 2 18x18 RCAS (0.0 for fastest single-barrier composite)
+VelocityScaleX = 1.0
+VelocityScaleY = 1.0
 
 [Jitter]
 JitterPattern = Checkerboard
@@ -333,9 +338,9 @@ In the AMD Software: Adrenalin Edition control panel, configure the following se
 2. **Base Game Experience:**  
    Running vanilla RDR2 at native 1080p yields an unplayable **14–20 FPS**. Dropping to native 720p achieves an average of **~30 FPS** in wilderness areas, but suffers severe frame drops down to **16–22 FPS** in Valentine and Saint Denis, with noticeable blurriness.
 
-3. **CBR Mod Architecture & VRAM Summary:**
-   * With **`MsaaSamples = 2` (Native-Quarter Sony CBR):** Core CBR targets use **59.33 MiB (`62.21 MB`)** at `1080p` (`237.30 MiB / 248.83 MB` at `4K`) plus Stage 2 `swapchainGuide`/`presentOut` when compositing, with standalone `cbr_guided_present.comp` (`18×18` RCAS), `kEnableICtCp` specialization dead-stripping, `ScopeSampleRateShading`, and `ShiftOnlyGeometryPasses`.
-   * With **`MsaaSamples = 1` (Single-Sample Spatial Mode):** Tracked footprint is **32.52 MiB (`34.10 MB`)** at `720p` and **73.17 MiB (`76.72 MB`)** at `1080p` (including `M-NEW-10` `swapchainGuide`/`presentOut`). Live `v1491` benchmarks with `705c8e1` optimizations can be recorded via **`F11`** (Stage 1 + Stage 2 GPU durations) and **`F9`** (`DebugView 0..6`).
+3. **CBR Mod Architecture & VRAM Summary (`438657a`):**
+   * With **`MsaaSamples = 2` (Native-Quarter Sony CBR):** Core CBR targets use **59.33 MiB (`62.21 MB`)** at `1080p` (`237.30 MiB / 248.83 MB` at `4K`) plus Stage 2 `swapchainGuide`/`presentOut` when compositing, with standalone `cbr_guided_present[_fp16].comp` (single-barrier Mode-0 fast path & `18×18` RCAS), explicit `#ifdef CBR_USE_FP16`, Zero-Copy Stage-1 `VkImageView` binding (`zeroCopy=1`), `kEnableICtCp` specialization dead-stripping, `ScopeSampleRateShading`, and `ShiftOnlyGeometryPasses`. Note that on `~51.2 GB/s` DDR4 UMA, native 2× MSAA traffic limits FPS gains compared to high-bandwidth discrete cards.
+   * With **`MsaaSamples = 1` (Single-Sample Spatial Mode):** Tracked footprint is **32.52 MiB (`34.10 MB`)** at `720p` and **73.17 MiB (`76.72 MB`)** at `1080p` (`cbr_reconstruct_1x[_fp16].spv` + Stage 2 EASU/RCAS). Live benchmarks can be recorded via **`F11`** (Stage 1 `S1` + Stage 2 `S2` GPU durations) and **`F9`** (`DebugView 0..7`).
 
 ---
 

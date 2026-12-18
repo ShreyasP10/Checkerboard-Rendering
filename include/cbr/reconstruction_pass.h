@@ -259,6 +259,8 @@ private:
     void* m_pipeline{ nullptr };
     void* m_pipeline1x{ nullptr };
     bool  m_ownsPipeline1x{ false };
+    void* m_temporal1xPipeline{ nullptr };
+    bool  m_ownsTemporal1xPipeline{ false };
     void* m_presentPipeline{ nullptr };
     bool  m_ownsPresentPipeline{ false };
     void* m_pipelineLayout{ nullptr };

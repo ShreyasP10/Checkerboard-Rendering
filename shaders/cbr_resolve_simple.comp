@@ -67,5 +67,8 @@ void main() {
         finalColor = sum * 0.25;
     }
 
+    if (any(isnan(finalColor)) || any(isinf(finalColor))) {
+        finalColor = vec3(0.0);
+    }
     imageStore(u_OutputImage, pixelCoord, vec4(finalColor, 1.0));
 }
