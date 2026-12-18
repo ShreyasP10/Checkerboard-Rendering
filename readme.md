@@ -30,9 +30,9 @@ A community-driven native ASI graphics modification implementing **Checkerboard 
   <a href="#contributing">Contributing</a>
 </p>
 
-> **🚀 Project Status: Active Graphics Interception & 2-Stage Pipeline Execution Phase**  
-> The mod implements active **MinHook** detours across the **Vulkan** pipeline (`vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkAcquireNextImageKHR`, `vkAcquireNextImage2KHR`, `vkCreateFramebuffer`, `vkCreateImageView`, `vkCreateRenderPass`/`2`, `vkEnumeratePhysicalDevices`, `vkCreateSampler`, `vkCreateGraphicsPipelines`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdResolveImage`, `vkCmdSetSampleLocationsEXT`), executing Stage 1 temporal 2× MSAA checkerboard reconstruction (`cbr_reconstruct.spv` with `kEnableICtCp` SPIR-V specialization dead-stripping and optional `cbr_reconstruct_1x.spv` single-sample fallback) followed by standalone Stage 2 Guided Present (`cbr_guided_present.spv`) using bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma transfer and seam-free `18×18` shared-memory RCAS onto the swapchain. It also includes MSAA velocity resolution (`R16G16_SFLOAT` -> `1x`), pipeline-scoped 2× sample-rate shading (`ScopeSampleRateShading`), geometry-scoped Strategy A viewport shifting (`ShiftOnlyGeometryPasses`), selective `-1.0` `MipLodBias`, dual-stage GPU `VkQueryPool` timing telemetry, two-tier anti-cheat safety, loader-lock-safe preloaded `dbghelp.dll` minidumps, `F11` / `Insert` telemetry OSD, and `F9` live `DebugView` (`0..6`) cycling.  
-> *Note on backend status:* Vulkan (`PreferredApi = Vulkan`) is the primary active backend, verified across 3-frame + Stage-2 Lavapipe CI tests; DirectX 12 (`hooks_dx12.cpp`, `render_target_manager.cpp`, `reconstruction_pass.cpp`) implements official MSVC VMT detours, committed resources, descriptor heaps, root signature, compute PSO, and barrier submission, held in a true fail-open pass-through state (`kDx12AttachmentCaptureReady = false`) pending live in-engine RenderDoc capture of RDR2's DX12 attachments. Pre-built binaries are available on [GitHub Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) and CI artifacts (`rdr2-cbr-release.zip`).
+> **🚀 Project Status (`c94922e`): Active Vulkan Zero-Copy, Mixed-FP16, Pre-Tonemap FSR2 & Two-Stage CBR Pipeline**
+> The mod implements active **MinHook** detours across the **Vulkan** pipeline (`vkCreateDevice`/`vkDestroyDevice`, `vkQueuePresentKHR`, `vkCreateSwapchainKHR`/`vkDestroySwapchainKHR`, `vkAcquireNextImageKHR`/`2KHR`, `vkCreateImage`/`vkDestroyImage`, `vkCreateImageView`/`vkDestroyImageView`, `vkCreateFramebuffer`, `vkCreateRenderPass`/`2`, `vkEnumeratePhysicalDevices`, `vkCreateSampler`, `vkCreateGraphicsPipelines`, `vkBeginCommandBuffer`, `vkCmdExecuteCommands`, `vkCmdSetViewport`/`WithCount`, `vkCmdSetScissor`/`WithCount`, `vkCmdBeginRenderPass`/`2`/`BeginRendering`, `vkCmdEndRenderPass`/`2`/`EndRendering`, `vkCmdResolveImage`, `vkCmdSetSampleLocationsEXT`) plus an optional **Pre-Tonemap FSR 2 1× Temporal** interception path (`ffxFsr2ContextDispatch` in `hooks_fsr2.cpp`). Stage 1 executes temporal 2× MSAA checkerboard reconstruction (`cbr_reconstruct[_fp16].spv` with Zero-Copy direct `VkImageView` binding for color, depth, and `sampler2DMS u_Velocity`, `-0.5f * shiftDir` Strategy A alignment, shifted `velCoord`, Reversed-Z skybox disocclusion, and FP32 RCAS accumulation; plus `cbr_reconstruct_1x[_fp16].spv` single-sample fallback) followed by standalone Stage 2 Guided Present (`cbr_guided_present[_fp16].spv`) using HDR-to-SDR luminance ratio, bounded `chromaDelta` + `addContrast`, and seam-free `18×18` packed-FP16 RCAS onto the swapchain. It also includes `VelocityScaleX`/`Y`, pipeline-scoped 2× sample-rate shading (`ScopeSampleRateShading`), geometry-scoped Strategy A viewport shifting (`ShiftOnlyGeometryPasses`), selective `-1.0` `MipLodBias`, dual-stage GPU `VkQueryPool` timing (`S1` + `S2`), two-tier anti-cheat safety, loader-lock-safe `CrashHandler::Install()`, `F11`/`Insert` telemetry OSD, and `F9` live `DebugView` (`0..7`) cycling.
+> *Note on backend & test status:* Vulkan (`PreferredApi = Vulkan`) is the active backend, verified across `5/5` CTest suites including `cbr_vulkan_headless` on Mesa Lavapipe with **`VK_LAYER_KHRONOS_validation`** (`0` VUID errors, including FP16 readback), full SPIR-V shader validation (`cbr_reconstruct`, `cbr_reconstruct_quad`, `cbr_resolve_simple`, `cbr_guided_present` + FP16 variants), MinGW C++20 strict `-Werror` checks, and Windows SDK `dxc.exe` SM 6.0 DXIL compiles ([CI Run #50349046708](https://github.com/ShreyasP10/Checkerboard-Rendering/actions/runs/50349046708)). DirectX 12 (`hooks_dx12.cpp`, `render_target_manager.cpp`, `reconstruction_pass.cpp`) implements official MSVC VMT detours and compute PSO plumbing held in zero-VRAM fail-open pass-through (`kDx12AttachmentCaptureReady = false`) pending DX12 attachment capture. Pre-built binaries are published via [GitHub Actions](https://github.com/ShreyasP10/Checkerboard-Rendering/actions/workflows/build.yml) and [GitHub Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases).
 
 ---
 
@@ -131,29 +131,27 @@ Reconstruct: Current Active Pixels  <─── Unpack exact MSAA Sample 0 / Samp
 Output:      Full 3840×2160 Frame   ───> Blitted back to Game Scene HDR Attachment pre-UI
 ```
 
-1. **Target Interception & Dynamic Redirection:** Intercepts `vkCreateRenderPass`/`2`, `vkCreateFramebuffer`, `vkCreateImageView`, `vkAcquireNextImageKHR`/`2KHR`, `vkCreateGraphicsPipelines`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdBeginRenderPass`, and `vkCmdEndRenderPass` (gated by candidate geometry inspection and `!CBREngine::Get().HasDispatchedThisFrame()`) across both full-res viewport-downscale passes and RDR2's native quarter-res (`Resolution Scale = 1/2`) 2× MSAA geometry passes. With `ScopeSampleRateShading = true` and `ShiftOnlyGeometryPasses = true`, forced 2× per-sample shading (`minSampleShading = 1.0f`) and Strategy A `+0.5 px` viewport jitter apply to 2× MSAA geometry/MRT/alpha-to-coverage passes rather than single-target fullscreen deferred quads (`maxDrawsSeen <= 2`).
+1. **Target Interception & Secondary Command Buffer Scoping:** Intercepts `vkCreateRenderPass`/`2`, `vkCreateFramebuffer`, `vkCreateImage`/`DestroyImage`, `vkCreateImageView`/`DestroyImageView`, `vkAcquireNextImageKHR`/`2KHR`, `vkCreateGraphicsPipelines`, `vkBeginCommandBuffer`, `vkCmdExecuteCommands`, `vkCmdSetViewport`/`Scissor`, `vkCmdBeginRenderPass`/`2`/`BeginRendering`, and `vkCmdEndRenderPass`/`2`/`EndRendering` (gated by candidate geometry inspection and `!CBREngine::Get().HasDispatchedThisFrame()`) across both primary/secondary CBs and full-res or native quarter-res (`Resolution Scale = 1/2`) 2× MSAA geometry passes. With `ScopeSampleRateShading = true` and `ShiftOnlyGeometryPasses = true`, forced 2× per-sample shading (`minSampleShading = 1.0f`) and Strategy A viewport jitter apply to geometry/MRT/A2C/HDR-2× passes rather than single-target fullscreen deferred quads (`maxDrawsSeen <= 2`).
 2. **Mutual-Exclusive Subpixel Sampling (`StrategyA` vs. `StrategyB`):**
-   - **`StrategyA` (Viewport Shift / Projection Jitter):** Shifts the viewport / camera projection horizontally by a complementary subpixel offset on odd frames, scanned dynamically across readable committed regions of `RDR2.exe` via the AVX2 SIMD AOB scanner (`pattern_scanner.cpp`) with non-accumulating tracked-base / previous-offset jitter handling.
-   - **`StrategyB` (`VK_EXT_sample_locations`):** Alternates hardware 2× MSAA programmable sample coordinates (`(0.75, 0.75)/(0.25, 0.25)` on even frames, `(0.25, 0.75)/(0.75, 0.25)` on odd frames) with a stationary viewport, verified against Intel CBR hardware specifications.
-3. **Selective MIP LOD Bias (`-1.0`):** Applies the default `-1.0` `MipLodBias` selectively inside `Hooked_vkCreateSampler` ONLY to mipmapped anisotropic scene samplers (`maxLod > 1.0f && anisotropyEnable == VK_TRUE`), compensating for 2× wider texture gradients at quarter resolution without distorting UI/LUT samplers.
-4. **Two-Stage Compute Reconstruction & Guided Present (`ExecuteNativeQuarter2xCbrComposite`):** Captures 2× MSAA quarter-res HDR color + depth (`D32_SFLOAT_S8_UINT` / `D32_SFLOAT`) + MSAA-resolved velocity (`R16G16_SFLOAT` -> `1x`, gated by `ValidateImageTransfer`), executes Stage 1 (`cbr_reconstruct.spv` with `kEnableICtCp` specialization-constant dead-stripping, suppressed Stage 1 RCAS, cached Step-1 `cardinalLinear` depths, `YCoCg`/`RGB`/`ICtCp` `gamma = 1.25`/`2.0` variance clipping, and cross-bilateral fallback) into full-res HDR `historyColor`, then executes standalone Stage 2 (`cbr_guided_present.spv`) to transfer Stage 1's bandwidth-matched HDR-to-SDR luminance ratio and high-frequency chroma delta onto RAGE's graded `540p` swapchain guide with a seam-free `18×18` shared-memory 5-tap RCAS pass (`DebugView = 1..6` bypasses guide compositing directly). Single-sample `MsaaSamples = 1` runs `cbr_reconstruct_1x.spv` (Stage 1 spatial/temporal compute) or `cbr_guided_present.spv` (EASU+RCAS present composite).
+   - **`StrategyA` (`-0.5f * shiftDir` Viewport Shift):** Shifts odd-frame geometry viewports by `-0.5f * dir` quarter-res pixels (`x_fb = 0.5 * u_target + vp.x`), moving the fixed 2× MSAA sampling lattice by `+dir` target pixel so two frames cover 100% of interior pixels with `0.0 px` error.
+   - **`StrategyB` (`VK_EXT_sample_locations`):** Wires dynamic sample locations in `vkCreateGraphicsPipelines` and alternates hardware 2× MSAA coordinates (`(0.75, 0.75)/(0.25, 0.25)` even, `(0.25, 0.75)/(0.75, 0.25)` odd) with a stationary viewport (auto-falls back to Strategy A via `SetForceStrategyA(true)` if absent).
+3. **Selective MIP LOD Bias (`-1.0`):** Applies `MipLodBias` selectively inside `Hooked_vkCreateSampler` to tiling (`REPEAT`/`MIRRORED_REPEAT`), mipmapped (`maxLod > 1.0`, anisotropic or trilinear) samplers while skipping shadow compare samplers and `CLAMP_TO_EDGE` LUT/bloom/IBL chains.
+4. **Zero-Copy, Explicit FP16 & Two-Stage Guided Composite (`ExecuteNativeQuarter2xCbrComposite`):** Binds game `hdrColor` and `D32S8` depth directly into Stage 1 via cached `VkImageView`s (`zeroCopy=1`) whenever `VK_IMAGE_USAGE_SAMPLED_BIT` is present (falling back cleanly to `CopyImageRegion` otherwise, with `D24S8`/`D32S8` `0x6` `DEPTH|STENCIL` transition aspects), resolves MSAA `R16G16_SFLOAT` velocity (`fmt=83 -> 1x`), executes Stage 1 (`cbr_reconstruct[_fp16].spv` with `kEnableICtCp` specialization, shifted `velCoord`, Reversed-Z skybox guard, and `gamma = 1.25`/`2.0` variance clipping), and then executes standalone Stage 2 (`cbr_guided_present[_fp16].spv`) transferring HDR-to-SDR luminance ratio + bounded `chromaDelta` + shadow `addContrast` (with a single-barrier Mode-0 fast path when `SharpeningStrength <= 0`, or seam-free `18×18` packed-FP16 RCAS when `> 0`) plus `DebugView 0..7` (`SampleDiff`) before swapchain presentation. Single-sample `MsaaSamples = 1` runs `cbr_reconstruct_1x[_fp16].spv` / `cbr_guided_present[_fp16].spv` (`EASU + RCAS`).
 
 ---
 
 ## Key Features
 
-- [x] **Engineering Specifications & Hardware Guides:** Complete PRD, SRD, SRS, TRD, DEV_PLAN, RISK_REGISTER, Intel 2018 CBR reference analysis, AMD Vega 7 optimization guide, Vulkan hooking guide, and live Phase 1 baseline load test report (`docs/IN_GAME_TEST_REPORT_v1491.md`).
-- [x] **Multi-Backend Reconstruction & Present Shaders (5 shaders):** Stage 1 GLSL (`cbr_reconstruct.comp` with `kEnableICtCp` specialization constant), 2×2 quad-per-thread GLSL (`cbr_reconstruct_quad.comp`, register-shared active samples without subgroup extensions), Stage 2 Guided Present GLSL (`cbr_guided_present.comp` with `18×18` RCAS apron & luminance-ratio + chroma-delta fusion), spatial baseline fallback (`cbr_resolve_simple.comp`), and DirectX 12 HLSL (`cbr_reconstruct.hlsl`) verified across 55,296 coordinate combinations + Strategy B hardware locations.
-- [x] **Temporal Reprojection, Velocity Fallback & Seam-Free RCAS:** Reads motion vectors (`>> 1` clamp + MSAA `R16G16_SFLOAT` resolve), optional 3×3 closest-depth motion dilation, camera-only depth unprojection fallback (`u_CurrViewProjInv` / `u_PrevViewProj` via `binding = 7` / `register(b1)`), NaN/Inf sanitization, full-resolution history-depth output (`u_OutputDepth` / `g_OutputDepth`), suppressed Stage 1 RCAS during two-stage composite, and seam-free `18×18` shared-memory RCAS in Stage 2 (`SharpeningStrength`, default `0.0`).
-- [x] **Depth Convention & Disocclusion Defense:** Supports both RDR2 Reversed-Z (`DepthFar = 0.0` infinite far plane) and Standard linear depth unprojection (`depth_convention.h`) with cardinal cross-bilateral fallback reusing Step-1 cached `cardinalLinear` depths.
-- [x] **Three Color-Space Clamping Modes (`gamma = 1.25`):** Unconditional 3×3 neighborhood variance clipping selectable between **YCoCg** (`0`), **RGB** (`1`), and **HDR10 / BT.2100 ICtCp** (`2`, compiled cleanly via `VkSpecializationInfo` only when active).
-- [x] **Live Vulkan MinHook Pipeline & Scoping:** Scoped detours on `vkQueuePresentKHR`, `vkCreateSwapchainKHR`, `vkAcquireNextImageKHR`, `vkAcquireNextImage2KHR`, `vkCreateRenderPass`/`2`, `vkCreateGraphicsPipelines` (`ScopeSampleRateShading`), `vkEnumeratePhysicalDevices`, `vkCreateSampler` (filtered anisotropic LOD bias), `vkCreateFramebuffer`, `vkCreateImageView`, `vkCmdSetViewport` / `vkCmdSetScissor` (`ShiftOnlyGeometryPasses`), `vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkCmdResolveImage`, and `vkCmdSetSampleLocationsEXT` with ping-pong descriptor sets and 4-timestamp (`S1` + `S2`) `VkQueryPool` timing.
-- [x] **DirectX 12 Runtime Parity Plumbing (`hooks_dx12.cpp`, `render_target_manager.cpp`, `reconstruction_pass.cpp`):** DXGI + `ID3D12CommandQueue::ExecuteCommandLists` and `ID3D12GraphicsCommandList` VMT hooks, `CreateCommittedResource` + `CBV_SRV_UAV` / `SAMPLER` descriptor heaps, root signature + PSO compilation, and `DispatchDX12` barrier/compute submission.
-- [x] **AVX2 SIMD Camera AOB Scanner:** Runtime CPUID AVX2 detection (`_mm256_cmpeq_epi8`) with scalar fallback, IDA wildcard parsing, RIP-relative resolution, SEH bounds protection, and region-by-region `VirtualQuery` traversal across `.text` sub-regions.
-- [x] **Interactive HUD API, Live Hotkeys (`F11`/`Insert` & `F9`) & Telemetry:** Foreground-PID-gated hotkey toggling (`F11`/`Insert` OSD, `F9` live `DebugView` cycler), dual-stage GPU `VkQueryPool` duration telemetry (`Stage1` + `Stage2`), live tuning setters, and pluggable `HudRenderCallback`.
-- [x] **Multi-Mode Debug Visualizer (`DebugView = 0..6`):** Reconstructed Output (`0`), Checkerboard Parity Mask (`1`), Disocclusion Heatmap (`2`), Motion Vector Field (`3`), Quarter-Res Raw (`4`), Spatial Baseline (`5`), and Raw Stage 1 HDR (`6`).
-- [x] **Hardened Runtime, Safety Gates & CI:** Bounded `cbr.ini` parser, online launch-argument anti-cheat gate (`-rdo`, `-scOnlineOnly`, `-Multiplayer`), loader-lock-safe preloaded `dbghelp.dll` minidump `CrashHandler`, centralized limits (`include/cbr/limits.h`), CTest C++ unit suites (`cbr_tests`, `cbr_engine_tests`), headless Vulkan Lavapipe compute test (`cbr_vulkan_headless`), and automated GitHub Actions release builds.
-- [ ] **Live In-Game RDR2 DX12 Attachment Capture & Visual ImGui Draw Backend:** D3D12 VMT hooks and compute dispatch plumbing are implemented cleanly in source, while live in-game RAGE DX12 resource-binding validation, full visual Dear ImGui swapchain draw rendering, and multi-patch ViewProj AOB signatures remain open for live game testing.
+- [x] **Engineering Specifications, Hardware Guides & Audit Ledger:** Complete documentation suite indexed in [`docs/README.md`](docs/README.md), including [`docs/SHADER_PIPELINE_AND_MATH.md`](docs/SHADER_PIPELINE_AND_MATH.md), [`docs/CONFIGURATION_AND_TROUBLESHOOTING.md`](docs/CONFIGURATION_AND_TROUBLESHOOTING.md), [`docs/TESTING_AND_CI_GUIDE.md`](docs/TESTING_AND_CI_GUIDE.md), [`docs/AUDIT_RESOLUTION_LOG.md`](docs/AUDIT_RESOLUTION_LOG.md), PRD/SRD/SRS/TRD, Intel 2018 reference, AMD Vega 7 guide, and Vulkan hooking guide.
+- [x] **Multi-Backend & Mixed-Precision Compute Shaders (5 sources -> 8 SPIR-V + 2 DXIL):** Stage 1 GLSL (`cbr_reconstruct.comp`, plus `cbr_reconstruct_1x`, `_fp16`, `_1x_fp16` with `#ifdef CBR_USE_FP16` and `kEnableICtCp`), 2×2 quad-per-thread GLSL (`cbr_reconstruct_quad.comp`), Stage 2 Guided Present (`cbr_guided_present[_fp16].comp` with packed FP16 `uvec2` LDS tiles & bounded chroma/contrast transfer), spatial baseline (`cbr_resolve_simple.comp`), and DirectX 12 SM 6.0 HLSL (`cbr_reconstruct.hlsl`) verified across `55,296` coordinate combinations, Strategy A `-0.5f * dir`, and Strategy B hardware locations.
+- [x] **Zero-Copy Stage 1, Shifted `velCoord` & Skybox Disocclusion:** Cached `VkImageView` binding (`zeroCopy=1`) when `VK_IMAGE_USAGE_SAMPLED_BIT` is exposed (`InvalidateCachedVulkanImageViews` on `vkDestroyImage`), MSAA `R16G16_SFLOAT` resolve, Strategy A aligned `velCoord = MapPixelToSample(motionCoord, frameParity).quarter`, runtime `VelocityScaleX`/`Y` (`160`-byte ring-buffered `CBRCameraUniforms`), parity-preserving reset bit `16u` in `u_CameraReserved`, pre-clamp `isnan/isinf` velocity guards, explicit `currIsSky != prevIsSky` Reversed-Z skybox detection, and Decima gradient cross-bilateral fallback.
+- [x] **Three Color-Space Clamping Modes (`gamma = 1.25` moving / `2.0` static):** Karis inverse-luma weighted 3×3 neighborhood variance clipping selectable between **YCoCg** (`0`), **RGB** (`1`), and **HDR10 / BT.2100 ICtCp** (`2`, stripped when inactive via `VkSpecializationInfo`).
+- [x] **Live Vulkan MinHook Pipeline & Scoping:** Primary + secondary command buffer interception (`vkBeginCommandBuffer`, `vkCmdExecuteCommands`, `vkCmdBeginRendering`), `vkCreateDevice` `shaderFloat16` / `sampleRateShading` / `VK_EXT_sample_locations` probing, `vkCreateGraphicsPipelines` (`ScopeSampleRateShading`), `vkCmdSetViewport`/`Scissor` (`ShiftOnlyGeometryPasses`), `vkCreateSampler` selective `-1.0` `MipLodBias`, `D32S8` `0x6` transition barriers, and 4-timestamp (`S1` + `S2`) `VkQueryPool` GPU timing.
+- [x] **DirectX 12 Fail-Open Scaffolding (`hooks_dx12.cpp`):** DXGI + `ID3D12CommandQueue` / `GraphicsCommandList` VMT hooks and compute PSO builders safely held fail-open (`kDx12AttachmentCaptureReady = false`, zero wasted VRAM allocation) until live RAGE DX12 attachment capture is added.
+- [x] **AVX2 SIMD Camera AOB Scanner & Loader-Lock Safety:** Runtime CPUID AVX2 scanner (`PatternScanner`), region-by-region `VirtualQuery` traversal, and clean non-`DllMain` installation of preloaded `dbghelp.dll` `CrashHandler` minidumps.
+- [x] **Interactive HUD API, Live Hotkeys (`F11`/`Insert` & `F9`) & `DebugView 0..7`:** Foreground-PID-gated hotkeys active even when bypassed (`Enabled = false`), dual-stage `S1`+`S2` GPU durations (reset to `0.000` on idle/menus), automatic history reset when cycling back to Mode `0` (`Normal`), and **8 debug modes** (`0=Normal`, `1=Mask`, `2=Disocclusion`, `3=Motion`, `4=QuarterRaw`, `5=SpatialBaseline`, `6=RawStage1Hdr`, `7=SampleDiff`).
+- [x] **Hardened CI & Khronos Validation Layers:** `cbr_tests`, `cbr_engine`, `cbr_engine_auto`, `cbr_vulkan_headless` running on Mesa Lavapipe with **`VK_LAYER_KHRONOS_validation`** (`0` VUID errors across 2× MSAA, Zero-Copy, FP16, Skybox, `+Inf/NaN`, Odd-Edge & 1× EASU tests), Python math proofs, MinGW strict `-Werror` cross-checks, and Windows SDK `dxc.exe` SM 6.0 DXIL + MSVC Release ZIP builds.
+- [ ] **Live `438657a` RDR2 Capture, Visual ImGui Draw Backend & DX12 Live Capture:** Live RDR2 Story Mode verification of commit `438657a` (`zeroCopy=1`, `fp16=1`, `-0.5f * shiftDir` visual clarity) is next; visual swapchain Dear ImGui drawing, live DX12 attachment capture, and multi-patch ViewProj AOB offsets remain Phase 3 open items.
 
 ---
 
@@ -177,6 +175,12 @@ Checkerboard-Rendering/
 ├── docs/                            # Engineering specifications, audits & hardware guides
 │   ├── assets/                      # Architectural pipeline diagrams & visual showcases
 │   │   └── cbr_pipeline_showcase.png # 2200×1400 full-pipeline architecture showcase diagram
+│   ├── README.md                    # Master documentation hub (architecture, math, CI, audit ledger)
+│   ├── SHADER_PIPELINE_AND_MATH.md  # Stage-1/2 compute math, Strategy A -0.5f proof, 160B UBO & DebugView 0..7
+│   ├── CONFIGURATION_AND_TROUBLESHOOTING.md # cbr.ini, system.xml, Vega/Pascal profiles, hotkeys & cbr.log decoder
+│   ├── TESTING_AND_CI_GUIDE.md      # 4-tier tests, Lavapipe VK_LAYER_KHRONOS_validation & CI pipeline
+│   ├── AUDIT_RESOLUTION_LOG.md      # GRAVITAS audit traceability from e9b54bc -> dd6206b -> 1d6fff8 -> 438657a
+│   ├── GRAVITAS_AUDIT_2026-12-07.md # Historical e9b54bc audit snapshot (resolved in AUDIT_RESOLUTION_LOG.md)
 │   ├── PRD.md / SRD.md              # Product & System Requirements Documents
 │   ├── SRS.md / TRD.md              # IEEE 830 Software & Technical Requirements
 │   ├── DEV_PLAN.md / RISK_REGISTER.md # Development Roadmap & Risk Mitigation Matrix
@@ -184,11 +188,11 @@ Checkerboard-Rendering/
 │   ├── RAGE_ENGINE_ARCHITECTURE.md  # RAGE engine & Vulkan hook architecture breakdown
 │   ├── ENGINEERING_STANDARDS.md     # Project C++20/shader engineering & security standards
 │   ├── INTEL_CBR_REFERENCE.md       # Intel 2018 2× MSAA / SRT / depth disocclusion breakdown
-│   ├── AMD_VEGA_OPTIMIZATION.md     # AMD Radeon Vega 7 (GCN 5.0 / Wave64) tuning profile
-│   ├── VULKAN_HOOKING_GUIDE.md      # Vulkan detour mechanics, barriers & compute binding
-│   ├── IN_GAME_TEST_REPORT_v1491.md # Live RDR2 v1.0.1491.50 load & VRAM test report
+│   ├── AMD_VEGA_OPTIMIZATION.md     # AMD Radeon Vega 7 (GCN 5.0 / Wave64 / FP16 / Zero-Copy) tuning profile
+│   ├── VULKAN_HOOKING_GUIDE.md      # Vulkan detour mechanics, secondary CBs, barriers & Zero-Copy binding
+│   ├── IN_GAME_TEST_REPORT_v1491.md # Historical Phase 1 baseline load test on RDR2 1.0.1491.50
 │   ├── IMPROVEMENTS.md              # Verified implementation changelog & prioritized backlog
-│   ├── REVIEW.md / REVIEW_v4.md     # Architecture, threading & shader audit reviews
+│   ├── REVIEW.md / REVIEW_v4.md     # Historical architecture, threading & shader review snapshots
 │   ├── cbr-*.patch                  # Historical audit patch archives
 │   └── checkerboard-rendering-for-real-time-upscaling-on-intel-integrated-graphics.pdf
 │
@@ -246,21 +250,26 @@ Checkerboard-Rendering/
 <a id="documentation"></a>
 ## 📚 Engineering Documentation
 
-Every architectural decision, hardware profile, and audit finding is documented and synchronized in [`CODEBASE.md`](CODEBASE.md):
+Every architectural decision, hardware profile, and audit finding is indexed in [`docs/README.md`](docs/README.md):
 
 | Area / Goal | Document |
 |---|---|
+| **Documentation Hub (Start Here)** | [`docs/README.md`](docs/README.md) |
+| Shader Math, Strategy A `-0.5f` Proof, `160`B UBO & Stage 2 | [`docs/SHADER_PIPELINE_AND_MATH.md`](docs/SHADER_PIPELINE_AND_MATH.md) |
+| Full `cbr.ini`, `system.xml`, Profiles, Hotkeys & `cbr.log` Guide | [`docs/CONFIGURATION_AND_TROUBLESHOOTING.md`](docs/CONFIGURATION_AND_TROUBLESHOOTING.md) |
+| 4-Tier Testing, Lavapipe Validation & CI Pipeline | [`docs/TESTING_AND_CI_GUIDE.md`](docs/TESTING_AND_CI_GUIDE.md) |
+| GRAVITAS Audit Traceability & Fix Ledger (`dd6206b..438657a`) | [`docs/AUDIT_RESOLUTION_LOG.md`](docs/AUDIT_RESOLUTION_LOG.md) · [`docs/GRAVITAS_AUDIT_2026-12-07.md`](docs/GRAVITAS_AUDIT_2026-12-07.md) |
 | Architectural overview & verification summary | [`REPORT.md`](REPORT.md) |
 | Foundational CBR theory, 2× MSAA grids & `-1.0` LOD bias | [`CHECKERBOARD.md`](CHECKERBOARD.md) |
-| RDR2 Hardware Analysis, Requirements & APU Benchmarks | [`HARDWARE.md`](HARDWARE.md) |
+| RDR2 Hardware Analysis, Requirements & APU Benchmarks | [`HARDWARE.md`](HARDWARE.md) · [`SYSTEM_AND_GAME_STATS.md`](SYSTEM_AND_GAME_STATS.md) |
 | RAGE Engine Architecture, Generational Evolution & Vulkan Hooks | [`docs/RAGE_ENGINE_ARCHITECTURE.md`](docs/RAGE_ENGINE_ARCHITECTURE.md) |
 | Architectural Design & Engineering Standards | [`docs/ENGINEERING_STANDARDS.md`](docs/ENGINEERING_STANDARDS.md) |
 | Synchronized single-file codebase snapshot | [`CODEBASE.md`](CODEBASE.md) |
 | Phase 2 runtime detours & swapchain integration plan | [`nextImplementationPhase.md`](nextImplementationPhase.md) |
 | Live Phase 1 baseline load test report on RDR2 `1.0.1491.50` (GTX 1070 Ti + LML) | [`docs/IN_GAME_TEST_REPORT_v1491.md`](docs/IN_GAME_TEST_REPORT_v1491.md) |
-| Vulkan loader detours, image barriers & compute pass guide | [`docs/VULKAN_HOOKING_GUIDE.md`](docs/VULKAN_HOOKING_GUIDE.md) |
+| Vulkan loader detours, Zero-Copy views, barriers & secondary CBs | [`docs/VULKAN_HOOKING_GUIDE.md`](docs/VULKAN_HOOKING_GUIDE.md) |
 | Intel 2018 CBR reference analysis (Mcferron & Lake) | [`docs/INTEL_CBR_REFERENCE.md`](docs/INTEL_CBR_REFERENCE.md) |
-| AMD Radeon Vega 7 APU profile (GCN 5.0, Wave64, DDR4) | [`docs/AMD_VEGA_OPTIMIZATION.md`](docs/AMD_VEGA_OPTIMIZATION.md) |
+| AMD Radeon Vega 7 APU profile (GCN 5.0, Wave64, FP16, DDR4) | [`docs/AMD_VEGA_OPTIMIZATION.md`](docs/AMD_VEGA_OPTIMIZATION.md) |
 | Product & system architecture requirements | [`docs/PRD.md`](docs/PRD.md) · [`docs/SRD.md`](docs/SRD.md) |
 | IEEE 830 Software & Technical Requirements (SRS / TRD) | [`docs/SRS.md`](docs/SRS.md) · [`docs/TRD.md`](docs/TRD.md) |
 | Development roadmap & risk register | [`docs/DEV_PLAN.md`](docs/DEV_PLAN.md) · [`docs/RISK_REGISTER.md`](docs/RISK_REGISTER.md) |
@@ -457,22 +466,23 @@ After launching RDR2 Story Mode, inspect `cbr.log` next to `RDR2.exe`:
 [INFO] Quarter-Resolution 2x MSAA Buffer size: 1920x1080
 [INFO] Total CBR VRAM Footprint: 237.30 MiB (248.83 MB)
 [INFO] Vulkan graphics interception is now ACTIVE.
-[INFO] Loaded Stage-1 Reconstruction SPIR-V shader (kEnableICtCp=0, MsaaSamples=2).
-[INFO] Loaded Stage-2 Guided Present SPIR-V shader: .../shaders/cbr_guided_present.spv
+[INFO] Loaded Stage-1 Reconstruction SPIR-V shader from: .../shaders/cbr_reconstruct_fp16.spv (... bytes, kEnableICtCp=0, MsaaSamples=2, fp16Device=1).
+[INFO] Loaded Stage-2 Guided Present SPIR-V shader: .../shaders/cbr_guided_present_fp16.spv (... bytes)
 [INFO] Sony CBR: ScopeSampleRateShading excluded ... non-geometry 2x MSAA pipeline(s) (depthWrite=0, colorCount<=1).
-[INFO] Sony 2x MSAA Checkerboard active! 960x540->1920x1080 hdrColor=... vel=...(fmt=83,s=2,resolve=1) strat=StrategyA sampleShading=1 guide=1 srgb=1
+[INFO] Sony 2x MSAA Checkerboard active! 960x540->1920x1080 hdrColor=... vel=...(fmt=83,s=2,resolve=1) strat=StrategyA sampleShading=1 zeroCopy=1 fp16=1 guide=1 srgb=1 samplersBiased=... pso2x=... secBegin=... execCmds=...
 ```
 
 #### 6.2 Hotkeys & Debug Visualizations
-- Press **`F11`** or **`Insert`** while RDR2 is the active foreground window to toggle `UIOverlay` telemetry (logs FPS, Stage 1 + Stage 2 GPU reconstruction times, buffer resolution, VRAM footprint, and active `DebugView`).
-- Press **`F9`** live in-game to cycle `DebugView` through `0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 0` without restarting:
-  - `0` — Normal reconstructed output (Stage 1 + Stage 2 Guided Present)
+- Press **`F11`** or **`Insert`** while RDR2 is the active foreground window to toggle `UIOverlay` telemetry (works even when `Enabled = false`; logs FPS, Stage 1 `S1` + Stage 2 `S2` GPU reconstruction times reset to `0.000` on idle/menus, buffer resolution, VRAM footprint, and active `DebugView`).
+- Press **`F9`** live in-game to cycle `DebugView` through `0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 0` without restarting (cycling back to `0` automatically resets history):
+  - `0` — Normal reconstructed output (Stage 1 + Stage 2 Guided Present chroma/contrast + optional RCAS)
   - `1` — Checkerboard parity mask (white = natively shaded this frame, black = temporally reconstructed)
-  - `2` — Disocclusion heatmap (green = valid history, red = spatial cross-bilateral fallback)
+  - `2` — Disocclusion heatmap (green = valid history, red = spatial cross-bilateral fallback / skybox edge)
   - `3` — Motion vector field (`R = Δx`, `G = Δy`, `B = speed`)
-  - `4` — Unresolved quarter-resolution native buffer
+  - `4` — Unresolved quarter-resolution native buffer (filmic tonemapped)
   - `5` — Naive spatial baseline resolve (for A/B quality comparison)
   - `6` — Raw Stage 1 full-res HDR reconstruction (Filmic tonemap only, Stage 2 guide bypassed)
+  - `7` — `SampleDiff` 2× MSAA sub-pixel sample delta map (**Green** = Sample 0 vs Sample 1 color diff, **Red** = depth diff, **Dark Blue** = uniform 1× shading)
 
 ---
 
@@ -515,6 +525,8 @@ DepthConvention = Reversed
 DepthNear = 0.1
 DepthFar = 0.0
 SharpeningStrength = 0.0
+VelocityScaleX = 1.0
+VelocityScaleY = 1.0
 EnableCameraMotionFallback = false
 
 [Jitter]
@@ -543,25 +555,28 @@ LogLevel = Info
 The portable C++ test suite (`cbr_tests`, `cbr_engine_tests`), headless Vulkan compute reconstruction test (`cbr_vulkan_headless`, executed against Mesa Lavapipe in CI), mathematical shader-mapping proof, shader compilers (`glslangValidator` / `dxc`), and MinGW-w64 cross-syntax checks mirror [`.github/workflows/build.yml`](.github/workflows/build.yml):
 
 ```bash
-# Validate GLSL compute shaders & HLSL compute shader into shaders/spv/
+# Validate GLSL (FP32 + Vulkan 1.1 FP16 variants) & HLSL compute shaders into shaders/spv/
 mkdir -p shaders/spv
 glslangValidator -V shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct.spv
 glslangValidator -V -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_1x.spv
+glslangValidator -V --target-env vulkan1.1 -DCBR_USE_FP16=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_fp16.spv
+glslangValidator -V --target-env vulkan1.1 -DCBR_SINGLE_SAMPLE=1 -DCBR_USE_FP16=1 shaders/cbr_reconstruct.comp -o shaders/spv/cbr_reconstruct_1x_fp16.spv
 glslangValidator -V shaders/cbr_reconstruct_quad.comp -o shaders/spv/cbr_reconstruct_quad.spv
 glslangValidator -V shaders/cbr_guided_present.comp -o shaders/spv/cbr_guided_present.spv
+glslangValidator -V --target-env vulkan1.1 -DCBR_USE_FP16=1 shaders/cbr_guided_present.comp -o shaders/spv/cbr_guided_present_fp16.spv
 glslangValidator -V shaders/cbr_resolve_simple.comp -o shaders/spv/cbr_resolve_simple.spv
 glslangValidator -D -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_hlsl.spv
 glslangValidator -D -DCBR_SINGLE_SAMPLE=1 -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_1x_hlsl.spv
-# When Microsoft DXC is installed:
+# When Microsoft DXC is installed (used automatically by Windows CI):
 dxc -T cs_6_0 -E CSMain shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct.dxil
-dxc -T cs_6_0 -E CSMain -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct_1x.dxil
+dxc -T cs_6_0 -E CSMain -D CBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct_1x.dxil
 
-# Configure & run unit tests + headless Vulkan compute test (requires Vulkan ICD / mesa-vulkan-drivers)
+# Configure & run unit tests + headless Vulkan compute test (requires Vulkan ICD + vulkan-validationlayers for VUID checking)
 cmake -S . -B build-tests -DCBR_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build-tests --target cbr_tests cbr_engine_tests cbr_vulkan_headless
-ctest --test-dir build-tests --output-on-failure -V
+VK_LOADER_DEBUG=error ctest --test-dir build-tests --output-on-failure -V
 
-# Verify 4-quadrant MSAA coverage equivalence across all 55,296 parity/shift/resolution cases + Strategy B hardware
+# Verify 4-quadrant MSAA coverage equivalence (55,296 cases), Strategy A -0.5f sign, Strategy B & audit arithmetic
 python3 tests/check_shader_mapping.py
 python3 scripts/audit_verify.py
 ```
@@ -578,10 +593,17 @@ done
 <a id="changelog"></a>
 ## Changelog / Recent Updates
 
-### Current (`main`)
-* **Two-Stage Shader Split, Guided Luminance+Chroma Composite & Pipeline Scoping:**
-  * Shaders: Split Stage 2 Guided Present into standalone [`shaders/cbr_guided_present.comp`](shaders/cbr_guided_present.comp) with seam-free `18×18` RCAS shared tile (`s_rcasTile[324]`), bandwidth-matched HDR-to-SDR luminance ratio + high-frequency chroma delta fusion (replacing blurred `540p` EASU + `±0.20` clamped Laplacian), and `DebugView = 1..6` passthrough; added `kEnableICtCp` specialization-constant dead-stripping and removed redundant Step-5 `LinearizeDepth()` calls across GLSL/Quad/HLSL reconstruction shaders.
-  * Runtime & Scoping: Suppressed recursive Stage 1 RCAS when Stage 2 runs, wired independent Stage 1 (`0..1`) + Stage 2 (`2..3`) Vulkan `VkQueryPool` GPU timestamps (`S1` + `S2`), fixed RDR2 `system.xml` `<msaa value="0/1/2/3"/>` mapping in `LogRageSettingsDiagnostics`, added `VK_F9` live `DebugView` cycler (`0..6`), added `ScopeSampleRateShading` to avoid supersampling deferred fullscreen passes, and added `ShiftOnlyGeometryPasses` to skip Strategy A viewport shift on non-geometry fullscreen quads.
+### Current (`feature/zero-copy-fp16-velocity` / `main`)
+* **Zero-Copy Stage-1 Binding, Mixed-Precision FP16 & Stage-2 Edge Chroma (`a231f34`..`438657a`):**
+  * **Zero-Copy `VkImageView` Cache:** Binds game `hdrColor` and `D32S8` depth directly into Stage 1 whenever `VK_IMAGE_USAGE_SAMPLED_BIT` is exposed (`GetOrCreateCachedVulkanImageView`, invalidated on `vkDestroyImage`/`vkDestroyDevice`), bypassing both 2× `CopyImageRegion` transfers while retaining `CopyImageRegion` fallback.
+  * **Explicit Mixed-Precision FP16 (`#ifdef CBR_USE_FP16`):** Compiled `cbr_reconstruct_fp16.spv`, `cbr_reconstruct_1x_fp16.spv`, and `cbr_guided_present_fp16.spv` (`--target-env vulkan1.1`); keeps depth/UVs/matrices/moments in FP32 while running color transforms, variance clamping, LDS tiles, and Stage-2 math in packed `float16_t` whenever `vkCreateDevice` enables `shaderFloat16`.
+  * **Aligned Velocity & Stage-2 Edge Chroma/Contrast:** Switched `velCoord` to `MapPixelToSample(motionCoord, frameParity).quarter`, added runtime `VelocityScaleX`/`Y` (`160`-byte `CBRCameraUniforms`), and preserved bounded Stage-1 `chromaDelta` + shadow `addContrast` with a single-barrier Mode-0 fast path in `cbr_guided_present.comp`.
+* **GRAVITAS Audit P0/P1 Fixes, Secondary CBs & Khronos Validation Layers (`dd6206b`..`1d6fff8`):**
+  * Fixed Strategy A odd-frame viewport shift sign from `+0.5f * dir` to **`-0.5f * dir`** (`0.0 px` alignment under `x_fb = 0.5 * u_target + vp.x`); moved history reset signal to `reservedPad` bit `4` (`16u`) so odd parity stays intact.
+  * Added explicit Reversed-Z skybox detection (`currIsSky != prevIsSky`), `cardinalValid[4]` depth mask, pre-clamp `isnan`/`isinf` velocity checks, `D24S8`/`D32S8` `0x6` transition barriers, Stage-2 `1×` binding decoupling & `| 8u`, ring-buffered `4`-slot camera UBOs, secondary CB support (`vkBeginCommandBuffer`, `vkCmdExecuteCommands`, depth-only `hasMsaa2x`), `DebugView = 7` (`SampleDiff`), `DllMain`/`~Logger` loader-lock safety, and zero wasted DX12 VRAM while `kDx12AttachmentCaptureReady == false`.
+  * Enabled `VK_LAYER_KHRONOS_validation` (`0` errors) across Lavapipe CI subtests (Frames 0..2, Stage 2, Zero-Copy, FP16, Skybox, `+Inf/NaN` velocity, Odd-Frame Edge, `1×` EASU) and Windows SDK `dxc.exe` SM 6.0 DXIL compilation (CI Run `#48334582853`).
+* **Two-Stage Shader Split, Guided Luminance+Chroma Composite & Pipeline Scoping (`beb8fe5`..`0e31e10`):**
+  * Split Stage 2 Guided Present into standalone [`shaders/cbr_guided_present.comp`](shaders/cbr_guided_present.comp) with seam-free `18×18` RCAS shared tile (`s_rcasTile[324]`), added `kEnableICtCp` specialization-constant dead-stripping, suppressed recursive Stage 1 RCAS when Stage 2 runs, wired independent Stage 1 (`0..1`) + Stage 2 (`2..3`) `VkQueryPool` GPU timestamps (`S1` + `S2`), fixed `<msaa value="0/1/2/3"/>` diagnostics, added `VK_F9` `DebugView` cycler, `ScopeSampleRateShading`, and `ShiftOnlyGeometryPasses`.
 * **Phases 1–7 Pipeline Completion, Security Hardening & Headless Vulkan Verification:**
   * Shaders (`C-05`, `H-05`, `M-01`, `M-02`, `M-07`, `M-08`, Sections 5.4 & 5.6): Quarter-res velocity coordinate downshift (`>> 1`), double-guarded NaN/Inf sanitization, HLSL `g_HistoryDepth.Load` + `cardinalColor[4]` caching, thread-local 2×2 quad register sharing (`cbr_reconstruct_quad.comp` without subgroup extensions), `binding = 7` / `register(b1)` camera-only depth unprojection fallback, and optional 5-tap RCAS sharpening (`SharpeningStrength`, default `0.0`).
   * Vulkan & DX12 Runtime (`C-01..C-04`, `H-02`, `H-03`, `H-06`, `M-03..M-05`): Framebuffer/render-pass attachment inspection (`draws >= 250`), `vkAcquireNextImage2KHR` tracking, ping-pong descriptor sets (`historyColorViewA`/`B`), tracked-layout pre-dispatch & zero-copy barriers, intermediate scene color blit without overwriting UI/HUD overlays, `VkQueryPool` GPU duration timing, selective anisotropic `MipLodBias`, scoped hook teardown, and full D3D12 command queue/list VMT hooks + committed resource/PSO dispatch.
@@ -606,8 +628,8 @@ Contributions, reverse-engineering notes, and shader benchmarks are welcome! See
 
 ## Collaborators & Maintainers
 
-- **Atharva Mahajan** – Project Lead, Co-Owner & Graphics Architecture
-- **Shreyas Pawar** – Co-Owner & Graphics Architecture
+- **Shreyas Pawar** – Project Lead, Co-Owner & Graphics Architecture
+- **Atharva Mahajan** – Co-Owner & Graphics Architecture
 
 ---
 
