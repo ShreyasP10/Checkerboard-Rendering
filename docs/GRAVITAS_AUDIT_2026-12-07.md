@@ -1,5 +1,8 @@
 # GRAVITAS Full Codebase Audit & Verdict Report
 
+> [!NOTE]
+> **Historical Audit Snapshot (`e9b54bc`):** This report preserves the exact findings identified against commit `e9b54bc`. All P0 and high-impact P1 defects below were resolved across commits `dd6206b`, `1d6fff8`, and `a231f34..438657a` and verified under `VK_LAYER_KHRONOS_validation` on CI. For line-by-line fix status and intentionally deferred items, see [`AUDIT_RESOLUTION_LOG.md`](AUDIT_RESOLUTION_LOG.md).
+
 - **Date:** 2026-12-07
 - **Repository Commit Audited:** `e9b54bcfb9b283a6c232ec1fb2a7bfc8e5608e6b` (`e9b54bc`)
 - **Mode:** Read-only whole-codebase review under GRAVITAS invariants
