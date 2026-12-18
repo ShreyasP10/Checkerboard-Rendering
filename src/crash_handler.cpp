@@ -213,7 +213,8 @@ void AppendToReport(char* buf, size_t bufSize, size_t& offset, const char* forma
 
 LONG WINAPI CBRUnhandledExceptionFilter(EXCEPTION_POINTERS* pEx) {
     if (!pEx || !pEx->ExceptionRecord) {
-        return (g_previousFilter) ? g_previousFilter(pEx) : EXCEPTION_CONTINUE_SEARCH;
+        LPTOP_LEVEL_EXCEPTION_FILTER prevFilter = g_previousFilter.load(std::memory_order_acquire);
+        return prevFilter ? prevFilter(pEx) : EXCEPTION_CONTINUE_SEARCH;
     }
 
 #if defined(_MSC_VER)
