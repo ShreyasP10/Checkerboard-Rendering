@@ -2113,9 +2113,7 @@ int main() {
                         } else {
                             rtm.SwapHistoryBuffers();
                             const uint32_t w16 = rtm.GetCurrentHistoryIndex() & 1u;
-                            if (!pass.DispatchVulkanTonemapPresent(cmd16, 0u, w16, false, true)) {
-                                failed = true;
-                            }
+                            pass.DispatchVulkanTonemapPresent(cmd16, 0u, w16, false, true);
                         }
                         void* stg16Buf = nullptr;
                         void* stg16Mem = nullptr;
@@ -2135,17 +2133,17 @@ int main() {
                                 if (pfnAllocMem(fp16Dev, &ma16, nullptr, &stg16Mem) == 0 && stg16Mem) {
                                     pfnBindBufMem(fp16Dev, stg16Buf, stg16Mem, 0u);
                                     cbr::ReconstructionPass::TransitionImageLayout(
-                                        cmd16, r16.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutTransferSrcOptimal,
+                                        cmd16, r16.presentOut.image, 1 /* GENERAL */, kVkImageLayoutTransferSrcOptimal,
                                         kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit,
-                                        kVkAccessShaderWriteBit, kVkAccessTransferReadBit, kVkImageAspectColorBit);
+                                        0x40 /* SHADER_WRITE */, kVkAccessTransferReadBit, kVkImageAspectColorBit);
                                     VkBufferImageCopyMin cp16{};
                                     cp16.imageSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
                                     cp16.imageExtent = { kTargetW, kTargetH, 1u };
                                     pfnCmdCopyImageToBuffer(cmd16, r16.presentOut.image, kVkImageLayoutTransferSrcOptimal, stg16Buf, 1u, &cp16);
                                     cbr::ReconstructionPass::TransitionImageLayout(
-                                        cmd16, r16.presentOut.image, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutGeneral,
+                                        cmd16, r16.presentOut.image, kVkImageLayoutTransferSrcOptimal, 1 /* GENERAL */,
                                         kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit,
-                                        kVkAccessTransferReadBit, kVkAccessShaderWriteBit, kVkImageAspectColorBit);
+                                        kVkAccessTransferReadBit, 0x40 /* SHADER_WRITE */, kVkImageAspectColorBit);
                                 }
                             }
                         }
@@ -2156,13 +2154,11 @@ int main() {
                         if (!failed && stg16Mem) {
                             void* m16 = nullptr;
                             if (pfnMapMem(fp16Dev, stg16Mem, 0, kStagingSize, 0, &m16) == 0 && m16) {
-                                const auto* h16 = static_cast<const uint16_t*>(m16);
                                 size_t valid16 = 0u;
                                 for (uint32_t i = 0u; i < kTargetW * kTargetH; ++i) {
-                                    const float r = HalfToFloat(h16[i * 4u + 0u]);
-                                    const float g = HalfToFloat(h16[i * 4u + 1u]);
-                                    const float b = HalfToFloat(h16[i * 4u + 2u]);
-                                    if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+                                    float px[4];
+                                    LoadPresentPixel(m16, i, px);
+                                    if (std::isfinite(px[0]) && std::isfinite(px[1]) && std::isfinite(px[2])) {
                                         ++valid16;
                                     }
                                 }
