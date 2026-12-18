@@ -2033,6 +2033,167 @@ int main() {
         rtm.DestroyVulkanResources();
     }
 
+    // Variable-ratio 1x Pre-Tonemap FSR 2 Temporal subtest (42x21 -> 64x32, ~1.52x Quality ratio)
+    if (!failed && std::filesystem::exists(spvDir / "cbr_temporal_1x.spv")) {
+        using PFN_vkCreateImage = int (CBR_VK_CALL *)(void*, const VkImageCreateInfoMin*, const void*, void**);
+        using PFN_vkDestroyImage = void (CBR_VK_CALL *)(void*, void*, const void*);
+        using PFN_vkGetImageMemoryRequirements = void (CBR_VK_CALL *)(void*, void*, VkMemoryRequirementsMin*);
+        using PFN_vkBindImageMemory = int (CBR_VK_CALL *)(void*, void*, void*, uint64_t);
+        auto pfnCreateImage = reinterpret_cast<PFN_vkCreateImage>(vk.GetSym("vkCreateImage"));
+        auto pfnDestroyImage = reinterpret_cast<PFN_vkDestroyImage>(vk.GetSym("vkDestroyImage"));
+        auto pfnGetImgMemReqs = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(vk.GetSym("vkGetImageMemoryRequirements"));
+        auto pfnBindImgMem = reinterpret_cast<PFN_vkBindImageMemory>(vk.GetSym("vkBindImageMemory"));
+
+        auto makeTempImg = [&](uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage, void*& outImg, void*& outMem) -> bool {
+            if (!pfnCreateImage || !pfnDestroyImage || !pfnGetImgMemReqs || !pfnBindImgMem) return false;
+            VkImageCreateInfoMin ci{};
+            ci.sType = 14u;
+            ci.imageType = 1u;
+            ci.format = fmt;
+            ci.extent = { w, h, 1u };
+            ci.mipLevels = 1u;
+            ci.arrayLayers = 1u;
+            ci.samples = 1u;
+            ci.tiling = 0u;
+            ci.usage = usage;
+            if (pfnCreateImage(device, &ci, nullptr, &outImg) != 0 || !outImg) return false;
+            VkMemoryRequirementsMin req{};
+            pfnGetImgMemReqs(device, outImg, &req);
+            uint32_t mt = UINT32_MAX;
+            for (uint32_t m = 0u; m < memProps.memoryTypeCount; ++m) {
+                if ((req.memoryTypeBits & (1u << m)) && (memProps.memoryTypes[m].propertyFlags & 1u) != 0u) {
+                    mt = m;
+                    break;
+                }
+            }
+            if (mt == UINT32_MAX) {
+                for (uint32_t m = 0u; m < memProps.memoryTypeCount; ++m) {
+                    if (req.memoryTypeBits & (1u << m)) { mt = m; break; }
+                }
+            }
+            if (mt == UINT32_MAX) return false;
+            VkMemoryAllocateInfoMin ai{ kVkStructureTypeMemoryAllocateInfo, nullptr, req.size, mt };
+            if (pfnAllocMem(device, &ai, nullptr, &outMem) != 0 || !outMem) return false;
+            return pfnBindImgMem(device, outImg, outMem, 0u) == 0;
+        };
+
+        constexpr uint32_t kFsrRenderW = 42u;
+        constexpr uint32_t kFsrRenderH = 21u;
+        void* fCol = nullptr; void* fColM = nullptr;
+        void* fDep = nullptr; void* fDepM = nullptr;
+        void* fVel = nullptr; void* fVelM = nullptr;
+        void* fOut = nullptr; void* fOutM = nullptr;
+
+        cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) {
+            c.msaaSamples = 1;
+            c.debugView = 0;
+            c.historyWeight = 0.85f;
+            c.sharpeningStrength = 0.2f;
+        });
+        rtm.Initialize(kTargetW, kTargetH);
+        rtm.SetPreferredVulkanDepthFormat(kVkFormatD32Sfloat);
+        pass.SetVulkanFloat16Enabled(false);
+
+        const bool fAllocOk =
+            makeTempImg(kFsrRenderW, kFsrRenderH, kVkFormatR16G16B16A16Sfloat, 0x02u | 0x04u, fCol, fColM) &&
+            makeTempImg(kFsrRenderW, kFsrRenderH, kVkFormatD32Sfloat,           0x02u | 0x04u, fDep, fDepM) &&
+            makeTempImg(kFsrRenderW, kFsrRenderH, 83u /* RG16F */,             0x02u | 0x04u, fVel, fVelM) &&
+            makeTempImg(kTargetW,    kTargetH,    kVkFormatR16G16B16A16Sfloat, 0x01u | 0x02u, fOut, fOutM);
+
+        if (fAllocOk && rtm.CreateVulkanResources(device, physDev) && pass.InitializeVulkan(device, physDev)) {
+            const auto& rT = rtm.GetVulkanResources();
+            if (pass.UpdateVulkanPingPongDescriptors(
+                    rT.quarterColor.view, rT.quarterDepth.view,
+                    rT.historyColor[0].view, rT.historyDepth[0].view,
+                    rT.historyColor[1].view, rT.historyDepth[1].view,
+                    rT.velocity.view, rT.outputColor.view, rT.outputDepth.view,
+                    rT.linearSampler, rT.pointSampler)) {
+                for (uint32_t tf = 0u; tf < 2u && !failed; ++tf) {
+                    pfnResetCmdBuf(cmdBuf, 0);
+                    VkCommandBufferBeginInfoMin tb{ kVkStructureTypeCommandBufferBeginInfo, nullptr, kVkCommandBufferUsageOneTimeSubmitBit, nullptr };
+                    pfnBeginCmdBuf(cmdBuf, &tb);
+                    const uint32_t colOld = (tf == 0u) ? kVkImageLayoutUndefined : kVkImageLayoutShaderReadOnlyOptimal;
+                    const uint32_t outOld = (tf == 0u) ? kVkImageLayoutUndefined : kVkImageLayoutTransferSrcOptimal;
+                    cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fCol, colOld, kVkImageLayoutTransferDstOptimal, kVkPipelineStageTopOfPipeBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
+                    cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fDep, colOld, kVkImageLayoutTransferDstOptimal, kVkPipelineStageTopOfPipeBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectDepthBit);
+                    cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fVel, colOld, kVkImageLayoutTransferDstOptimal, kVkPipelineStageTopOfPipeBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
+                    cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fOut, outOld, kVkImageLayoutTransferDstOptimal, (tf == 0u) ? kVkPipelineStageTopOfPipeBit : kVkPipelineStageTransferBit, kVkPipelineStageTransferBit, (tf == 0u) ? 0u : kVkAccessTransferReadBit, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
+                    const VkImageSubresourceRangeMin cRange{ kVkImageAspectColorBit, 0u, 1u, 0u, 1u };
+                    const VkImageSubresourceRangeMin dRange{ kVkImageAspectDepthBit, 0u, 1u, 0u, 1u };
+                    const VkClearColorValueMin colVal{ { 0.3f, 0.7f, 0.5f, 1.0f } };
+                    const VkClearColorValueMin velVal{ { 0.0f, 0.0f, 0.0f, 0.0f } };
+                    const VkClearDepthStencilValueMin depVal{ 0.5f, 0u };
+                    pfnCmdClearColorImage(cmdBuf, fCol, kVkImageLayoutTransferDstOptimal, &colVal, 1u, &cRange);
+                    pfnCmdClearDepthStencilImage(cmdBuf, fDep, kVkImageLayoutTransferDstOptimal, &depVal, 1u, &dRange);
+                    pfnCmdClearColorImage(cmdBuf, fVel, kVkImageLayoutTransferDstOptimal, &velVal, 1u, &cRange);
+                    cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fCol, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectColorBit);
+                    cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fDep, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectDepthBit);
+                    cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fVel, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectColorBit);
+
+                    if (!pass.ExecuteFsr2PreTonemapTemporal(
+                            cmdBuf, tf,
+                            fCol, kVkFormatR16G16B16A16Sfloat, kVkImageLayoutShaderReadOnlyOptimal, kFsrRenderW, kFsrRenderH,
+                            fDep, kVkFormatD32Sfloat, kVkImageLayoutShaderReadOnlyOptimal,
+                            fVel, 83u, kVkImageLayoutShaderReadOnlyOptimal,
+                            fOut, kVkFormatR16G16B16A16Sfloat, kVkImageLayoutTransferDstOptimal,
+                            kTargetW, kTargetH,
+                            (tf == 0u) ? 0.25f : -0.25f, (tf == 0u) ? -0.25f : 0.25f,
+                            1.0f, 1.0f, 0.1f, 0.0f, (tf == 0u))) {
+                        std::cerr << "[FAIL] ExecuteFsr2PreTonemapTemporal(42x21->64x32) returned false on frame " << tf << ".\n";
+                        failed = true;
+                    }
+                    // Transition fOut to TRANSFER_SRC and copy back
+                    cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fOut, kVkImageLayoutTransferDstOptimal, kVkImageLayoutTransferSrcOptimal, kVkPipelineStageTransferBit, kVkPipelineStageTransferBit, kVkAccessTransferWriteBit, kVkAccessTransferReadBit, kVkImageAspectColorBit);
+                    VkBufferImageCopyMin fCopy{};
+                    fCopy.imageSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+                    fCopy.imageExtent = { kTargetW, kTargetH, 1u };
+                    pfnCmdCopyImageToBuffer(cmdBuf, fOut, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1u, &fCopy);
+                    pfnEndCmdBuf(cmdBuf);
+
+                    VkSubmitInfoMin fSub{ kVkStructureTypeSubmitInfo, nullptr, 0u, nullptr, nullptr, 1u, &cmdBuf, 0u, nullptr };
+                    pfnQueueSubmit(queue, 1u, &fSub, nullptr);
+                    pfnQueueWaitIdle(queue);
+
+                    if (!failed) {
+                        void* fm = nullptr;
+                        if (pfnMapMem(device, stagingMem, 0u, kStagingSize, 0u, &fm) == 0 && fm) {
+                            const auto* h = static_cast<const uint16_t*>(fm);
+                            size_t validCount = 0u;
+                            for (uint32_t i = 0u; i < kTargetW * kTargetH; ++i) {
+                                const float r = HalfToFloat(h[i * 4u + 0u]);
+                                const float g = HalfToFloat(h[i * 4u + 1u]);
+                                const float b = HalfToFloat(h[i * 4u + 2u]);
+                                if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) && g > 0.4f && r > 0.1f && b > 0.2f) {
+                                    ++validCount;
+                                }
+                            }
+                            pfnUnmapMem(device, stagingMem);
+                            std::cout << "[INFO] Variable-ratio FSR2 temporal subtest (42x21->64x32, frame=" << tf << "): "
+                                      << validCount << "/" << (kTargetW * kTargetH) << " valid pixels.\n";
+                            if (validCount != static_cast<size_t>(kTargetW) * kTargetH) {
+                                failed = true;
+                            }
+                        } else {
+                            failed = true;
+                        }
+                    }
+                }
+            } else {
+                failed = true;
+            }
+        } else {
+            std::cerr << "[FAIL] Variable-ratio FSR2 temporal subtest setup failed.\n";
+            failed = true;
+        }
+        pfnDeviceWaitIdle(device);
+        pass.Shutdown();
+        rtm.DestroyVulkanResources();
+        if (fCol) pfnDestroyImage(device, fCol, nullptr); if (fColM) pfnFreeMem(device, fColM, nullptr);
+        if (fDep) pfnDestroyImage(device, fDep, nullptr); if (fDepM) pfnFreeMem(device, fDepM, nullptr);
+        if (fVel) pfnDestroyImage(device, fVel, nullptr); if (fVelM) pfnFreeMem(device, fVelM, nullptr);
+        if (fOut) pfnDestroyImage(device, fOut, nullptr); if (fOutM) pfnFreeMem(device, fOutM, nullptr);
+    }
+
     // Explicit FP16 SPIR-V live Vulkan validation when physical device exposes shaderFloat16
     if (!failed && std::filesystem::exists(spvDir / "cbr_reconstruct_fp16.spv") &&
         std::filesystem::exists(spvDir / "cbr_guided_present_fp16.spv")) {

@@ -77,6 +77,7 @@ set(CBR_SHADERS
     ${CBR_SHADER_DIR}/cbr_reconstruct.comp
     ${CBR_SHADER_DIR}/cbr_reconstruct_quad.comp
     ${CBR_SHADER_DIR}/cbr_guided_present.comp
+    ${CBR_SHADER_DIR}/cbr_temporal_1x.comp
     ${CBR_SHADER_DIR}/cbr_reconstruct.hlsl
     ${CBR_SHADER_DIR}/cbr_resolve_simple.comp
 )
@@ -159,7 +160,7 @@ set(CBR_COMPILED_SHADERS "")
 if(CBR_GLSLANG)
     # M-05/M-06: cbr_reconstruct_quad and cbr_resolve_simple are source-only (never loaded
     # by ReconstructionPass); do not compile/ship their SPIR-V.
-    foreach(shader cbr_reconstruct cbr_guided_present)
+    foreach(shader cbr_reconstruct cbr_guided_present cbr_temporal_1x)
         add_custom_command(
             OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/${shader}.spv
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
@@ -201,6 +202,14 @@ if(CBR_GLSLANG)
         COMMENT "Compiling cbr_guided_present.comp (FP16) to SPIR-V"
         VERBATIM)
     list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_guided_present_fp16.spv)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_temporal_1x_fp16.spv
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
+        COMMAND ${CBR_GLSLANG} -V --target-env vulkan1.1 -DCBR_USE_FP16=1 ${CBR_SHADER_DIR}/cbr_temporal_1x.comp -o ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_temporal_1x_fp16.spv
+        DEPENDS ${CBR_SHADER_DIR}/cbr_temporal_1x.comp
+        COMMENT "Compiling cbr_temporal_1x.comp (FP16) to SPIR-V"
+        VERBATIM)
+    list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_temporal_1x_fp16.spv)
 else()
     message(STATUS "glslangValidator not found: SPIR-V shaders will not be built.")
 endif()

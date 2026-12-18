@@ -1,0 +1,348 @@
+#version 450 core
+#ifdef CBR_USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define CBR_F16         float16_t
+#define CBR_F16V3       f16vec3
+#define CBR_F16_C(x)    float16_t(x)
+#else
+#define CBR_F16         float
+#define CBR_F16V3       vec3
+#define CBR_F16_C(x)    (x)
+#endif
+
+/**
+ * RDR2 Checkerboard Rendering Mod (CBR) - Variable-Ratio 1x Pre-Tonemap Temporal Upscaler
+ * Target: Vulkan SPIR-V (ABI-compatible with m_pipelineLayout / descriptor set 0)
+ * Supports arbitrary ratios (e.g. 1280x720 -> 1920x1080 FSR2 Quality, 1129x635 -> 1920x1080 Balanced,
+ * 960x540 -> 1920x1080 Performance) with zero 2x MSAA overhead and no Stage 2 guide pass.
+ */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_QuarterColorMSAA; // Variable-ratio 1x HDR color
+layout(set = 0, binding = 1) uniform sampler2D u_QuarterDepthMSAA; // Variable-ratio 1x depth
+layout(set = 0, binding = 2) uniform sampler2D u_HistoryColor;     // Full-res previous HDR color (linear clamp)
+layout(set = 0, binding = 3) uniform sampler2D u_HistoryDepth;     // Full-res previous depth (nearest clamp)
+layout(set = 0, binding = 4) uniform sampler2D u_Velocity;         // Variable-ratio 1x motion vectors
+
+layout(set = 0, binding = 5, r11f_g11f_b10f) writeonly uniform image2D u_OutputImage;
+layout(set = 0, binding = 6, r32f)           writeonly uniform image2D u_OutputDepth;
+
+layout(std140, set = 0, binding = 7) uniform CBRCameraData {
+    mat4  u_CurrViewProjInv;
+    mat4  u_PrevViewProj;
+    float u_SharpeningStrength;
+    uint  u_EnableCameraFallback;
+    uint  u_HasCameraMatrices;
+    uint  u_CameraReserved; // bit 4 (16u) = one-shot forceHistoryReset, bit 5 (32u) = suppressRCAS
+    vec2  u_VelocityScale;
+    vec2  u_JitterOffset;
+} cam;
+
+layout(push_constant) uniform CBRConstants {
+    vec2  u_TargetResolution;
+    vec2  u_InvTargetResolution;
+    uint  u_FrameIndex;
+    float u_DepthTolerance;
+    float u_HistoryWeight;
+    uint  u_DebugView;
+    uint  u_EnableColorClamping;
+    float u_MipLodBias;
+    uint  u_ColorSpace;
+    uint  u_EnableSpatialFallback;
+    vec2  u_JitterDelta;
+    uint  u_EnableMotionDilation;
+    float u_JitterCompensation;
+    int   u_ShiftDirection;
+    uint  u_DepthMode;
+    float u_DepthNear;
+    float u_DepthFar;
+} pc;
+
+layout(constant_id = 0) const uint kEnableICtCp = 0u;
+
+CBR_F16V3 ClampColorF16(vec3 c) {
+    return CBR_F16V3(clamp(c, vec3(-65000.0), vec3(65000.0)));
+}
+
+CBR_F16V3 RGBtoYCoCg16(CBR_F16V3 rgb) {
+    CBR_F16 Y  = dot(rgb, CBR_F16V3(CBR_F16_C(0.25),  CBR_F16_C(0.50), CBR_F16_C(0.25)));
+    CBR_F16 Co = dot(rgb, CBR_F16V3(CBR_F16_C(0.50),  CBR_F16_C(0.00), CBR_F16_C(-0.50)));
+    CBR_F16 Cg = dot(rgb, CBR_F16V3(CBR_F16_C(-0.25), CBR_F16_C(0.50), CBR_F16_C(-0.25)));
+    return CBR_F16V3(Y, Co, Cg);
+}
+
+CBR_F16V3 YCoCgtoRGB16(CBR_F16V3 ycocg) {
+    CBR_F16 Y  = ycocg.x;
+    CBR_F16 Co = ycocg.y;
+    CBR_F16 Cg = ycocg.z;
+    return max(CBR_F16V3(CBR_F16_C(0.0)), CBR_F16V3(Y + Co - Cg, Y + Cg, Y - Co - Cg));
+}
+
+vec3 RGBtoICtCp(vec3 rgb) {
+    vec3 lms;
+    lms.x = dot(rgb, vec3(0.3593094, 0.6976081, -0.0358878));
+    lms.y = dot(rgb, vec3(0.0828188, 0.7938356,  0.1233592));
+    lms.z = dot(rgb, vec3(0.0125411, 0.0767544,  0.9107026));
+    vec3 lmsPrime = sign(lms) * pow(abs(lms), vec3(0.25));
+    return vec3(
+        dot(lmsPrime, vec3(0.5, 0.5, 0.0)),
+        dot(lmsPrime, vec3(1.613769, -3.323439, 1.709670)),
+        dot(lmsPrime, vec3(4.378183, -4.245536, -0.132647))
+    );
+}
+
+vec3 ICtCptoRGB(vec3 ictcp) {
+    vec3 lmsPrime = vec3(
+        ictcp.x + 0.00861421 * ictcp.y + 0.11102749 * ictcp.z,
+        ictcp.x - 0.00861421 * ictcp.y - 0.11102749 * ictcp.z,
+        ictcp.x + 0.56003196 * ictcp.y - 0.32062666 * ictcp.z
+    );
+    vec3 lms = sign(lmsPrime) * (lmsPrime * lmsPrime * lmsPrime * lmsPrime);
+    return max(vec3(0.0), vec3(
+        dot(lms, vec3( 3.4811960, -3.1132484,  0.5588873)),
+        dot(lms, vec3(-0.3604555,  1.5987806, -0.2307671)),
+        dot(lms, vec3(-0.0175594, -0.0918741,  1.1098062))
+    ));
+}
+
+CBR_F16V3 ToClampSpace16(vec3 rgb) {
+    CBR_F16V3 c16 = ClampColorF16(rgb);
+    if (pc.u_ColorSpace == 0u) return RGBtoYCoCg16(c16);
+    if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return ClampColorF16(RGBtoICtCp(rgb));
+    return c16;
+}
+
+vec3 FromClampSpace16(CBR_F16V3 c) {
+    if (pc.u_ColorSpace == 0u) return vec3(YCoCgtoRGB16(c));
+    if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return ICtCptoRGB(vec3(c));
+    return vec3(c);
+}
+
+float LinearizeDepth(float d) {
+    if (isnan(d) || isinf(d) || pc.u_DepthNear <= 0.0) return uintBitsToFloat(0x7fc00000u);
+    float n = pc.u_DepthNear;
+    float f = pc.u_DepthFar;
+    if (pc.u_DepthMode == 1u) {
+        if (f <= 0.0) return n / max(d, 1e-7);
+        float denom = (n + d * (f - n));
+        if (abs(denom) < 1e-7 || isnan(denom) || isinf(denom)) return uintBitsToFloat(0x7fc00000u);
+        return (n * f) / denom;
+    }
+    float denom = (f - d * (f - n));
+    if (abs(denom) < 1e-7 || isnan(denom) || isinf(denom)) return uintBitsToFloat(0x7fc00000u);
+    return (n * f) / denom;
+}
+
+bool IsNearer(float a, float b) {
+    return (pc.u_DepthMode == 1u) ? (a > b) : (a < b);
+}
+
+vec3 SafeColor(vec3 c) {
+    return (any(isnan(c)) || any(isinf(c))) ? vec3(0.0) : max(c, vec3(0.0));
+}
+
+void main() {
+    ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 targetSize = ivec2(pc.u_TargetResolution);
+    if (pixelCoord.x >= targetSize.x || pixelCoord.y >= targetSize.y) {
+        return;
+    }
+
+    ivec2 renderSize = textureSize(u_QuarterColorMSAA, 0);
+    if (renderSize.x <= 0 || renderSize.y <= 0) {
+        imageStore(u_OutputImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(u_OutputDepth, pixelCoord, vec4((pc.u_DepthMode == 1u) ? 0.0 : 1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    ivec2 rMax = renderSize - ivec2(1);
+    vec2 renderSizeF = vec2(renderSize);
+    vec2 uv = (vec2(pixelCoord) + 0.5) * pc.u_InvTargetResolution;
+    vec2 jitterPx = (any(isnan(cam.u_JitterOffset)) || any(isinf(cam.u_JitterOffset)))
+        ? vec2(0.0)
+        : clamp(cam.u_JitterOffset, vec2(-1.0), vec2(1.0));
+    vec2 rPos = uv * renderSizeF - 0.5;
+    vec2 rSamplePos = rPos + jitterPx;
+    ivec2 centerRC = clamp(ivec2(floor(rPos + 0.5)), ivec2(0), rMax);
+
+    // 1. Software 2x2 jitter-aware bilinear reconstruction (works with pointSampler at any ratio).
+    ivec2 baseRC = ivec2(floor(rSamplePos));
+    vec2 f = clamp(rSamplePos - vec2(baseRC), vec2(0.0), vec2(1.0));
+    ivec2 r00 = clamp(baseRC,                ivec2(0), rMax);
+    ivec2 r10 = clamp(baseRC + ivec2(1, 0),  ivec2(0), rMax);
+    ivec2 r01 = clamp(baseRC + ivec2(0, 1),  ivec2(0), rMax);
+    ivec2 r11 = clamp(baseRC + ivec2(1, 1),  ivec2(0), rMax);
+
+    vec3 c00 = SafeColor(texelFetch(u_QuarterColorMSAA, r00, 0).rgb);
+    vec3 c10 = SafeColor(texelFetch(u_QuarterColorMSAA, r10, 0).rgb);
+    vec3 c01 = SafeColor(texelFetch(u_QuarterColorMSAA, r01, 0).rgb);
+    vec3 c11 = SafeColor(texelFetch(u_QuarterColorMSAA, r11, 0).rgb);
+    vec3 currentColor = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+
+    float currentDepth = texelFetch(u_QuarterDepthMSAA, centerRC, 0).r;
+    float currentLinear = LinearizeDepth(currentDepth);
+
+    // 2. Closest-depth 3x3 motion dilation in render space.
+    ivec2 motionRC = centerRC;
+    if (pc.u_EnableMotionDilation != 0u) {
+        float bestDepth = currentDepth;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                ivec2 nc = clamp(centerRC + ivec2(dx, dy), ivec2(0), rMax);
+                float d = texelFetch(u_QuarterDepthMSAA, nc, 0).r;
+                if (!isnan(d) && !isinf(d) && (isnan(bestDepth) || isinf(bestDepth) || IsNearer(d, bestDepth))) {
+                    bestDepth = d;
+                    motionRC = nc;
+                }
+            }
+        }
+    }
+
+    vec2 rawVel = texelFetch(u_Velocity, motionRC, 0).xy;
+    bool velFinite = !isnan(rawVel.x) && !isinf(rawVel.x) && !isnan(rawVel.y) && !isinf(rawVel.y);
+    vec2 scaledVel = velFinite ? (rawVel * cam.u_VelocityScale) : vec2(0.0);
+    velFinite = velFinite && !isnan(scaledVel.x) && !isinf(scaledVel.x) && !isnan(scaledVel.y) && !isinf(scaledVel.y);
+    vec2 velocity = velFinite ? clamp(scaledVel, vec2(-0.5), vec2(0.5)) : vec2(0.0);
+    bool velocityBad = !velFinite || isnan(uv.x) || isinf(uv.x) || isnan(uv.y) || isinf(uv.y);
+
+    vec2 rawHistoryUV = uv - velocity;
+    bool offScreen = rawHistoryUV.x < 0.0 || rawHistoryUV.x > 1.0 || rawHistoryUV.y < 0.0 || rawHistoryUV.y > 1.0;
+    vec2 minUV = 0.5 * pc.u_InvTargetResolution;
+    vec2 maxUV = vec2(1.0) - minUV;
+    vec2 historyUV = clamp(rawHistoryUV, minUV, maxUV);
+    bool historyUVBad = velocityBad || offScreen || isnan(historyUV.x) || isinf(historyUV.x) ||
+                        isnan(historyUV.y) || isinf(historyUV.y);
+
+    // 3. Linear-depth disocclusion & skybox transition test.
+    bool isDisoccluded = false;
+    bool historyValid = false;
+    float previousDepth = currentDepth;
+    float depthDelta = 0.0;
+    vec4 historyColor = vec4(0.0);
+    bool forceHistoryReset = (cam.u_CameraReserved & 16u) != 0u;
+    bool isStatic = false;
+
+    if (historyUVBad || pc.u_FrameIndex == 0u || forceHistoryReset) {
+        isDisoccluded = true;
+    } else if (pc.u_DebugView == 0u || pc.u_DebugView == 2u) {
+        ivec2 historyCoord = clamp(ivec2(historyUV * pc.u_TargetResolution), ivec2(0), targetSize - ivec2(1));
+        previousDepth = texelFetch(u_HistoryDepth, historyCoord, 0).r;
+        historyValid = previousDepth >= 0.0;
+        float prevLin = LinearizeDepth(previousDepth);
+        bool depthBad = !historyValid || isnan(currentLinear) || isinf(currentLinear) || isnan(prevLin) || isinf(prevLin);
+        depthDelta = depthBad ? 10.0 : abs(currentLinear - prevLin) / max(currentLinear, 1e-5);
+        bool currIsSky = (pc.u_DepthMode == 1u) ? (currentDepth <= 1e-6) : (currentDepth >= 1.0 - 1e-6);
+        bool prevIsSky = (pc.u_DepthMode == 1u) ? (previousDepth <= 1e-6) : (previousDepth >= 1.0 - 1e-6);
+        float linScale = (depthBad || isnan(currentLinear)) ? 1.0 : clamp(1.0 + 0.0005 * currentLinear, 1.0, 5.0);
+        float dynamicTolerance = pc.u_DepthTolerance * linScale;
+        isStatic = (dot(velocity, velocity) < 1e-9) && (depthDelta < 0.05 * pc.u_DepthTolerance);
+        if (depthBad || currIsSky != prevIsSky || (!currIsSky && depthDelta > dynamicTolerance)) {
+            isDisoccluded = true;
+        } else {
+            historyColor = textureLod(u_HistoryColor, historyUV, 0.0);
+            if (any(isnan(historyColor.rgb)) || any(isinf(historyColor.rgb))) {
+                isDisoccluded = true;
+            }
+        }
+    }
+
+    // 4. 3x3 render-space YCoCg variance clipping (anti-ghosting, Karis weighted, FP32 moments).
+    if (pc.u_DebugView == 0u && !isDisoccluded && historyValid && pc.u_EnableColorClamping != 0u) {
+        CBR_F16V3 colorMin = CBR_F16V3(CBR_F16_C(65000.0));
+        CBR_F16V3 colorMax = CBR_F16V3(CBR_F16_C(-65000.0));
+        vec3 m1 = vec3(0.0);
+        vec3 m2 = vec3(0.0);
+        float wSum = 0.0;
+        float sampleCount = 0.0;
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                ivec2 nc = clamp(centerRC + ivec2(dx, dy), ivec2(0), rMax);
+                vec3 rawCol = texelFetch(u_QuarterColorMSAA, nc, 0).rgb;
+                if (any(isnan(rawCol)) || any(isinf(rawCol))) continue;
+                CBR_F16V3 c16 = ToClampSpace16(max(rawCol, vec3(0.0)));
+                vec3 c = vec3(c16);
+                colorMin = min(colorMin, c16);
+                colorMax = max(colorMax, c16);
+                CBR_F16 luma16 = (pc.u_ColorSpace == 1u)
+                    ? max(CBR_F16_C(0.0), dot(c16, CBR_F16V3(CBR_F16_C(0.299), CBR_F16_C(0.587), CBR_F16_C(0.114))))
+                    : max(CBR_F16_C(0.0), c16.x);
+                float hdrWeight = 1.0 / (1.0 + float(luma16));
+                m1 += c * hdrWeight;
+                m2 += (c * c) * hdrWeight;
+                wSum += hdrWeight;
+                sampleCount += 1.0;
+            }
+        }
+
+        if (sampleCount >= 2.0 && wSum > 1e-4) {
+            vec3 mean = m1 / wSum;
+            vec3 rawStdDev = sqrt(max(vec3(0.0), (m2 / wSum) - (mean * mean)));
+            vec3 stdDev = max(rawStdDev, max(vec3(0.005), abs(mean) * 0.01));
+            float gamma = isStatic ? 2.0 : 1.25;
+            CBR_F16V3 mean16 = ClampColorF16(mean);
+            CBR_F16V3 ext16  = ClampColorF16(gamma * stdDev);
+            CBR_F16V3 vMin = max(colorMin, mean16 - ext16);
+            CBR_F16V3 vMax = max(vMin, min(colorMax, mean16 + ext16));
+            historyColor.rgb = FromClampSpace16(clamp(ToClampSpace16(historyColor.rgb), vMin, vMax));
+        }
+    }
+
+    // 5. Temporal resolve (keeps full render-res signal at any variable ratio).
+    vec3 finalColor = currentColor;
+    if (!isDisoccluded && historyValid) {
+        float w = clamp(pc.u_HistoryWeight, 0.0, 0.95);
+        finalColor = mix(currentColor, historyColor.rgb, w);
+    }
+    finalColor = SafeColor(finalColor);
+
+    // Optional 5-tap RCAS sharpening in FP32 to prevent bright HDR overflow.
+    if (cam.u_SharpeningStrength > 0.0 && pc.u_DebugView == 0u && (cam.u_CameraReserved & 32u) == 0u) {
+        vec3 rL = SafeColor(texelFetch(u_QuarterColorMSAA, clamp(centerRC + ivec2(-1, 0), ivec2(0), rMax), 0).rgb);
+        vec3 rR = SafeColor(texelFetch(u_QuarterColorMSAA, clamp(centerRC + ivec2( 1, 0), ivec2(0), rMax), 0).rgb);
+        vec3 rU = SafeColor(texelFetch(u_QuarterColorMSAA, clamp(centerRC + ivec2(0, -1), ivec2(0), rMax), 0).rgb);
+        vec3 rD = SafeColor(texelFetch(u_QuarterColorMSAA, clamp(centerRC + ivec2(0,  1), ivec2(0), rMax), 0).rgb);
+        vec3 mn4 = min(min(rL, rR), min(rU, rD));
+        vec3 mx4 = max(max(rL, rR), max(rU, rD));
+        vec3 mn5 = min(mn4, finalColor);
+        vec3 mx5 = max(mx4, finalColor);
+        vec3 amp = sqrt(clamp(min(max(mn5, vec3(0.0)), max(mx5 - mn5, vec3(0.0))) / max(mx5, vec3(1e-4)),
+                              vec3(0.0), vec3(1.0)));
+        float w = max(-0.1875 * clamp(cam.u_SharpeningStrength, 0.0, 1.0) * min(amp.r, min(amp.g, amp.b)), -0.1875);
+        vec3 sharpened = max((finalColor + w * (rL + rR + rU + rD)) / max(1.0 + 4.0 * w, 1e-3), vec3(0.0));
+        if (!any(isnan(sharpened)) && !any(isinf(sharpened))) {
+            finalColor = sharpened;
+        }
+    }
+
+    // 6. Debug views 1..7.
+    if (pc.u_DebugView == 1u) {
+        finalColor = isDisoccluded ? vec3(0.05) : vec3(1.0);
+    } else if (pc.u_DebugView == 2u) {
+        float t = clamp(depthDelta / max(pc.u_DepthTolerance, 1e-4), 0.0, 1.0);
+        finalColor = isDisoccluded ? vec3(1.0, 0.1, 0.1) : mix(vec3(0.1, 0.9, 0.1), vec3(1.0, 0.9, 0.1), t);
+    } else if (pc.u_DebugView == 3u) {
+        vec2 normVel = velocity * 20.0;
+        finalColor = vec3(clamp(normVel * 0.5 + 0.5, 0.0, 1.0), clamp(length(normVel), 0.0, 1.0));
+    } else if (pc.u_DebugView == 4u) {
+        finalColor = SafeColor(texelFetch(u_QuarterColorMSAA, centerRC, 0).rgb);
+    } else if (pc.u_DebugView == 5u) {
+        finalColor = currentColor;
+    } else if (pc.u_DebugView == 6u) {
+        vec3 hdr6 = max(finalColor * 1.15, vec3(0.0));
+        finalColor = hdr6 / (1.0 + hdr6);
+    } else if (pc.u_DebugView == 7u) {
+        finalColor = vec3(0.0, 0.0, 0.08);
+    }
+
+    finalColor = SafeColor(finalColor);
+    imageStore(u_OutputImage, pixelCoord, vec4(finalColor, 1.0));
+
+    float outDepth = currentDepth;
+    if (isnan(outDepth) || isinf(outDepth)) {
+        outDepth = (pc.u_DepthMode == 1u) ? 0.0 : 1.0;
+    }
+    imageStore(u_OutputDepth, pixelCoord, vec4(outDepth, 0.0, 0.0, 0.0));
+}

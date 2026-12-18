@@ -1221,6 +1221,24 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         }
     }
 
+    // Variable-ratio 1x Pre-Tonemap Temporal pipeline for FSR 2 Quality/Balanced/Performance slots
+    {
+        std::vector<std::filesystem::path> temporal1xPaths;
+        if (useFp16) {
+            appendSearchPaths(temporal1xPaths, "cbr_temporal_1x_fp16.spv");
+        }
+        appendSearchPaths(temporal1xPaths, "cbr_temporal_1x.spv");
+        void* pipeTemp1x = nullptr;
+        std::filesystem::path resolvedTemp1xPath;
+        size_t resolvedTemp1xBytes = 0u;
+        if (tryBuildPipeline(temporal1xPaths, &specInfo, pipeTemp1x, resolvedTemp1xPath, resolvedTemp1xBytes)) {
+            m_temporal1xPipeline = pipeTemp1x;
+            m_ownsTemporal1xPipeline = true;
+            CBR_LOG_INFO("Loaded variable-ratio 1x Pre-Tonemap Temporal SPIR-V shader: %s (%zu bytes)",
+                         resolvedTemp1xPath.string().c_str(), resolvedTemp1xBytes);
+        }
+    }
+
     CBR_LOG_INFO("Loaded Stage-1 Reconstruction SPIR-V shader from: %s (%zu bytes, kEnableICtCp=%u, MsaaSamples=%u, fp16Device=%d).",
                  resolvedShaderPath.string().c_str(), resolvedByteSize,
                  enableICtCp, RenderTargetManager::Get().GetDimensions().msaaSamples, useFp16 ? 1 : 0);
@@ -1525,6 +1543,11 @@ void ReconstructionPass::DestroyVulkanPipeline() {
     }
     m_presentPipeline = nullptr;
     m_ownsPresentPipeline = false;
+    if (m_ownsTemporal1xPipeline && m_temporal1xPipeline && pfnDestroyPipeline) {
+        pfnDestroyPipeline(m_device, m_temporal1xPipeline, nullptr);
+    }
+    m_temporal1xPipeline = nullptr;
+    m_ownsTemporal1xPipeline = false;
     if (m_ownsPipeline1x && m_pipeline1x && pfnDestroyPipeline) {
         pfnDestroyPipeline(m_device, m_pipeline1x, nullptr);
     }
@@ -1905,6 +1928,10 @@ void ReconstructionPass::Shutdown() {
     m_device = nullptr;
     m_vkPhysicalDevice = nullptr;
     m_pipeline = nullptr;
+    m_pipeline1x = nullptr;
+    m_ownsPipeline1x = false;
+    m_temporal1xPipeline = nullptr;
+    m_ownsTemporal1xPipeline = false;
     m_presentPipeline = nullptr;
     m_ownsPresentPipeline = false;
     m_pipelineLayout = nullptr;
@@ -3160,11 +3187,18 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
                                                         float jitterOffsetX, float jitterOffsetY,
                                                         float motionVectorScaleX, float motionVectorScaleY,
                                                         float cameraNear, float cameraFar, bool reset) {
-    if (!m_initialized.load() || !vkCommandBuffer || !m_pipeline1x || !m_pipelineLayout ||
+    void* fsr2Pipeline = m_temporal1xPipeline;
+    const bool isExact2x = (static_cast<uint64_t>(renderWidth) * 2u == static_cast<uint64_t>(outputWidth) &&
+                            static_cast<uint64_t>(renderHeight) * 2u == static_cast<uint64_t>(outputHeight));
+    if (!fsr2Pipeline && isExact2x) {
+        fsr2Pipeline = m_pipeline1x;
+    }
+    if (!m_initialized.load() || !vkCommandBuffer || !fsr2Pipeline || !m_pipelineLayout ||
         !m_descriptorsBound.load(std::memory_order_acquire) ||
         !RenderTargetManager::Get().AreVulkanResourcesCreated() ||
         !colorImage || !depthImage || !velocityImage || !outputImage ||
-        renderWidth == 0u || renderHeight == 0u || outputWidth == 0u || outputHeight == 0u) {
+        renderWidth == 0u || renderHeight == 0u || outputWidth == 0u || outputHeight == 0u ||
+        renderWidth > outputWidth || renderHeight > outputHeight) {
         return false;
     }
     if (!IsInFlightSlotRetired(frameIndex % kMaxInFlightFrames, frameIndex)) return false; // C-02 fail-open
@@ -3174,11 +3208,8 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
     if (dims.fullWidth != outputWidth || dims.fullHeight != outputHeight) {
         return false;
     }
-    // cbr_reconstruct_1x hardcodes the output/2 quarter mapping (LDS preload + parity
-    // mask). Only intercept exact 2x ratios; variable-ratio FSR2 (Quality/Balanced)
-    // falls through to the game's own FSR2 dispatch untouched.
-    if (static_cast<uint64_t>(renderWidth) * 2u != static_cast<uint64_t>(outputWidth) ||
-        static_cast<uint64_t>(renderHeight) * 2u != static_cast<uint64_t>(outputHeight)) {
+    // Without cbr_temporal_1x.spv, fall back to cbr_reconstruct_1x only on exact 2x ratios.
+    if (!m_temporal1xPipeline && !isExact2x) {
         return false;
     }
 
@@ -3311,7 +3342,7 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
     const uint32_t groupCountX = (outputWidth + kWorkgroupSizeX - 1u) / kWorkgroupSizeX;
     const uint32_t groupCountY = (outputHeight + kWorkgroupSizeY - 1u) / kWorkgroupSizeY;
 
-    pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipeline1x);
+    pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, fsr2Pipeline);
     const void* const descriptorSets[] = { activeSet };
     pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipelineLayout, 0, 1, descriptorSets, 0, nullptr);
     pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);

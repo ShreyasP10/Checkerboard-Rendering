@@ -23,16 +23,20 @@ DWORD WINAPI CBRInitThread(LPVOID /*lpParam*/) {
     }
 
     // Retry the hook installation itself (not just the trigger): the runtime for the configured
-    // API may load well after this plugin. Poll every 250 ms for up to 60 s, then give up quietly.
-    constexpr DWORD kIntervalMs = 250;
-    constexpr DWORD kMaxAttempts = 240; // 240 * 250 ms = 60 seconds
+    // API may load well after this plugin. Poll aggressively at 15 ms for the first ~5 s to catch
+    // vulkan-1.dll before RAGE populates its sampler cache, then fall back to 250 ms up to ~60 s.
+    constexpr DWORD kFastIntervalMs = 15;
+    constexpr DWORD kFastAttempts = 334;   // 334 * 15 ms ~= 5.0 seconds
+    constexpr DWORD kSlowIntervalMs = 250;
+    constexpr DWORD kSlowAttempts = 220;   // 220 * 250 ms = 55.0 seconds
+    constexpr DWORD kMaxAttempts = kFastAttempts + kSlowAttempts;
 
     for (DWORD attempt = 0; attempt < kMaxAttempts; ++attempt) {
         if (engine.TryInstallHooks()) {
             CBR_LOG_INFO("Graphics hooks installed after %lu attempt(s).", static_cast<unsigned long>(attempt + 1));
             return 0;
         }
-        Sleep(kIntervalMs);
+        Sleep(attempt < kFastAttempts ? kFastIntervalMs : kSlowIntervalMs);
     }
 
     CBR_LOG_WARN("Graphics hooks could not be installed within 60 s; CBR stays inactive.");
