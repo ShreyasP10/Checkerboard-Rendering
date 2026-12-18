@@ -2035,6 +2035,23 @@ int main() {
 
     // Variable-ratio 1x Pre-Tonemap FSR 2 Temporal subtest (42x21 -> 64x32, ~1.52x Quality ratio)
     if (!failed && std::filesystem::exists(spvDir / "cbr_temporal_1x.spv")) {
+        struct VkImageCreateInfoMin {
+            uint32_t        sType;
+            const void*     pNext;
+            uint32_t        flags;
+            uint32_t        imageType;
+            uint32_t        format;
+            VkExtent3DMin   extent;
+            uint32_t        mipLevels;
+            uint32_t        arrayLayers;
+            uint32_t        samples;
+            uint32_t        tiling;
+            uint32_t        usage;
+            uint32_t        sharingMode;
+            uint32_t        queueFamilyIndexCount;
+            const uint32_t* pQueueFamilyIndices;
+            uint32_t        initialLayout;
+        };
         using PFN_vkCreateImage = int (CBR_VK_CALL *)(void*, const VkImageCreateInfoMin*, const void*, void**);
         using PFN_vkDestroyImage = void (CBR_VK_CALL *)(void*, void*, const void*);
         using PFN_vkGetImageMemoryRequirements = void (CBR_VK_CALL *)(void*, void*, VkMemoryRequirementsMin*);
