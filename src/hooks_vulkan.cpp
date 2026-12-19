@@ -16,6 +16,7 @@
 #include "cbr/pattern_scanner.h"
 #include "cbr/reconstruction_pass.h"
 #include "cbr/render_target_manager.h"
+#include "cbr/ui_overlay.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -2919,6 +2920,39 @@ inline bool PrepareAndCopyQuarterInputs(void* commandBuffer,
     return outCopiedColor && outCopiedDepth;
 }
 
+static std::atomic<uint32_t> g_hudDrawnFrame{ ~0u };
+
+inline void TryDrawStandaloneHudOnSwapchain(void* commandBuffer,
+                                            const ResolvedSceneAttachments& resolved,
+                                            uint32_t w,
+                                            uint32_t h) {
+    if (!commandBuffer || !resolved.colorIsSwapchain || !resolved.colorImage ||
+        !UIOverlay::Get().IsVisible() || !ReconstructionPass::Get().IsHudReady()) {
+        return;
+    }
+    const auto dims = RenderTargetManager::Get().GetDimensions();
+    if (w != dims.fullWidth || h != dims.fullHeight) {
+        return;
+    }
+    // Preserve already-rendered scene (LoadOp=LOAD or HUD depth pass) and valid initial layout
+    if (resolved.colorInitialLayout == 0u || (resolved.colorLoadOp != 0u && resolved.depthImage == nullptr)) {
+        return;
+    }
+    const uint32_t swpUsage = g_swapchainUsage.load(std::memory_order_acquire);
+    if ((swpUsage & 0x00000003u /* TRANSFER_SRC | TRANSFER_DST */) != 0x00000003u) {
+        return;
+    }
+    const uint32_t curFrame = CBREngine::Get().GetCurrentFrameIndex();
+    if (g_hudDrawnFrame.exchange(curFrame, std::memory_order_acq_rel) == curFrame) {
+        return;
+    }
+    if (!ReconstructionPass::Get().ExecuteHudOverlayOnSwapchain(
+            commandBuffer, curFrame, resolved.colorImage, resolved.colorInitialLayout, w, h)) {
+        uint32_t expected = curFrame;
+        g_hudDrawnFrame.compare_exchange_strong(expected, ~0u, std::memory_order_release);
+    }
+}
+
 inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                                              const ResolvedSceneAttachments& resolved,
                                              uint32_t w,
@@ -3066,6 +3100,9 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                     zeroCopyVelEligible)) {
                 return;
             }
+            if (UIOverlay::Get().IsVisible() && ReconstructionPass::Get().IsHudReady()) {
+                g_hudDrawnFrame.store(snap.frameIndex, std::memory_order_release);
+            }
             CBREngine::Get().SetLastStageDurationsMs(
                 ReconstructionPass::Get().GetLastDispatchDurationMs(),
                 ReconstructionPass::Get().GetLastPresentDurationMs());
@@ -3117,6 +3154,9 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
             return;
         }
 
+        if (UIOverlay::Get().IsVisible() && ReconstructionPass::Get().IsHudReady()) {
+            g_hudDrawnFrame.store(snap.frameIndex, std::memory_order_release);
+        }
         CBREngine::Get().SetLastStageDurationsMs(
             0.0f,
             ReconstructionPass::Get().GetLastPresentDurationMs());
@@ -3290,7 +3330,9 @@ template <typename OrigFn>
 inline void HandleBeginRenderPassCommon(void* commandBuffer, const void* pRenderPassBegin, OrigFn&& callOrig) {
     BeginPassQualifyResult q{};
 
-    if (pRenderPassBegin && CBREngine::Get().IsEnabled()) {
+    const bool cbrOn = CBREngine::Get().IsEnabled();
+    const bool hudOn = UIOverlay::Get().IsVisible();
+    if (pRenderPassBegin && (cbrOn || hudOn)) {
         uint32_t sType = 0;
         std::memcpy(&sType, pRenderPassBegin, sizeof(sType));
         constexpr uint32_t kVkStructureTypeRenderPassBeginInfo = 43;
@@ -3343,9 +3385,16 @@ inline void HandleBeginRenderPassCommon(void* commandBuffer, const void* pRender
             const bool candidateAllowed = resolved.rpTracked
                 ? resolved.rpCandidateGeometryPass
                 : (!resolved.rpRegistryNonEmpty && !resolved.colorIsSwapchain && hasHdrAndDepth);
-            q = PrepareCandidatePassBegin(commandBuffer, info.renderPass, info.framebuffer, w, h, resolved, matching, candidateAllowed);
+            if (cbrOn) {
+                q = PrepareCandidatePassBegin(commandBuffer, info.renderPass, info.framebuffer, w, h, resolved, matching, candidateAllowed);
+            }
             if (matching && w == dims.fullWidth && h == dims.fullHeight && resolved.colorIsSwapchain) {
-                TryConsumeNativeQuarterComposite(commandBuffer, resolved, w, h);
+                if (cbrOn) {
+                    TryConsumeNativeQuarterComposite(commandBuffer, resolved, w, h);
+                }
+                if (hudOn) {
+                    TryDrawStandaloneHudOnSwapchain(commandBuffer, resolved, w, h);
+                }
             }
         }
     }
@@ -3421,6 +3470,7 @@ inline void HandleBeginRenderingCommon(void* commandBuffer, const void* pRenderi
             q = PrepareCandidatePassBegin(commandBuffer, nullptr, nullptr, w, h, resolved, matching, hasHdrAndDepth);
             if (matching && w == dims.fullWidth && h == dims.fullHeight && resolved.colorIsSwapchain) {
                 TryConsumeNativeQuarterComposite(commandBuffer, resolved, w, h);
+                TryDrawStandaloneHudOnSwapchain(commandBuffer, resolved, w, h);
             }
         }
     }

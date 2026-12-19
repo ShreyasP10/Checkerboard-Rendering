@@ -1263,6 +1263,151 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             CBR_LOG_WARN("Stage-2 shader 'cbr_guided_present.spv' not found; guided present composite unavailable.");
         }
     }
+    struct HudUniformData {
+        uint32_t targetWidth;
+        uint32_t targetHeight;
+        uint32_t panelX;
+        uint32_t panelY;
+        uint32_t panelW;
+        uint32_t panelH;
+        uint32_t scale;
+        uint32_t lineCount;
+        uint32_t accentRgba;
+        uint32_t cols;
+        uint32_t pad0;
+        uint32_t pad1;
+        uint32_t chars[10][8];
+    };
+    static_assert(sizeof(HudUniformData) == 368, "HudUniformData std140 ABI mismatch");
+
+    // Optional Right-Side In-Game HUD Overlay pipeline (cbr_hud_overlay.spv; zero external dependencies)
+    {
+        std::vector<std::filesystem::path> hudPaths;
+        appendSearchPaths(hudPaths, "cbr_hud_overlay.spv");
+        std::vector<uint32_t> hudSpv;
+        std::filesystem::path resolvedHudPath;
+        for (const auto& spvPath : hudPaths) {
+            std::error_code ec;
+            if (!std::filesystem::exists(spvPath, ec)) continue;
+            hudSpv = LoadSpvFile(spvPath);
+            if (!hudSpv.empty()) {
+                resolvedHudPath = spvPath;
+                break;
+            }
+        }
+        auto pfnCreateDescriptorPoolHud = reinterpret_cast<PFN_vkCreateDescriptorPool>(resolveDeviceFunc("vkCreateDescriptorPool"));
+        auto pfnAllocateDescriptorSetsHud = reinterpret_cast<PFN_vkAllocateDescriptorSets>(resolveDeviceFunc("vkAllocateDescriptorSets"));
+        if (!hudSpv.empty() && pfnCreateDescriptorSetLayout && pfnCreatePipelineLayout &&
+            pfnCreateDescriptorPoolHud && pfnAllocateDescriptorSetsHud) {
+            MinimalVkDescriptorSetLayoutBinding hudBindings[2]{};
+            hudBindings[0].binding = 0u;
+            hudBindings[0].descriptorType = kVkDescriptorTypeStorageImage;
+            hudBindings[0].descriptorCount = 1u;
+            hudBindings[0].stageFlags = kVkShaderStageComputeBit;
+            hudBindings[1].binding = 1u;
+            hudBindings[1].descriptorType = kVkDescriptorTypeUniformBuffer;
+            hudBindings[1].descriptorCount = 1u;
+            hudBindings[1].stageFlags = kVkShaderStageComputeBit;
+
+            MinimalVkDescriptorSetLayoutCreateInfo hudDsInfo{};
+            hudDsInfo.sType = kVkStructureTypeDescriptorSetLayoutCreateInfo;
+            hudDsInfo.bindingCount = 2u;
+            hudDsInfo.pBindings = hudBindings;
+
+            void* hudDsLayout = nullptr;
+            if (pfnCreateDescriptorSetLayout(m_device, &hudDsInfo, nullptr, &hudDsLayout) == 0 && hudDsLayout) {
+                MinimalVkPipelineLayoutCreateInfo hudPlInfo{};
+                hudPlInfo.sType = kVkStructureTypePipelineLayoutCreateInfo;
+                hudPlInfo.setLayoutCount = 1u;
+                hudPlInfo.pSetLayouts = &hudDsLayout;
+
+                void* hudPipeLayout = nullptr;
+                if (pfnCreatePipelineLayout(m_device, &hudPlInfo, nullptr, &hudPipeLayout) == 0 && hudPipeLayout) {
+                    MinimalVkShaderModuleCreateInfo smCreate{};
+                    smCreate.sType = kVkStructureTypeShaderModuleCreateInfo;
+                    smCreate.codeSize = hudSpv.size() * sizeof(uint32_t);
+                    smCreate.pCode = hudSpv.data();
+                    void* smHandle = nullptr;
+                    if (pfnCreateShaderModule(m_device, &smCreate, nullptr, &smHandle) == 0 && smHandle) {
+                        MinimalVkComputePipelineCreateInfo cpInfo{};
+                        cpInfo.sType = kVkStructureTypeComputePipelineCreateInfo;
+                        cpInfo.stage.sType = kVkStructureTypePipelineShaderStageCreateInfo;
+                        cpInfo.stage.stage = kVkShaderStageComputeBit;
+                        cpInfo.stage.module = smHandle;
+                        cpInfo.stage.pName = "main";
+                        cpInfo.layout = hudPipeLayout;
+                        cpInfo.basePipelineIndex = -1;
+                        void* hudPipe = nullptr;
+                        const int cpRes = pfnCreateComputePipelines(m_device, nullptr, 1, &cpInfo, nullptr, &hudPipe);
+                        pfnDestroyShaderModule(m_device, smHandle, nullptr);
+                        if (cpRes == 0 && hudPipe) {
+                            MinimalVkDescriptorPoolSize hudPoolSizes[2]{};
+                            hudPoolSizes[0].type = kVkDescriptorTypeStorageImage;
+                            hudPoolSizes[0].descriptorCount = kMaxInFlightFrames;
+                            hudPoolSizes[1].type = kVkDescriptorTypeUniformBuffer;
+                            hudPoolSizes[1].descriptorCount = kMaxInFlightFrames;
+                            MinimalVkDescriptorPoolCreateInfo hudPoolInfo{};
+                            hudPoolInfo.sType = kVkStructureTypeDescriptorPoolCreateInfo;
+                            hudPoolInfo.maxSets = kMaxInFlightFrames;
+                            hudPoolInfo.poolSizeCount = 2u;
+                            hudPoolInfo.pPoolSizes = hudPoolSizes;
+                            void* hudPool = nullptr;
+                            if (pfnCreateDescriptorPoolHud(m_device, &hudPoolInfo, nullptr, &hudPool) == 0 && hudPool) {
+                                void* hudLayouts[kMaxInFlightFrames]{};
+                                for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) hudLayouts[s] = hudDsLayout;
+                                MinimalVkDescriptorSetAllocateInfo hudAlloc{};
+                                hudAlloc.sType = kVkStructureTypeDescriptorSetAllocateInfo;
+                                hudAlloc.descriptorPool = hudPool;
+                                hudAlloc.descriptorSetCount = kMaxInFlightFrames;
+                                hudAlloc.pSetLayouts = hudLayouts;
+                                if (pfnAllocateDescriptorSetsHud(m_device, &hudAlloc, m_hudDescriptorSets) == 0 &&
+                                    m_hudDescriptorSets[0]) {
+                                    m_hudDescriptorSetLayout = hudDsLayout;
+                                    m_hudPipelineLayout = hudPipeLayout;
+                                    m_hudPipeline = hudPipe;
+                                    m_ownsHudPipeline = true;
+                                    m_hudDescriptorPool = hudPool;
+                                    CBR_LOG_INFO("Loaded Right-Side HUD Overlay SPIR-V shader: %s (%zu bytes)",
+                                                 resolvedHudPath.string().c_str(), hudSpv.size() * sizeof(uint32_t));
+                                } else {
+                                    if (auto pfnDestroyPool = reinterpret_cast<PFN_vkDestroyDescriptorPool>(resolveDeviceFunc("vkDestroyDescriptorPool"))) {
+                                        pfnDestroyPool(m_device, hudPool, nullptr);
+                                    }
+                                    if (auto pfnDestroyPipe = reinterpret_cast<PFN_vkDestroyPipeline>(resolveDeviceFunc("vkDestroyPipeline"))) {
+                                        pfnDestroyPipe(m_device, hudPipe, nullptr);
+                                    }
+                                    if (auto pfnDestroyPL = reinterpret_cast<PFN_vkDestroyPipelineLayout>(resolveDeviceFunc("vkDestroyPipelineLayout"))) {
+                                        pfnDestroyPL(m_device, hudPipeLayout, nullptr);
+                                    }
+                                    if (pfnDestroyDescriptorSetLayout) pfnDestroyDescriptorSetLayout(m_device, hudDsLayout, nullptr);
+                                }
+                            } else {
+                                if (auto pfnDestroyPipe = reinterpret_cast<PFN_vkDestroyPipeline>(resolveDeviceFunc("vkDestroyPipeline"))) {
+                                    pfnDestroyPipe(m_device, hudPipe, nullptr);
+                                }
+                                if (auto pfnDestroyPL = reinterpret_cast<PFN_vkDestroyPipelineLayout>(resolveDeviceFunc("vkDestroyPipelineLayout"))) {
+                                    pfnDestroyPL(m_device, hudPipeLayout, nullptr);
+                                }
+                                if (pfnDestroyDescriptorSetLayout) pfnDestroyDescriptorSetLayout(m_device, hudDsLayout, nullptr);
+                            }
+                        } else {
+                            if (auto pfnDestroyPL = reinterpret_cast<PFN_vkDestroyPipelineLayout>(resolveDeviceFunc("vkDestroyPipelineLayout"))) {
+                                pfnDestroyPL(m_device, hudPipeLayout, nullptr);
+                            }
+                            if (pfnDestroyDescriptorSetLayout) pfnDestroyDescriptorSetLayout(m_device, hudDsLayout, nullptr);
+                        }
+                    } else {
+                        if (auto pfnDestroyPL = reinterpret_cast<PFN_vkDestroyPipelineLayout>(resolveDeviceFunc("vkDestroyPipelineLayout"))) {
+                            pfnDestroyPL(m_device, hudPipeLayout, nullptr);
+                        }
+                        if (pfnDestroyDescriptorSetLayout) pfnDestroyDescriptorSetLayout(m_device, hudDsLayout, nullptr);
+                    }
+                } else {
+                    if (pfnDestroyDescriptorSetLayout) pfnDestroyDescriptorSetLayout(m_device, hudDsLayout, nullptr);
+                }
+            }
+        }
+    }
     auto pfnCreateDescriptorPool = reinterpret_cast<PFN_vkCreateDescriptorPool>(resolveDeviceFunc("vkCreateDescriptorPool"));
     auto pfnAllocateDescriptorSets = reinterpret_cast<PFN_vkAllocateDescriptorSets>(resolveDeviceFunc("vkAllocateDescriptorSets"));
     void* descriptorPool = nullptr;
@@ -1400,6 +1545,54 @@ bool ReconstructionPass::CreateVulkanPipeline() {
 
         createHostVisibleUbo(m_cameraUboBuffer, m_cameraUboMemory, m_cameraUboMapped);
         createHostVisibleUbo(m_presentCameraUboBuffer, m_presentCameraUboMemory, m_presentCameraUboMapped);
+
+        if (m_hudPipeline && m_vkPhysicalDevice && pfnGetPhysMemProps) {
+            MinimalVkBufferCreateInfo hBufInfo{};
+            hBufInfo.sType = kVkStructureTypeBufferCreateInfo;
+            hBufInfo.size = static_cast<uint64_t>(kMaxInFlightFrames * kHudUboSlotStride);
+            hBufInfo.usage = kVkBufferUsageUniformBufferBit;
+            hBufInfo.sharingMode = 0;
+            void* hBuf = nullptr;
+            if (pfnCreateBuffer(m_device, &hBufInfo, nullptr, &hBuf) == 0 && hBuf) {
+                MinimalVkMemoryRequirements hReqs{};
+                pfnGetBufMemReqs(m_device, hBuf, &hReqs);
+                MinimalVkPhysMemoryProps hProps{};
+                pfnGetPhysMemProps(m_vkPhysicalDevice, &hProps);
+                uint32_t hMemType = UINT32_MAX;
+                for (uint32_t i = 0u; i < hProps.memoryTypeCount; ++i) {
+                    if ((hReqs.memoryTypeBits & (1u << i)) &&
+                        (hProps.memoryTypes[i].propertyFlags & kVkMemoryPropertyHostVisibleCoherentBits) ==
+                            kVkMemoryPropertyHostVisibleCoherentBits) {
+                        hMemType = i;
+                        break;
+                    }
+                }
+                if (hMemType != UINT32_MAX) {
+                    MinimalVkMemoryAllocateInfo hAlloc{};
+                    hAlloc.sType = kVkStructureTypeMemoryAllocateInfo;
+                    hAlloc.allocationSize = hReqs.size;
+                    hAlloc.memoryTypeIndex = hMemType;
+                    void* hMem = nullptr;
+                    if (pfnAllocMem(m_device, &hAlloc, nullptr, &hMem) == 0 && hMem) {
+                        void* hMapped = nullptr;
+                        if (pfnBindBufMem(m_device, hBuf, hMem, 0) == 0 &&
+                            pfnMapMem(m_device, hMem, 0, kMaxInFlightFrames * kHudUboSlotStride, 0, &hMapped) == 0 && hMapped) {
+                            std::memset(hMapped, 0, kMaxInFlightFrames * kHudUboSlotStride);
+                            m_hudUboBuffer = hBuf;
+                            m_hudUboMemory = hMem;
+                            m_hudUboMapped = hMapped;
+                        } else {
+                            if (pfnFreeMem) pfnFreeMem(m_device, hMem, nullptr);
+                            if (pfnDestroyBuffer) pfnDestroyBuffer(m_device, hBuf, nullptr);
+                        }
+                    } else {
+                        if (pfnDestroyBuffer) pfnDestroyBuffer(m_device, hBuf, nullptr);
+                    }
+                } else {
+                    if (pfnDestroyBuffer) pfnDestroyBuffer(m_device, hBuf, nullptr);
+                }
+            }
+        }
     }
 
     // Create double-buffered 2-timestamp VkQueryPool instances for GPU dispatch duration telemetry (Item M-05)
@@ -1517,6 +1710,7 @@ void ReconstructionPass::DestroyVulkanPipeline() {
     };
     destroyHostVisibleUbo(m_cameraUboBuffer, m_cameraUboMemory, m_cameraUboMapped);
     destroyHostVisibleUbo(m_presentCameraUboBuffer, m_presentCameraUboMemory, m_presentCameraUboMapped);
+    destroyHostVisibleUbo(m_hudUboBuffer, m_hudUboMemory, m_hudUboMapped);
 
     for (uint32_t q = 0u; q < kMaxInFlightFrames; ++q) {
         if (m_vkQueryPools[q] && pfnDestroyQueryPool) {
@@ -1538,6 +1732,27 @@ void ReconstructionPass::DestroyVulkanPipeline() {
             m_presentDescriptorSets[1][s] = nullptr;
         }
     }
+    if (m_hudDescriptorPool && pfnDestroyDescriptorPool) {
+        pfnDestroyDescriptorPool(m_device, m_hudDescriptorPool, nullptr);
+        m_hudDescriptorPool = nullptr;
+        for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+            m_hudDescriptorSets[s] = nullptr;
+        }
+    }
+    if (m_ownsHudPipeline && m_hudPipeline && pfnDestroyPipeline) {
+        pfnDestroyPipeline(m_device, m_hudPipeline, nullptr);
+    }
+    m_hudPipeline = nullptr;
+    m_ownsHudPipeline = false;
+    if (m_hudPipelineLayout && pfnDestroyPipelineLayout) {
+        pfnDestroyPipelineLayout(m_device, m_hudPipelineLayout, nullptr);
+        m_hudPipelineLayout = nullptr;
+    }
+    if (m_hudDescriptorSetLayout && pfnDestroyDescriptorSetLayout) {
+        pfnDestroyDescriptorSetLayout(m_device, m_hudDescriptorSetLayout, nullptr);
+        m_hudDescriptorSetLayout = nullptr;
+    }
+    m_hudDescriptorsBound.store(false, std::memory_order_release);
     if (m_ownsPresentPipeline && m_presentPipeline && pfnDestroyPipeline) {
         pfnDestroyPipeline(m_device, m_presentPipeline, nullptr);
     }
@@ -1934,6 +2149,20 @@ void ReconstructionPass::Shutdown() {
     m_ownsTemporal1xPipeline = false;
     m_presentPipeline = nullptr;
     m_ownsPresentPipeline = false;
+    m_hudPipeline = nullptr;
+    m_ownsHudPipeline = false;
+    m_hudPipelineLayout = nullptr;
+    m_hudDescriptorSetLayout = nullptr;
+    m_hudDescriptorPool = nullptr;
+    for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+        m_hudDescriptorSets[s] = nullptr;
+    }
+    m_hudUboBuffer = nullptr;
+    m_hudUboMemory = nullptr;
+    m_hudUboMapped = nullptr;
+    m_hudDescriptorsBound.store(false, std::memory_order_release);
+    m_lastZeroCopyActive.store(false, std::memory_order_relaxed);
+    m_lastFsr2Active.store(false, std::memory_order_relaxed);
     m_pipelineLayout = nullptr;
     m_descriptorSetLayout = nullptr;
     m_descriptorPool = nullptr;
@@ -2216,8 +2445,47 @@ bool ReconstructionPass::UpdateVulkanPingPongDescriptors(void* quarterColorView,
     }
     m_presentDescriptorsBound.store(presentBound, std::memory_order_release);
 
-    CBR_LOG_INFO("ReconstructionPass: Dual ping-pong Vulkan descriptor sets (Set 0 & 1 x %u slots) updated (presentComposite=%d).",
-                 kMaxInFlightFrames, presentBound ? 1 : 0);
+    bool hudBound = false;
+    if (m_hudPipeline && m_hudDescriptorSets[0] && m_hudUboBuffer &&
+        RenderTargetManager::Get().AreVulkanResourcesCreated()) {
+        const auto& rtmRes = RenderTargetManager::Get().GetVulkanResources();
+        if (rtmRes.presentOut.view) {
+            MinimalVkDescriptorImageInfo hudImgInfo{ nullptr, rtmRes.presentOut.view, kVkImageLayoutGeneral };
+            MinimalVkDescriptorBufferInfo hudBufInfos[kMaxInFlightFrames]{};
+            MinimalVkWriteDescriptorSet hudWrites[2u * kMaxInFlightFrames]{};
+            uint32_t wCount = 0u;
+            for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+                if (!m_hudDescriptorSets[s]) continue;
+                hudBufInfos[s].buffer = m_hudUboBuffer;
+                hudBufInfos[s].offset = static_cast<uint64_t>(s * kHudUboSlotStride);
+                hudBufInfos[s].range  = 368u;
+
+                hudWrites[wCount].sType = kVkStructureTypeWriteDescriptorSet;
+                hudWrites[wCount].dstSet = m_hudDescriptorSets[s];
+                hudWrites[wCount].dstBinding = 0u;
+                hudWrites[wCount].descriptorCount = 1u;
+                hudWrites[wCount].descriptorType = kVkDescriptorTypeStorageImage;
+                hudWrites[wCount].pImageInfo = &hudImgInfo;
+                ++wCount;
+
+                hudWrites[wCount].sType = kVkStructureTypeWriteDescriptorSet;
+                hudWrites[wCount].dstSet = m_hudDescriptorSets[s];
+                hudWrites[wCount].dstBinding = 1u;
+                hudWrites[wCount].descriptorCount = 1u;
+                hudWrites[wCount].descriptorType = kVkDescriptorTypeUniformBuffer;
+                hudWrites[wCount].pBufferInfo = &hudBufInfos[s];
+                ++wCount;
+            }
+            if (wCount > 0u) {
+                pfnUpdateDescriptorSets(m_device, wCount, hudWrites, 0u, nullptr);
+                hudBound = true;
+            }
+        }
+    }
+    m_hudDescriptorsBound.store(hudBound, std::memory_order_release);
+
+    CBR_LOG_INFO("ReconstructionPass: Dual ping-pong Vulkan descriptor sets (Set 0 & 1 x %u slots) updated (presentComposite=%d, hud=%d).",
+                 kMaxInFlightFrames, presentBound ? 1 : 0, hudBound ? 1 : 0);
     return true;
 }
 
@@ -3142,6 +3410,15 @@ bool ReconstructionPass::ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer
     pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
     RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY, 1u);
 
+    if (IsHudReady() && m_hudProvider.load(std::memory_order_acquire) != nullptr) {
+        const VulkanImageTransition hudPre{
+            res.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutGeneral,
+            kVkAccessShaderWriteBit, kVkAccessShaderReadBit | kVkAccessShaderWriteBit, res.presentOut.aspectMask
+        };
+        TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageComputeShaderBit, kVkPipelineStageComputeShaderBit, &hudPre, 1u);
+        RecordHudOverlayOnPresentOut(vkCommandBuffer, frameIndex);
+    }
+
     // Barrier #3: presentOut GENERAL -> TRANSFER_SRC_OPTIMAL
     const VulkanImageTransition preFinalBlit{
         res.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutTransferSrcOptimal,
@@ -3404,6 +3681,7 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
                             kVkPipelineStageTransferBit | kVkPipelineStageComputeShaderBit,
                             postDstStage,
                             post, postCount);
+    m_lastFsr2Active.store(true, std::memory_order_relaxed);
     return true;
 }
 
@@ -3866,6 +4144,8 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
                             midDstStage,
                             midStage, midCount);
 
+    m_lastFsr2Active.store(false, std::memory_order_relaxed);
+    m_lastZeroCopyActive.store(zeroCopyActive, std::memory_order_relaxed);
     // Stage 2: Guided Present Composite (bind 1920x1080 Sony CBR history + graded guide -> presentOut)
     const uint32_t uboSlot = frameIndex % kMaxInFlightFrames;
     void* presentUboBase = m_presentCameraUboMapped ? m_presentCameraUboMapped : m_cameraUboMapped;
@@ -3885,6 +4165,15 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipelineLayout, 0, 1, descriptorSets, 0, nullptr);
     pfnCmdPushConstants(vkCommandBuffer, m_pipelineLayout, kVkShaderStageComputeBit, 0, sizeof(pushConstants), &pushConstants);
     RecordDispatchWithGpuTimer(vkCommandBuffer, frameIndex, groupCountX, groupCountY, 1u);
+
+    if (IsHudReady() && m_hudProvider.load(std::memory_order_acquire) != nullptr) {
+        const VulkanImageTransition hudPre{
+            res.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutGeneral,
+            kVkAccessShaderWriteBit, kVkAccessShaderReadBit | kVkAccessShaderWriteBit, res.presentOut.aspectMask
+        };
+        TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageComputeShaderBit, kVkPipelineStageComputeShaderBit, &hudPre, 1u);
+        RecordHudOverlayOnPresentOut(vkCommandBuffer, frameIndex);
+    }
 
     // Barrier #3: presentOut GENERAL -> TRANSFER_SRC_OPTIMAL
     const VulkanImageTransition preFinalBlit{
@@ -3921,6 +4210,198 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     return true;
 }
 
+
+void ReconstructionPass::ComputeHudPanelRect(uint32_t targetWidth, uint32_t targetHeight,
+                                             uint32_t& outX, uint32_t& outY,
+                                             uint32_t& outW, uint32_t& outH,
+                                             uint32_t& outScale) {
+    constexpr uint32_t kBaseW = kHudMaxCols * 6u + 16u;  // 196 px
+    constexpr uint32_t kBaseH = kHudMaxLines * 10u + 12u; // 112 px
+    uint32_t scale = (targetHeight >= 1800u) ? 3u : ((targetHeight >= 900u) ? 2u : 1u);
+    uint32_t margin = (targetHeight >= 1800u) ? 32u : 20u;
+    if (kBaseW * scale + margin > targetWidth || kBaseH * scale + margin > targetHeight) {
+        scale = 1u;
+        margin = 12u;
+    }
+    uint32_t panelW = kBaseW * scale;
+    uint32_t panelH = kBaseH * scale;
+    if (panelW > targetWidth) panelW = targetWidth;
+    if (panelH > targetHeight) panelH = targetHeight;
+    if (targetWidth <= 128u || targetHeight <= 64u) {
+        // Compact right-half placement for tiny headless test targets (e.g. 64x32)
+        panelW = targetWidth / 2u;
+        panelH = targetHeight;
+        margin = 0u;
+    }
+    outScale = scale;
+    outW = panelW;
+    outH = panelH;
+    outX = (targetWidth > panelW + margin) ? (targetWidth - margin - panelW) : (targetWidth - panelW);
+    outY = (targetHeight > panelH + margin) ? margin : 0u;
+}
+
+bool ReconstructionPass::RecordHudOverlayOnPresentOut(void* vkCommandBuffer, uint32_t frameIndex) {
+    auto provider = m_hudProvider.load(std::memory_order_acquire);
+    if (!vkCommandBuffer || !provider || !IsHudReady() ||
+        !m_hudPipelineLayout || !RenderTargetManager::Get().AreVulkanResourcesCreated()) {
+        return false;
+    }
+    HudOverlayPayload payload{};
+    if (!provider(payload) || !payload.visible || payload.lineCount == 0u) {
+        return false;
+    }
+    const auto dims = RenderTargetManager::Get().GetDimensions();
+    if (dims.fullWidth == 0u || dims.fullHeight == 0u) {
+        return false;
+    }
+    auto pfnCmdBindPipeline = m_pfnCmdBindPipeline;
+    auto pfnCmdBindDescriptorSets = m_pfnCmdBindDescriptorSets;
+    auto pfnCmdDispatch = m_pfnCmdDispatch;
+    if (!pfnCmdBindPipeline || !pfnCmdBindDescriptorSets || !pfnCmdDispatch) {
+        return false;
+    }
+
+    uint32_t panelX = 0u, panelY = 0u, panelW = 0u, panelH = 0u, scale = 1u;
+    ComputeHudPanelRect(dims.fullWidth, dims.fullHeight, panelX, panelY, panelW, panelH, scale);
+    if (panelW == 0u || panelH == 0u) {
+        return false;
+    }
+
+    struct HudUniformData {
+        uint32_t targetWidth;
+        uint32_t targetHeight;
+        uint32_t panelX;
+        uint32_t panelY;
+        uint32_t panelW;
+        uint32_t panelH;
+        uint32_t scale;
+        uint32_t lineCount;
+        uint32_t accentRgba;
+        uint32_t cols;
+        uint32_t pad0;
+        uint32_t pad1;
+        uint32_t chars[10][8];
+    } hud{};
+    static_assert(sizeof(hud) == 368, "HudUniformData std140 ABI mismatch");
+
+    hud.targetWidth  = dims.fullWidth;
+    hud.targetHeight = dims.fullHeight;
+    hud.panelX       = panelX;
+    hud.panelY       = panelY;
+    hud.panelW       = panelW;
+    hud.panelH       = panelH;
+    hud.scale        = scale;
+    hud.lineCount    = std::min(payload.lineCount, kHudMaxLines);
+    hud.accentRgba   = payload.accentRgba;
+    hud.cols         = kHudMaxCols;
+    for (uint32_t r = 0u; r < hud.lineCount; ++r) {
+        for (uint32_t c = 0u; c < kHudMaxCols; ++c) {
+            const uint8_t ch = static_cast<uint8_t>(payload.lines[r][c]);
+            if (ch == 0u) break;
+            hud.chars[r][c >> 2u] |= static_cast<uint32_t>(ch) << ((c & 3u) * 8u);
+        }
+    }
+
+    const uint32_t slot = frameIndex % kMaxInFlightFrames;
+    std::memcpy(static_cast<char*>(m_hudUboMapped) + slot * kHudUboSlotStride, &hud, sizeof(hud));
+
+    void* activeSet = m_hudDescriptorSets[slot] ? m_hudDescriptorSets[slot] : m_hudDescriptorSets[0];
+    if (!activeSet) {
+        return false;
+    }
+    pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, m_hudPipeline);
+    const void* const sets[] = { activeSet };
+    pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_hudPipelineLayout, 0u, 1u, sets, 0u, nullptr);
+    const uint32_t gx = (panelW + kWorkgroupSizeX - 1u) / kWorkgroupSizeX;
+    const uint32_t gy = (panelH + kWorkgroupSizeY - 1u) / kWorkgroupSizeY;
+    pfnCmdDispatch(vkCommandBuffer, gx, gy, 1u);
+    return true;
+}
+
+bool ReconstructionPass::ExecuteHudOverlayOnSwapchain(void* vkCommandBuffer, uint32_t frameIndex,
+                                                      void* swapchainImage, uint32_t swapchainInitialLayout,
+                                                      uint32_t swapchainWidth, uint32_t swapchainHeight) {
+    auto provider = m_hudProvider.load(std::memory_order_acquire);
+    if (!vkCommandBuffer || !swapchainImage || swapchainInitialLayout == 0u ||
+        !provider || !IsHudReady() ||
+        !RenderTargetManager::Get().AreVulkanResourcesCreated()) {
+        return false;
+    }
+    const auto dims = RenderTargetManager::Get().GetDimensions();
+    if (dims.fullWidth != swapchainWidth || dims.fullHeight != swapchainHeight) {
+        return false;
+    }
+    if (!IsInFlightSlotRetired(frameIndex % kMaxInFlightFrames, frameIndex)) {
+        return false;
+    }
+    const auto& res = RenderTargetManager::Get().GetVulkanResources();
+    if (!res.presentOut.image || !m_pfnCmdBlitImage) {
+        return false;
+    }
+
+    EnsureInitialLayoutsTransitioned(vkCommandBuffer);
+
+    uint32_t panelX = 0u, panelY = 0u, panelW = 0u, panelH = 0u, scale = 1u;
+    ComputeHudPanelRect(dims.fullWidth, dims.fullHeight, panelX, panelY, panelW, panelH, scale);
+    if (panelW == 0u || panelH == 0u) {
+        return false;
+    }
+
+    uint32_t srcSwpStage = kVkPipelineStageColorAttachmentOutputBit;
+    uint32_t srcSwpAccess = kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit;
+    StageAccessForLayout(swapchainInitialLayout, kVkImageAspectColorBit, srcSwpStage, srcSwpAccess);
+
+    const VulkanImageTransition toCopy[2] = {
+        { swapchainImage, swapchainInitialLayout, kVkImageLayoutTransferSrcOptimal,
+          srcSwpAccess, kVkAccessTransferReadBit, kVkImageAspectColorBit },
+        { res.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutTransferDstOptimal,
+          kVkAccessShaderWriteBit, kVkAccessTransferWriteBit, res.presentOut.aspectMask }
+    };
+    TransitionImageBarriers(vkCommandBuffer, srcSwpStage | kVkPipelineStageComputeShaderBit,
+                            kVkPipelineStageTransferBit, toCopy, 2u);
+
+    MinimalVkImageBlit region{};
+    region.srcSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+    region.srcOffsets[0]  = { static_cast<int32_t>(panelX), static_cast<int32_t>(panelY), 0 };
+    region.srcOffsets[1]  = { static_cast<int32_t>(panelX + panelW), static_cast<int32_t>(panelY + panelH), 1 };
+    region.dstSubresource = { res.presentOut.aspectMask, 0u, 0u, 1u };
+    region.dstOffsets[0]  = { static_cast<int32_t>(panelX), static_cast<int32_t>(panelY), 0 };
+    region.dstOffsets[1]  = { static_cast<int32_t>(panelX + panelW), static_cast<int32_t>(panelY + panelH), 1 };
+    m_pfnCmdBlitImage(vkCommandBuffer, swapchainImage, kVkImageLayoutTransferSrcOptimal,
+                      res.presentOut.image, kVkImageLayoutTransferDstOptimal, 1u, &region, 0u);
+
+    const VulkanImageTransition toHud[1] = {
+        { res.presentOut.image, kVkImageLayoutTransferDstOptimal, kVkImageLayoutGeneral,
+          kVkAccessTransferWriteBit, kVkAccessShaderReadBit | kVkAccessShaderWriteBit, res.presentOut.aspectMask }
+    };
+    TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, toHud, 1u);
+
+    const bool drew = RecordHudOverlayOnPresentOut(vkCommandBuffer, frameIndex);
+
+    const VulkanImageTransition toBlitBack[2] = {
+        { res.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutTransferSrcOptimal,
+          drew ? kVkAccessShaderWriteBit : kVkAccessShaderReadBit, kVkAccessTransferReadBit, res.presentOut.aspectMask },
+        { swapchainImage, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutTransferDstOptimal,
+          kVkAccessTransferReadBit, kVkAccessTransferWriteBit, kVkImageAspectColorBit }
+    };
+    TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageComputeShaderBit | kVkPipelineStageTransferBit,
+                            kVkPipelineStageTransferBit, toBlitBack, 2u);
+
+    if (drew) {
+        m_pfnCmdBlitImage(vkCommandBuffer, res.presentOut.image, kVkImageLayoutTransferSrcOptimal,
+                          swapchainImage, kVkImageLayoutTransferDstOptimal, 1u, &region, 0u);
+    }
+
+    const VulkanImageTransition restore[2] = {
+        { swapchainImage, kVkImageLayoutTransferDstOptimal, swapchainInitialLayout,
+          kVkAccessTransferWriteBit, srcSwpAccess, kVkImageAspectColorBit },
+        { res.presentOut.image, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutGeneral,
+          kVkAccessTransferReadBit, kVkAccessShaderWriteBit, res.presentOut.aspectMask }
+    };
+    TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageTransferBit,
+                            srcSwpStage | kVkPipelineStageComputeShaderBit, restore, 2u);
+    return drew;
+}
 
 void ReconstructionPass::DispatchVulkanTonemapPresent(void* vkCommandBuffer, uint32_t frameIndex,
                                                       uint32_t justWrittenHistoryIdx,

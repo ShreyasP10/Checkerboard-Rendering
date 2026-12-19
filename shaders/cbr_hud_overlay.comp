@@ -1,0 +1,184 @@
+#version 450 core
+
+/**
+ * RDR2 Checkerboard Rendering Mod (CBR) - Right-Side In-Game HUD Overlay Compute Shader
+ * Draws a compact, top-right anchored telemetry card directly onto RGBA8 presentOut
+ * using an embedded 5x7 ASCII bitmap font (ASCII 32..95). Zero external UI dependencies.
+ */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba8) uniform image2D u_HudImage;
+
+layout(std140, set = 0, binding = 1) uniform HudUniforms {
+    uint  u_TargetWidth;
+    uint  u_TargetHeight;
+    uint  u_PanelX;
+    uint  u_PanelY;
+    uint  u_PanelW;
+    uint  u_PanelH;
+    uint  u_Scale;
+    uint  u_LineCount;
+    uint  u_AccentRgba;
+    uint  u_Cols;
+    uint  u_Pad0;
+    uint  u_Pad1;
+    uvec4 u_Chars[20]; // 10 lines x 32 ASCII bytes (2 uvec4 = 8 uints per line)
+} hud;
+
+// 5x7 bitmap font for ASCII 32..95 (bit 4 = leftmost column, bit 0 = rightmost column).
+// Word 0 holds rows 0..3 (bytes 0..3); Word 1 holds rows 4..6 (bytes 0..2).
+const uvec2 kFont5x7[64] = uvec2[](
+    uvec2(0x00000000u, 0x00000000u), // 32 ' '
+    uvec2(0x00040404u, 0x00040004u), // 33 '!'
+    uvec2(0x00000A0Au, 0x00000000u), // 34 '"'
+    uvec2(0x0A1F0A0Au, 0x000A1F0Au), // 35 '#'
+    uvec2(0x0E140F04u, 0x00041E05u), // 36 '$'
+    uvec2(0x04021919u, 0x00131308u), // 37 '%'
+    uvec2(0x0814140Cu, 0x000D1215u), // 38 '&'
+    uvec2(0x00000404u, 0x00000000u), // 39 '''
+    uvec2(0x08080402u, 0x00020408u), // 40 '('
+    uvec2(0x02020408u, 0x00080402u), // 41 ')'
+    uvec2(0x0E150400u, 0x0000150Eu), // 42 '*'
+    uvec2(0x1F040400u, 0x00000404u), // 43 '+'
+    uvec2(0x00000000u, 0x00080404u), // 44 ','
+    uvec2(0x1F000000u, 0x00000000u), // 45 '-'
+    uvec2(0x00000000u, 0x00040000u), // 46 '.'
+    uvec2(0x04020100u, 0x00001008u), // 47 '/'
+    uvec2(0x1513110Eu, 0x000E1119u), // 48 '0'
+    uvec2(0x04040C04u, 0x000E0404u), // 49 '1'
+    uvec2(0x0201110Eu, 0x001F0804u), // 50 '2'
+    uvec2(0x0E01110Eu, 0x000E1101u), // 51 '3'
+    uvec2(0x120A0602u, 0x0002021Fu), // 52 '4'
+    uvec2(0x1E10101Fu, 0x000E1101u), // 53 '5'
+    uvec2(0x1E100806u, 0x000E1111u), // 54 '6'
+    uvec2(0x0402011Fu, 0x00080808u), // 55 '7'
+    uvec2(0x0E11110Eu, 0x000E1111u), // 56 '8'
+    uvec2(0x0F11110Eu, 0x000C0201u), // 57 '9'
+    uvec2(0x000C0C00u, 0x00000C0Cu), // 58 ':'
+    uvec2(0x000C0C00u, 0x0008040Cu), // 59 ';'
+    uvec2(0x08040201u, 0x00010204u), // 60 '<'
+    uvec2(0x001F0000u, 0x0000001Fu), // 61 '='
+    uvec2(0x02040810u, 0x00100804u), // 62 '>'
+    uvec2(0x0601110Eu, 0x00040004u), // 63 '?'
+    uvec2(0x1515110Eu, 0x000E1017u), // 64 '@'
+    uvec2(0x1F11110Eu, 0x00111111u), // 65 'A'
+    uvec2(0x1E11111Eu, 0x001E1111u), // 66 'B'
+    uvec2(0x1010110Eu, 0x000E1110u), // 67 'C'
+    uvec2(0x1111111Eu, 0x001E1111u), // 68 'D'
+    uvec2(0x1E10101Fu, 0x001F1010u), // 69 'E'
+    uvec2(0x1E10101Fu, 0x00101010u), // 70 'F'
+    uvec2(0x1710110Eu, 0x000F1111u), // 71 'G'
+    uvec2(0x1F111111u, 0x00111111u), // 72 'H'
+    uvec2(0x0404040Eu, 0x000E0404u), // 73 'I'
+    uvec2(0x02020207u, 0x000C1212u), // 74 'J'
+    uvec2(0x18141211u, 0x00111214u), // 75 'K'
+    uvec2(0x10101010u, 0x001F1010u), // 76 'L'
+    uvec2(0x151B1B11u, 0x00111111u), // 77 'M'
+    uvec2(0x15191911u, 0x00111313u), // 78 'N'
+    uvec2(0x1111110Eu, 0x000E1111u), // 79 'O'
+    uvec2(0x1E11111Eu, 0x00101010u), // 80 'P'
+    uvec2(0x1111110Eu, 0x000D1215u), // 81 'Q'
+    uvec2(0x1E11111Eu, 0x00111214u), // 82 'R'
+    uvec2(0x0E10110Fu, 0x001E1101u), // 83 'S'
+    uvec2(0x0404041Fu, 0x00040404u), // 84 'T'
+    uvec2(0x11111111u, 0x000E1111u), // 85 'U'
+    uvec2(0x11111111u, 0x00040A0Au), // 86 'V'
+    uvec2(0x15111111u, 0x000A1515u), // 87 'W'
+    uvec2(0x040A1111u, 0x0011110Au), // 88 'X'
+    uvec2(0x040A1111u, 0x00040404u), // 89 'Y'
+    uvec2(0x0402011Fu, 0x001F1008u), // 90 'Z'
+    uvec2(0x0808080Eu, 0x000E0808u), // 91 '['
+    uvec2(0x04081000u, 0x00000102u), // 92 '\'
+    uvec2(0x0202020Eu, 0x000E0202u), // 93 ']'
+    uvec2(0x00110A04u, 0x00000000u), // 94 '^'
+    uvec2(0x00000000u, 0x001F0000u)  // 95 '_'
+);
+
+uint GetCharCode(uint line, uint col) {
+    if (line >= 10u || col >= 32u) return 32u;
+    uint vecIdx = line * 2u + (col >> 4u);
+    uint wordIdx = (col >> 2u) & 3u;
+    uint word = hud.u_Chars[vecIdx][wordIdx];
+    uint ch = (word >> ((col & 3u) * 8u)) & 0xFFu;
+    if (ch >= 97u && ch <= 122u) ch -= 32u; // fold lowercase -> uppercase
+    if (ch < 32u || ch > 95u) ch = 32u;
+    return ch;
+}
+
+bool SampleGlyph(uint ch, uint gx, uint gy) {
+    if (gx >= 5u || gy >= 7u) return false;
+    uvec2 bits = kFont5x7[ch - 32u];
+    uint rowBits = (gy < 4u)
+        ? ((bits.x >> (gy * 8u)) & 0x1Fu)
+        : ((bits.y >> ((gy - 4u) * 8u)) & 0x1Fu);
+    return ((rowBits >> (4u - gx)) & 1u) != 0u;
+}
+
+void main() {
+    uint lx = gl_GlobalInvocationID.x;
+    uint ly = gl_GlobalInvocationID.y;
+    if (lx >= hud.u_PanelW || ly >= hud.u_PanelH) {
+        return;
+    }
+
+    uint px = hud.u_PanelX + lx;
+    uint py = hud.u_PanelY + ly;
+    if (px >= hud.u_TargetWidth || py >= hud.u_TargetHeight) {
+        return;
+    }
+
+    uint scale = max(hud.u_Scale, 1u);
+    ivec2 coord = ivec2(int(px), int(py));
+    vec4 dst = imageLoad(u_HudImage, coord);
+
+    vec3 accent = vec3(
+        float(hud.u_AccentRgba & 0xFFu),
+        float((hud.u_AccentRgba >> 8u) & 0xFFu),
+        float((hud.u_AccentRgba >> 16u) & 0xFFu)) / 255.0;
+
+    // Dark translucent background card
+    vec3 color = mix(dst.rgb, vec3(0.035, 0.055, 0.085), 0.80);
+
+    // Subtle 1-scaled-px outer border
+    bool onBorder = (lx < scale) || (ly < scale) ||
+                    (lx + scale >= hud.u_PanelW) || (ly + scale >= hud.u_PanelH);
+    if (onBorder) {
+        color = mix(color, accent, 0.45);
+    }
+
+    // Solid accent bar along left edge of the right-side card
+    if (lx < 3u * scale) {
+        color = accent;
+    }
+
+    // Text grid inside card padding
+    uint padX = 8u * scale;
+    uint padY = 6u * scale;
+    uint ux = lx / scale;
+    uint uy = ly / scale;
+    uint uPadX = 8u;
+    uint uPadY = 6u;
+    if (lx >= padX && ly >= padY && ux >= uPadX && uy >= uPadY) {
+        uint tx = ux - uPadX;
+        uint ty = uy - uPadY;
+        uint col = tx / 6u;
+        uint gx = tx % 6u;
+        uint row = ty / 10u;
+        uint gy = ty % 10u;
+
+        if (row < hud.u_LineCount && col < hud.u_Cols) {
+            uint ch = GetCharCode(row, col);
+            bool hit = SampleGlyph(ch, gx, gy);
+            bool shadow = (!hit && gx > 0u && gy > 0u) && SampleGlyph(ch, gx - 1u, gy - 1u);
+            if (shadow) {
+                color *= 0.45;
+            }
+            if (hit) {
+                color = (row == 0u) ? accent : vec3(0.94, 0.96, 1.0);
+            }
+        }
+    }
+
+    imageStore(u_HudImage, coord, vec4(clamp(color, vec3(0.0), vec3(1.0)), 1.0));
+}

@@ -2211,6 +2211,117 @@ int main() {
         if (fOut) pfnDestroyImage(device, fOut, nullptr); if (fOutM) pfnFreeMem(device, fOutM, nullptr);
     }
 
+    // Right-side HUD Overlay subtest (cbr_hud_overlay.spv; leaves left half untouched)
+    if (!failed && std::filesystem::exists(spvDir / "cbr_hud_overlay.spv")) {
+        static bool s_hudTestVisible = true;
+        auto hudMock = +[](cbr::ReconstructionPass::HudOverlayPayload& out) -> bool {
+            if (!s_hudTestVisible) return false;
+            out.visible = true;
+            out.lineCount = 3u;
+            out.accentRgba = 0xFF70E840u;
+            std::snprintf(out.lines[0], sizeof(out.lines[0]), "%s", "CBR HUD [F11/INS]");
+            std::snprintf(out.lines[1], sizeof(out.lines[1]), "%s", "MODE: 2X MSAA CBR");
+            std::snprintf(out.lines[2], sizeof(out.lines[2]), "%s", "FPS : 60.0 (16.7 MS)");
+            return true;
+        };
+
+        cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) { c.msaaSamples = 2; });
+        rtm.Initialize(kTargetW, kTargetH);
+        rtm.SetPreferredVulkanDepthFormat(kVkFormatD32Sfloat);
+        pass.SetVulkanFloat16Enabled(false);
+        pass.SetHudPayloadProvider(hudMock);
+
+        if (rtm.CreateVulkanResources(device, physDev) && pass.InitializeVulkan(device, physDev) && pass.IsHudReady()) {
+            const auto& rH = rtm.GetVulkanResources();
+            if (pass.UpdateVulkanPingPongDescriptors(
+                    rH.quarterColor.view, rH.quarterDepth.view,
+                    rH.historyColor[0].view, rH.historyDepth[0].view,
+                    rH.historyColor[1].view, rH.historyDepth[1].view,
+                    rH.velocity.view, rH.outputColor.view, rH.outputDepth.view,
+                    rH.linearSampler, rH.pointSampler)) {
+                pfnResetCmdBuf(cmdBuf, 0);
+                VkCommandBufferBeginInfoMin hb{ kVkStructureTypeCommandBufferBeginInfo, nullptr, kVkCommandBufferUsageOneTimeSubmitBit, nullptr };
+                pfnBeginCmdBuf(cmdBuf, &hb);
+                pass.EnsureInitialLayoutsTransitioned(cmdBuf);
+
+                // Clear presentOut to mid-gray (0.5, 0.5, 0.5, 1.0)
+                cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, rH.presentOut.image, 1u, kVkImageLayoutTransferDstOptimal,
+                    kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, 0x40u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
+                const VkClearColorValueMin grayClear{ { 0.5f, 0.5f, 0.5f, 1.0f } };
+                const VkImageSubresourceRangeMin fullRange{ kVkImageAspectColorBit, 0u, 1u, 0u, 1u };
+                pfnCmdClearColorImage(cmdBuf, rH.presentOut.image, kVkImageLayoutTransferDstOptimal, &grayClear, 1u, &fullRange);
+                cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, rH.presentOut.image, kVkImageLayoutTransferDstOptimal, 1u,
+                    kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, 0x60u /* RW */, kVkImageAspectColorBit);
+
+                s_hudTestVisible = false;
+                if (pass.RecordHudOverlayOnPresentOut(cmdBuf, 0u)) {
+                    std::cerr << "[FAIL] HUD overlay dispatched while hidden.\n";
+                    failed = true;
+                }
+                s_hudTestVisible = true;
+                if (!pass.RecordHudOverlayOnPresentOut(cmdBuf, 0u)) {
+                    std::cerr << "[FAIL] HUD overlay failed to dispatch while visible.\n";
+                    failed = true;
+                }
+
+                cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, rH.presentOut.image, 1u, kVkImageLayoutTransferSrcOptimal,
+                    kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, 0x40u, kVkAccessTransferReadBit, kVkImageAspectColorBit);
+                VkBufferImageCopyMin hCopy{};
+                hCopy.imageSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+                hCopy.imageExtent = { kTargetW, kTargetH, 1u };
+                pfnCmdCopyImageToBuffer(cmdBuf, rH.presentOut.image, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1u, &hCopy);
+                cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, rH.presentOut.image, kVkImageLayoutTransferSrcOptimal, 1u,
+                    kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferReadBit, 0x40u, kVkImageAspectColorBit);
+                pfnEndCmdBuf(cmdBuf);
+
+                VkSubmitInfoMin hSub{ kVkStructureTypeSubmitInfo, nullptr, 0u, nullptr, nullptr, 1u, &cmdBuf, 0u, nullptr };
+                pfnQueueSubmit(queue, 1u, &hSub, nullptr);
+                pfnQueueWaitIdle(queue);
+
+                uint32_t hx = 0u, hy = 0u, hw = 0u, hh = 0u, hs = 1u;
+                cbr::ReconstructionPass::ComputeHudPanelRect(kTargetW, kTargetH, hx, hy, hw, hh, hs);
+                void* hm = nullptr;
+                if (!failed && pfnMapMem(device, stagingMem, 0u, kStagingSize, 0u, &hm) == 0 && hm) {
+                    size_t leftUntouched = 0u, leftTotal = 0u, rightChanged = 0u, rightTotal = 0u;
+                    for (uint32_t y = 0u; y < kTargetH; ++y) {
+                        for (uint32_t x = 0u; x < kTargetW; ++x) {
+                            float px[4];
+                            LoadPresentPixel(hm, y * kTargetW + x, px);
+                            const bool isGray = (std::fabs(px[0] - 0.5f) < 0.03f &&
+                                                 std::fabs(px[1] - 0.5f) < 0.03f &&
+                                                 std::fabs(px[2] - 0.5f) < 0.03f);
+                            if (x < hx) {
+                                ++leftTotal;
+                                if (isGray) ++leftUntouched;
+                            } else if (x < hx + hw && y >= hy && y < hy + hh) {
+                                ++rightTotal;
+                                if (!isGray) ++rightChanged;
+                            }
+                        }
+                    }
+                    pfnUnmapMem(device, stagingMem);
+                    std::cout << "[INFO] Right-side HUD overlay subtest (panelX=" << hx << "): leftUntouched="
+                              << leftUntouched << "/" << leftTotal << ", rightChanged=" << rightChanged << "/" << rightTotal << ".\n";
+                    if (leftUntouched != leftTotal || rightChanged != rightTotal) {
+                        std::cerr << "[FAIL] Right-side HUD overlay geometry/blend check failed.\n";
+                        failed = true;
+                    }
+                } else {
+                    failed = true;
+                }
+            } else {
+                failed = true;
+            }
+        } else {
+            std::cerr << "[FAIL] Right-side HUD overlay subtest setup failed.\n";
+            failed = true;
+        }
+        pfnDeviceWaitIdle(device);
+        pass.SetHudPayloadProvider(nullptr);
+        pass.Shutdown();
+        rtm.DestroyVulkanResources();
+    }
+
     // Explicit FP16 SPIR-V live Vulkan validation when physical device exposes shaderFloat16
     if (!failed && std::filesystem::exists(spvDir / "cbr_reconstruct_fp16.spv") &&
         std::filesystem::exists(spvDir / "cbr_guided_present_fp16.spv")) {

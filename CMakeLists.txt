@@ -78,6 +78,7 @@ set(CBR_SHADERS
     ${CBR_SHADER_DIR}/cbr_reconstruct_quad.comp
     ${CBR_SHADER_DIR}/cbr_guided_present.comp
     ${CBR_SHADER_DIR}/cbr_temporal_1x.comp
+    ${CBR_SHADER_DIR}/cbr_hud_overlay.comp
     ${CBR_SHADER_DIR}/cbr_reconstruct.hlsl
     ${CBR_SHADER_DIR}/cbr_resolve_simple.comp
 )
@@ -160,7 +161,7 @@ set(CBR_COMPILED_SHADERS "")
 if(CBR_GLSLANG)
     # M-05/M-06: cbr_reconstruct_quad and cbr_resolve_simple are source-only (never loaded
     # by ReconstructionPass); do not compile/ship their SPIR-V.
-    foreach(shader cbr_reconstruct cbr_guided_present cbr_temporal_1x)
+    foreach(shader cbr_reconstruct cbr_guided_present cbr_temporal_1x cbr_hud_overlay)
         add_custom_command(
             OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/${shader}.spv
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
