@@ -9,6 +9,7 @@
 #include "cbr/config.h"
 #include "cbr/hooks.h"
 #include "cbr/hooks_fsr2.h"
+#include "cbr/reconstruction_pass.h"
 #include "cbr/render_target_manager.h"
 #include "cbr/ui_overlay.h"
 
