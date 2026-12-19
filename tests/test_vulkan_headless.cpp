@@ -2232,14 +2232,14 @@ int main() {
         pass.SetVulkanFloat16Enabled(false);
         pass.SetHudPayloadProvider(hudMock);
 
-        if (rtm.CreateVulkanResources(device, physDev) && pass.InitializeVulkan(device, physDev) && pass.IsHudReady()) {
+        if (rtm.CreateVulkanResources(device, physDev) && pass.InitializeVulkan(device, physDev)) {
             const auto& rH = rtm.GetVulkanResources();
             if (pass.UpdateVulkanPingPongDescriptors(
                     rH.quarterColor.view, rH.quarterDepth.view,
                     rH.historyColor[0].view, rH.historyDepth[0].view,
                     rH.historyColor[1].view, rH.historyDepth[1].view,
                     rH.velocity.view, rH.outputColor.view, rH.outputDepth.view,
-                    rH.linearSampler, rH.pointSampler)) {
+                    rH.linearSampler, rH.pointSampler) && pass.IsHudReady()) {
                 pfnResetCmdBuf(cmdBuf, 0);
                 VkCommandBufferBeginInfoMin hb{ kVkStructureTypeCommandBufferBeginInfo, nullptr, kVkCommandBufferUsageOneTimeSubmitBit, nullptr };
                 pfnBeginCmdBuf(cmdBuf, &hb);
