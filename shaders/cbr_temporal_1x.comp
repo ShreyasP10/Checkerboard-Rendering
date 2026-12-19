@@ -13,11 +13,12 @@
 /**
  * RDR2 Checkerboard Rendering Mod (CBR) - Variable-Ratio 1x Pre-Tonemap Temporal Upscaler
  * Target: Vulkan SPIR-V (ABI-compatible with m_pipelineLayout / descriptor set 0)
- * Dynamic 18x18 max packed-FP16 color + FP32 depth LDS tile (3,888 B):
- *   - 960x540 -> 1080p (Performance): preloads ~12x12 texels (1 pass/thread)
- *   - 1129x635 -> 1080p (Balanced):   preloads ~13x13 texels (1 pass/thread)
- *   - 1280x720 -> 1080p (Quality):    preloads ~15x15 texels (1 pass/thread)
- *   - 1920x1080 -> 1080p (Native):    clamps to 18x18 (2 passes, apron texelFetch fallback)
+ * Dynamic 18x18 max packed-FP16 color + FP32 depth LDS tile (3,888 B, stride 18):
+ *   - 960x540 -> 1080p (Performance): preloads ~12x12 texels via 2D gl_LocalInvocationID (0 div/loop)
+ *   - 1129x635 -> 1080p (Balanced):   preloads ~13x13 texels via 2D gl_LocalInvocationID (0 div/loop)
+ *   - 1280x720 -> 1080p (Quality):    preloads ~15x15 texels via 2D gl_LocalInvocationID (0 div/loop)
+ *   - 1920x1080 -> 1080p (Native):    clamps to 18x18 (2D base + 1..2 texel edge strip)
+ * Compile with -DCBR_NO_LDS=1 for the direct texelFetch hardware-cache A/B variant.
  */
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -64,10 +65,12 @@ layout(push_constant) uniform CBRConstants {
 
 layout(constant_id = 0) const uint kEnableICtCp = 0u;
 
-// Dynamic 18x18 max shared tile: packed FP16 color + valid flag (2,592 B) + FP32 depth (1,296 B) = 3,888 B.
+#ifndef CBR_NO_LDS
+// Dynamic 18x18 max shared tile (constant stride 18): packed FP16 color + valid flag (2,592 B) + FP32 depth (1,296 B) = 3,888 B.
 // Velocity is fetched once per pixel after depth dilation, avoiding redundant apron bandwidth.
 shared uvec2 s_col[324];
 shared float s_dep[324];
+#endif
 
 CBR_F16V3 ClampColorF16(vec3 c) {
     return CBR_F16V3(clamp(c, vec3(-65000.0), vec3(65000.0)));
@@ -150,22 +153,40 @@ vec3 SafeColor(vec3 c) {
     return (any(isnan(c)) || any(isinf(c))) ? vec3(0.0) : max(c, vec3(0.0));
 }
 
-vec4 LoadColorCached(ivec2 rc, ivec2 tileOrigin, ivec2 tileSize) {
-    ivec2 off = rc - tileOrigin;
-    if (off.x >= 0 && off.x < tileSize.x && off.y >= 0 && off.y < tileSize.y) {
-        uvec2 p = s_col[uint(off.y * tileSize.x + off.x)];
-        return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
-    }
+vec4 FetchColorDirect(ivec2 rc) {
     vec3 raw = texelFetch(u_QuarterColorMSAA, rc, 0).rgb;
     bool ok = !any(isnan(raw)) && !any(isinf(raw));
     return ok ? vec4(clamp(max(raw, vec3(0.0)), vec3(0.0), vec3(65000.0)), 1.0) : vec4(0.0, 0.0, 0.0, -1.0);
 }
 
-float LoadDepthCached(ivec2 rc, ivec2 tileOrigin, ivec2 tileSize) {
+#ifndef CBR_NO_LDS
+void StoreTileTexel(ivec2 dst, ivec2 tileOrigin, ivec2 rMax) {
+    ivec2 rc = clamp(tileOrigin + dst, ivec2(0), rMax);
+    vec4 packedC = FetchColorDirect(rc);
+    uint idx = uint(dst.y * 18 + dst.x);
+    s_col[idx] = uvec2(packHalf2x16(packedC.xy), packHalf2x16(packedC.zw));
+    s_dep[idx] = texelFetch(u_QuarterDepthMSAA, rc, 0).r;
+}
+#endif
+
+vec4 LoadColorCached(ivec2 rc, ivec2 tileOrigin, ivec2 tileSize) {
+#ifndef CBR_NO_LDS
     ivec2 off = rc - tileOrigin;
-    if (off.x >= 0 && off.x < tileSize.x && off.y >= 0 && off.y < tileSize.y) {
-        return s_dep[uint(off.y * tileSize.x + off.x)];
+    if (pc.u_DebugView == 0u && off.x >= 0 && off.x < tileSize.x && off.y >= 0 && off.y < tileSize.y) {
+        uvec2 p = s_col[uint(off.y * 18 + off.x)];
+        return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
     }
+#endif
+    return FetchColorDirect(rc);
+}
+
+float LoadDepthCached(ivec2 rc, ivec2 tileOrigin, ivec2 tileSize) {
+#ifndef CBR_NO_LDS
+    ivec2 off = rc - tileOrigin;
+    if (pc.u_DebugView == 0u && off.x >= 0 && off.x < tileSize.x && off.y >= 0 && off.y < tileSize.y) {
+        return s_dep[uint(off.y * 18 + off.x)];
+    }
+#endif
     return texelFetch(u_QuarterDepthMSAA, rc, 0).r;
 }
 
@@ -186,31 +207,37 @@ void main() {
     ivec2 rMax = renderSize - ivec2(1);
     vec2 renderSizeF = vec2(renderSize);
 
-    // Compute exact dynamic render-space bounding box for this 16x16 workgroup (+2 apron for jitter bilinear + 3x3).
+    ivec2 tileOrigin = ivec2(0);
+    ivec2 tileSize   = ivec2(0);
+#ifndef CBR_NO_LDS
+    // Push-constant u_DebugView is dynamically uniform: skip LDS preload and barrier() in debug views.
     // Must execute BEFORE bounds-check return so partial edge workgroups never diverge around barrier().
-    ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 16;
-    vec2 wgMinPos = (vec2(wgOrigin) + 0.5) * pc.u_InvTargetResolution * renderSizeF - 0.5;
-    vec2 wgMaxPos = (vec2(wgOrigin + ivec2(15)) + 0.5) * pc.u_InvTargetResolution * renderSizeF - 0.5;
-    ivec2 tileOrigin = clamp(ivec2(floor(wgMinPos)) - ivec2(2), ivec2(0), rMax);
-    ivec2 tileEnd    = clamp(ivec2(floor(wgMaxPos)) + ivec2(2), tileOrigin, rMax);
-    ivec2 tileSize   = min(tileEnd - tileOrigin + ivec2(1), ivec2(18));
-    uint  tileCount  = uint(tileSize.x * tileSize.y);
+    if (pc.u_DebugView == 0u) {
+        ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 16;
+        vec2 wgMinPos = (vec2(wgOrigin) + 0.5) * pc.u_InvTargetResolution * renderSizeF - 0.5;
+        vec2 wgMaxPos = (vec2(wgOrigin + ivec2(15)) + 0.5) * pc.u_InvTargetResolution * renderSizeF - 0.5;
+        tileOrigin = clamp(ivec2(floor(wgMinPos)) - ivec2(2), ivec2(0), rMax);
+        ivec2 tileEnd = clamp(ivec2(floor(wgMaxPos)) + ivec2(2), tileOrigin, rMax);
+        tileSize = min(tileEnd - tileOrigin + ivec2(1), ivec2(18));
 
-    uint tid = gl_LocalInvocationIndex;
-    for (uint k = tid; k < tileCount; k += 256u) {
-        int tx = int(k) % tileSize.x;
-        int ty = int(k) / tileSize.x;
-        ivec2 rc = clamp(tileOrigin + ivec2(tx, ty), ivec2(0), rMax);
-        vec3 rawC = texelFetch(u_QuarterColorMSAA, rc, 0).rgb;
-        bool okC = !any(isnan(rawC)) && !any(isinf(rawC));
-        vec4 packedC = okC
-            ? vec4(clamp(max(rawC, vec3(0.0)), vec3(0.0), vec3(65000.0)), 1.0)
-            : vec4(0.0, 0.0, 0.0, -1.0);
-        s_col[k] = uvec2(packHalf2x16(packedC.xy), packHalf2x16(packedC.zw));
-        s_dep[k] = texelFetch(u_QuarterDepthMSAA, rc, 0).r;
+        // 2D thread mapping avoids integer % and /; extra strips only fire when tileSize > 16 (near-native).
+        ivec2 local = ivec2(gl_LocalInvocationID.xy);
+        if (local.x < tileSize.x && local.y < tileSize.y) {
+            StoreTileTexel(local, tileOrigin, rMax);
+        }
+        if (tileSize.x > 16 && local.x < (tileSize.x - 16) && local.y < tileSize.y) {
+            StoreTileTexel(ivec2(local.x + 16, local.y), tileOrigin, rMax);
+        }
+        if (tileSize.y > 16 && local.y < (tileSize.y - 16) && local.x < tileSize.x) {
+            StoreTileTexel(ivec2(local.x, local.y + 16), tileOrigin, rMax);
+        }
+        if (tileSize.x > 16 && tileSize.y > 16 && local.x < (tileSize.x - 16) && local.y < (tileSize.y - 16)) {
+            StoreTileTexel(local + ivec2(16), tileOrigin, rMax);
+        }
+        memoryBarrierShared();
+        barrier();
     }
-    memoryBarrierShared();
-    barrier();
+#endif
 
     if (pixelCoord.x >= targetSize.x || pixelCoord.y >= targetSize.y) {
         return;

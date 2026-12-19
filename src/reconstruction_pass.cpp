@@ -1237,6 +1237,20 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             CBR_LOG_INFO("Loaded variable-ratio 1x Pre-Tonemap Temporal SPIR-V shader: %s (%zu bytes)",
                          resolvedTemp1xPath.string().c_str(), resolvedTemp1xBytes);
         }
+        std::vector<std::filesystem::path> temporal1xNoLdsPaths;
+        if (useFp16) {
+            appendSearchPaths(temporal1xNoLdsPaths, "cbr_temporal_1x_nolds_fp16.spv");
+        }
+        appendSearchPaths(temporal1xNoLdsPaths, "cbr_temporal_1x_nolds.spv");
+        void* pipeTemp1xNoLds = nullptr;
+        std::filesystem::path resolvedNoLdsPath;
+        size_t resolvedNoLdsBytes = 0u;
+        if (tryBuildPipeline(temporal1xNoLdsPaths, &specInfo, pipeTemp1xNoLds, resolvedNoLdsPath, resolvedNoLdsBytes)) {
+            m_temporal1xNoLdsPipeline = pipeTemp1xNoLds;
+            m_ownsTemporal1xNoLdsPipeline = true;
+            CBR_LOG_INFO("Loaded variable-ratio 1x Pre-Tonemap Temporal (no-LDS) SPIR-V shader: %s (%zu bytes)",
+                         resolvedNoLdsPath.string().c_str(), resolvedNoLdsBytes);
+        }
     }
 
     CBR_LOG_INFO("Loaded Stage-1 Reconstruction SPIR-V shader from: %s (%zu bytes, kEnableICtCp=%u, MsaaSamples=%u, fp16Device=%d).",
@@ -1758,11 +1772,20 @@ void ReconstructionPass::DestroyVulkanPipeline() {
     }
     m_presentPipeline = nullptr;
     m_ownsPresentPipeline = false;
+    if (m_ownsTemporal1xNoLdsPipeline && m_temporal1xNoLdsPipeline && pfnDestroyPipeline) {
+        pfnDestroyPipeline(m_device, m_temporal1xNoLdsPipeline, nullptr);
+    }
+    m_temporal1xNoLdsPipeline = nullptr;
+    m_ownsTemporal1xNoLdsPipeline = false;
+    m_lastTemporal1xMode.store(-1, std::memory_order_relaxed);
     if (m_ownsTemporal1xPipeline && m_temporal1xPipeline && pfnDestroyPipeline) {
         pfnDestroyPipeline(m_device, m_temporal1xPipeline, nullptr);
     }
     m_temporal1xPipeline = nullptr;
     m_ownsTemporal1xPipeline = false;
+    m_temporal1xNoLdsPipeline = nullptr;
+    m_ownsTemporal1xNoLdsPipeline = false;
+    m_lastTemporal1xMode.store(-1, std::memory_order_relaxed);
     if (m_ownsPipeline1x && m_pipeline1x && pfnDestroyPipeline) {
         pfnDestroyPipeline(m_device, m_pipeline1x, nullptr);
     }
@@ -2147,6 +2170,9 @@ void ReconstructionPass::Shutdown() {
     m_ownsPipeline1x = false;
     m_temporal1xPipeline = nullptr;
     m_ownsTemporal1xPipeline = false;
+    m_temporal1xNoLdsPipeline = nullptr;
+    m_ownsTemporal1xNoLdsPipeline = false;
+    m_lastTemporal1xMode.store(-1, std::memory_order_relaxed);
     m_presentPipeline = nullptr;
     m_ownsPresentPipeline = false;
     m_hudPipeline = nullptr;
@@ -3466,7 +3492,8 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
                                                         float jitterOffsetX, float jitterOffsetY,
                                                         float motionVectorScaleX, float motionVectorScaleY,
                                                         float cameraNear, float cameraFar, bool reset) {
-    void* fsr2Pipeline = m_temporal1xPipeline;
+    const bool wantNoLds = ConfigManager::Get().GetConfig().temporal1xNoLds;
+    void* fsr2Pipeline = (wantNoLds && m_temporal1xNoLdsPipeline) ? m_temporal1xNoLdsPipeline : m_temporal1xPipeline;
     const bool isExact2x = (static_cast<uint64_t>(renderWidth) * 2u == static_cast<uint64_t>(outputWidth) &&
                             static_cast<uint64_t>(renderHeight) * 2u == static_cast<uint64_t>(outputHeight));
     if (!fsr2Pipeline && isExact2x) {
@@ -3621,6 +3648,11 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
     const uint32_t groupCountX = (outputWidth + kWorkgroupSizeX - 1u) / kWorkgroupSizeX;
     const uint32_t groupCountY = (outputHeight + kWorkgroupSizeY - 1u) / kWorkgroupSizeY;
 
+    const int modeTag = (fsr2Pipeline == m_temporal1xNoLdsPipeline) ? 1 : (fsr2Pipeline == m_temporal1xPipeline ? 0 : 2);
+    if (m_lastTemporal1xMode.exchange(modeTag, std::memory_order_relaxed) != modeTag) {
+        CBR_LOG_INFO("FSR2 1x temporal pipeline selected: %s",
+                     modeTag == 1 ? "NO_LDS (direct texelFetch)" : (modeTag == 0 ? "LDS (2D dynamic tile)" : "cbr_reconstruct_1x fallback"));
+    }
     pfnCmdBindPipeline(vkCommandBuffer, kVkPipelineBindPointCompute, fsr2Pipeline);
     const void* const descriptorSets[] = { activeSet };
     pfnCmdBindDescriptorSets(vkCommandBuffer, kVkPipelineBindPointCompute, m_pipelineLayout, 0, 1, descriptorSets, 0, nullptr);

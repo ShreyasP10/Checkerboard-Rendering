@@ -291,6 +291,9 @@ private:
     bool  m_ownsPipeline1x{ false };
     void* m_temporal1xPipeline{ nullptr };
     bool  m_ownsTemporal1xPipeline{ false };
+    void* m_temporal1xNoLdsPipeline{ nullptr };
+    bool  m_ownsTemporal1xNoLdsPipeline{ false };
+    std::atomic<int> m_lastTemporal1xMode{ -1 };
     void* m_presentPipeline{ nullptr };
     bool  m_ownsPresentPipeline{ false };
     void* m_hudPipeline{ nullptr };

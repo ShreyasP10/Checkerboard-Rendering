@@ -211,6 +211,22 @@ if(CBR_GLSLANG)
         COMMENT "Compiling cbr_temporal_1x.comp (FP16) to SPIR-V"
         VERBATIM)
     list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_temporal_1x_fp16.spv)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_temporal_1x_nolds.spv
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
+        COMMAND ${CBR_GLSLANG} -V -DCBR_NO_LDS=1 ${CBR_SHADER_DIR}/cbr_temporal_1x.comp -o ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_temporal_1x_nolds.spv
+        DEPENDS ${CBR_SHADER_DIR}/cbr_temporal_1x.comp
+        COMMENT "Compiling cbr_temporal_1x.comp (no-LDS) to SPIR-V"
+        VERBATIM)
+    list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_temporal_1x_nolds.spv)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_temporal_1x_nolds_fp16.spv
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
+        COMMAND ${CBR_GLSLANG} -V --target-env vulkan1.1 -DCBR_USE_FP16=1 -DCBR_NO_LDS=1 ${CBR_SHADER_DIR}/cbr_temporal_1x.comp -o ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_temporal_1x_nolds_fp16.spv
+        DEPENDS ${CBR_SHADER_DIR}/cbr_temporal_1x.comp
+        COMMENT "Compiling cbr_temporal_1x.comp (no-LDS FP16) to SPIR-V"
+        VERBATIM)
+    list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_temporal_1x_nolds_fp16.spv)
 else()
     message(STATUS "glslangValidator not found: SPIR-V shaders will not be built.")
 endif()
