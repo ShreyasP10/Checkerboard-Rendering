@@ -2163,6 +2163,8 @@ void ReconstructionPass::Shutdown() {
     m_hudDescriptorsBound.store(false, std::memory_order_release);
     m_lastZeroCopyActive.store(false, std::memory_order_relaxed);
     m_lastFsr2Active.store(false, std::memory_order_relaxed);
+    m_lastFsr2RenderWidth.store(0u, std::memory_order_relaxed);
+    m_lastFsr2RenderHeight.store(0u, std::memory_order_relaxed);
     m_pipelineLayout = nullptr;
     m_descriptorSetLayout = nullptr;
     m_descriptorPool = nullptr;
@@ -3682,6 +3684,9 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
                             postDstStage,
                             post, postCount);
     m_lastFsr2Active.store(true, std::memory_order_relaxed);
+    m_lastZeroCopyActive.store(true, std::memory_order_relaxed);
+    m_lastFsr2RenderWidth.store(renderWidth, std::memory_order_relaxed);
+    m_lastFsr2RenderHeight.store(renderHeight, std::memory_order_relaxed);
     return true;
 }
 
@@ -4145,6 +4150,8 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
                             midStage, midCount);
 
     m_lastFsr2Active.store(false, std::memory_order_relaxed);
+    m_lastFsr2RenderWidth.store(0u, std::memory_order_relaxed);
+    m_lastFsr2RenderHeight.store(0u, std::memory_order_relaxed);
     m_lastZeroCopyActive.store(zeroCopyActive, std::memory_order_relaxed);
     // Stage 2: Guided Present Composite (bind 1920x1080 Sony CBR history + graded guide -> presentOut)
     const uint32_t uboSlot = frameIndex % kMaxInFlightFrames;
@@ -4237,7 +4244,13 @@ void ReconstructionPass::ComputeHudPanelRect(uint32_t targetWidth, uint32_t targ
     outW = panelW;
     outH = panelH;
     outX = (targetWidth > panelW + margin) ? (targetWidth - margin - panelW) : (targetWidth - panelW);
-    outY = (targetHeight > panelH + margin) ? margin : 0u;
+    if (targetWidth <= 128u || targetHeight <= 64u) {
+        outY = 0u;
+    } else {
+        // Place below RDR2's top-right clock/bounty icon at 720p/1080p/1440p/4K
+        const uint32_t topOffset = (std::max)(100u, targetHeight / 10u);
+        outY = (topOffset + panelH <= targetHeight) ? topOffset : (targetHeight - panelH);
+    }
 }
 
 bool ReconstructionPass::RecordHudOverlayOnPresentOut(void* vkCommandBuffer, uint32_t frameIndex) {

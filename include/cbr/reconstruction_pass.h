@@ -196,6 +196,8 @@ public:
     }
     [[nodiscard]] bool IsLastZeroCopyActive() const { return m_lastZeroCopyActive.load(std::memory_order_relaxed); }
     [[nodiscard]] bool IsLastFsr2Active() const { return m_lastFsr2Active.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t GetLastFsr2RenderWidth() const { return m_lastFsr2RenderWidth.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t GetLastFsr2RenderHeight() const { return m_lastFsr2RenderHeight.load(std::memory_order_relaxed); }
 
     static constexpr uint32_t kHudMaxLines = 10u;
     static constexpr uint32_t kHudMaxCols  = 30u;
@@ -304,6 +306,8 @@ private:
     std::atomic<HudPayloadProviderFn> m_hudProvider{ nullptr };
     std::atomic<bool> m_lastZeroCopyActive{ false };
     std::atomic<bool> m_lastFsr2Active{ false };
+    std::atomic<uint32_t> m_lastFsr2RenderWidth{ 0u };
+    std::atomic<uint32_t> m_lastFsr2RenderHeight{ 0u };
     void* m_pipelineLayout{ nullptr };
     void* m_descriptorSetLayout{ nullptr };
     void* m_descriptorPool{ nullptr };

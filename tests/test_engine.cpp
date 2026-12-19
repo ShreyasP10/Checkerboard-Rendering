@@ -181,6 +181,7 @@ static void RunVulkanTests() {
             ReconstructionPass::ComputeHudPanelRect(r[0], r[1], px, py, pw, ph, sc);
             CHECK(px > r[0] / 2u); // Right-side anchored (leaves left side clear for MSI Afterburner)
             CHECK(px + pw <= r[0]);
+            CHECK(py >= 100u);     // Clears RDR2 top-right clock/bounty icon
             CHECK(py + ph <= r[1]);
             CHECK(sc >= 1u);
         }

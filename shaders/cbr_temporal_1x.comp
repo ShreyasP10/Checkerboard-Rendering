@@ -13,8 +13,11 @@
 /**
  * RDR2 Checkerboard Rendering Mod (CBR) - Variable-Ratio 1x Pre-Tonemap Temporal Upscaler
  * Target: Vulkan SPIR-V (ABI-compatible with m_pipelineLayout / descriptor set 0)
- * Supports arbitrary ratios (e.g. 1280x720 -> 1920x1080 FSR2 Quality, 1129x635 -> 1920x1080 Balanced,
- * 960x540 -> 1920x1080 Performance) with zero 2x MSAA overhead and no Stage 2 guide pass.
+ * Dynamic 18x18 max packed-FP16 color + FP32 depth LDS tile (3,888 B):
+ *   - 960x540 -> 1080p (Performance): preloads ~12x12 texels (1 pass/thread)
+ *   - 1129x635 -> 1080p (Balanced):   preloads ~13x13 texels (1 pass/thread)
+ *   - 1280x720 -> 1080p (Quality):    preloads ~15x15 texels (1 pass/thread)
+ *   - 1920x1080 -> 1080p (Native):    clamps to 18x18 (2 passes, apron texelFetch fallback)
  */
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -60,6 +63,11 @@ layout(push_constant) uniform CBRConstants {
 } pc;
 
 layout(constant_id = 0) const uint kEnableICtCp = 0u;
+
+// Dynamic 18x18 max shared tile: packed FP16 color + valid flag (2,592 B) + FP32 depth (1,296 B) = 3,888 B.
+// Velocity is fetched once per pixel after depth dilation, avoiding redundant apron bandwidth.
+shared uvec2 s_col[324];
+shared float s_dep[324];
 
 CBR_F16V3 ClampColorF16(vec3 c) {
     return CBR_F16V3(clamp(c, vec3(-65000.0), vec3(65000.0)));
@@ -142,22 +150,72 @@ vec3 SafeColor(vec3 c) {
     return (any(isnan(c)) || any(isinf(c))) ? vec3(0.0) : max(c, vec3(0.0));
 }
 
+vec4 LoadColorCached(ivec2 rc, ivec2 tileOrigin, ivec2 tileSize) {
+    ivec2 off = rc - tileOrigin;
+    if (off.x >= 0 && off.x < tileSize.x && off.y >= 0 && off.y < tileSize.y) {
+        uvec2 p = s_col[uint(off.y * tileSize.x + off.x)];
+        return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+    }
+    vec3 raw = texelFetch(u_QuarterColorMSAA, rc, 0).rgb;
+    bool ok = !any(isnan(raw)) && !any(isinf(raw));
+    return ok ? vec4(clamp(max(raw, vec3(0.0)), vec3(0.0), vec3(65000.0)), 1.0) : vec4(0.0, 0.0, 0.0, -1.0);
+}
+
+float LoadDepthCached(ivec2 rc, ivec2 tileOrigin, ivec2 tileSize) {
+    ivec2 off = rc - tileOrigin;
+    if (off.x >= 0 && off.x < tileSize.x && off.y >= 0 && off.y < tileSize.y) {
+        return s_dep[uint(off.y * tileSize.x + off.x)];
+    }
+    return texelFetch(u_QuarterDepthMSAA, rc, 0).r;
+}
+
 void main() {
     ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
     ivec2 targetSize = ivec2(pc.u_TargetResolution);
-    if (pixelCoord.x >= targetSize.x || pixelCoord.y >= targetSize.y) {
-        return;
-    }
-
     ivec2 renderSize = textureSize(u_QuarterColorMSAA, 0);
+
+    // Uniform across workgroup: guard degenerate input before any barrier().
     if (renderSize.x <= 0 || renderSize.y <= 0) {
-        imageStore(u_OutputImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
-        imageStore(u_OutputDepth, pixelCoord, vec4((pc.u_DepthMode == 1u) ? 0.0 : 1.0, 0.0, 0.0, 0.0));
+        if (pixelCoord.x < targetSize.x && pixelCoord.y < targetSize.y) {
+            imageStore(u_OutputImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(u_OutputDepth, pixelCoord, vec4((pc.u_DepthMode == 1u) ? 0.0 : 1.0, 0.0, 0.0, 0.0));
+        }
         return;
     }
 
     ivec2 rMax = renderSize - ivec2(1);
     vec2 renderSizeF = vec2(renderSize);
+
+    // Compute exact dynamic render-space bounding box for this 16x16 workgroup (+2 apron for jitter bilinear + 3x3).
+    // Must execute BEFORE bounds-check return so partial edge workgroups never diverge around barrier().
+    ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 16;
+    vec2 wgMinPos = (vec2(wgOrigin) + 0.5) * pc.u_InvTargetResolution * renderSizeF - 0.5;
+    vec2 wgMaxPos = (vec2(wgOrigin + ivec2(15)) + 0.5) * pc.u_InvTargetResolution * renderSizeF - 0.5;
+    ivec2 tileOrigin = clamp(ivec2(floor(wgMinPos)) - ivec2(2), ivec2(0), rMax);
+    ivec2 tileEnd    = clamp(ivec2(floor(wgMaxPos)) + ivec2(2), tileOrigin, rMax);
+    ivec2 tileSize   = min(tileEnd - tileOrigin + ivec2(1), ivec2(18));
+    uint  tileCount  = uint(tileSize.x * tileSize.y);
+
+    uint tid = gl_LocalInvocationIndex;
+    for (uint k = tid; k < tileCount; k += 256u) {
+        int tx = int(k) % tileSize.x;
+        int ty = int(k) / tileSize.x;
+        ivec2 rc = clamp(tileOrigin + ivec2(tx, ty), ivec2(0), rMax);
+        vec3 rawC = texelFetch(u_QuarterColorMSAA, rc, 0).rgb;
+        bool okC = !any(isnan(rawC)) && !any(isinf(rawC));
+        vec4 packedC = okC
+            ? vec4(clamp(max(rawC, vec3(0.0)), vec3(0.0), vec3(65000.0)), 1.0)
+            : vec4(0.0, 0.0, 0.0, -1.0);
+        s_col[k] = uvec2(packHalf2x16(packedC.xy), packHalf2x16(packedC.zw));
+        s_dep[k] = texelFetch(u_QuarterDepthMSAA, rc, 0).r;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (pixelCoord.x >= targetSize.x || pixelCoord.y >= targetSize.y) {
+        return;
+    }
+
     vec2 uv = (vec2(pixelCoord) + 0.5) * pc.u_InvTargetResolution;
     vec2 jitterPx = (any(isnan(cam.u_JitterOffset)) || any(isinf(cam.u_JitterOffset)))
         ? vec2(0.0)
@@ -166,24 +224,24 @@ void main() {
     vec2 rSamplePos = rPos + jitterPx;
     ivec2 centerRC = clamp(ivec2(floor(rPos + 0.5)), ivec2(0), rMax);
 
-    // 1. Software 2x2 jitter-aware bilinear reconstruction (works with pointSampler at any ratio).
+    // 1. Software 2x2 jitter-aware bilinear reconstruction from LDS tile (works with pointSampler at any ratio).
     ivec2 baseRC = ivec2(floor(rSamplePos));
     vec2 f = clamp(rSamplePos - vec2(baseRC), vec2(0.0), vec2(1.0));
-    ivec2 r00 = clamp(baseRC,                ivec2(0), rMax);
-    ivec2 r10 = clamp(baseRC + ivec2(1, 0),  ivec2(0), rMax);
-    ivec2 r01 = clamp(baseRC + ivec2(0, 1),  ivec2(0), rMax);
-    ivec2 r11 = clamp(baseRC + ivec2(1, 1),  ivec2(0), rMax);
+    ivec2 r00 = clamp(baseRC,               ivec2(0), rMax);
+    ivec2 r10 = clamp(baseRC + ivec2(1, 0), ivec2(0), rMax);
+    ivec2 r01 = clamp(baseRC + ivec2(0, 1), ivec2(0), rMax);
+    ivec2 r11 = clamp(baseRC + ivec2(1, 1), ivec2(0), rMax);
 
-    vec3 c00 = SafeColor(texelFetch(u_QuarterColorMSAA, r00, 0).rgb);
-    vec3 c10 = SafeColor(texelFetch(u_QuarterColorMSAA, r10, 0).rgb);
-    vec3 c01 = SafeColor(texelFetch(u_QuarterColorMSAA, r01, 0).rgb);
-    vec3 c11 = SafeColor(texelFetch(u_QuarterColorMSAA, r11, 0).rgb);
+    vec3 c00 = LoadColorCached(r00, tileOrigin, tileSize).rgb;
+    vec3 c10 = LoadColorCached(r10, tileOrigin, tileSize).rgb;
+    vec3 c01 = LoadColorCached(r01, tileOrigin, tileSize).rgb;
+    vec3 c11 = LoadColorCached(r11, tileOrigin, tileSize).rgb;
     vec3 currentColor = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 
-    float currentDepth = texelFetch(u_QuarterDepthMSAA, centerRC, 0).r;
+    float currentDepth = LoadDepthCached(centerRC, tileOrigin, tileSize);
     float currentLinear = LinearizeDepth(currentDepth);
 
-    // 2. Closest-depth 3x3 motion dilation in render space.
+    // 2. Closest-depth 3x3 motion dilation in render space (100% LDS hits).
     ivec2 motionRC = centerRC;
     if (pc.u_EnableMotionDilation != 0u) {
         float bestDepth = currentDepth;
@@ -191,7 +249,7 @@ void main() {
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
                 ivec2 nc = clamp(centerRC + ivec2(dx, dy), ivec2(0), rMax);
-                float d = texelFetch(u_QuarterDepthMSAA, nc, 0).r;
+                float d = LoadDepthCached(nc, tileOrigin, tileSize);
                 if (!isnan(d) && !isinf(d) && (isnan(bestDepth) || isinf(bestDepth) || IsNearer(d, bestDepth))) {
                     bestDepth = d;
                     motionRC = nc;
@@ -248,7 +306,9 @@ void main() {
         }
     }
 
-    // 4. 3x3 render-space YCoCg variance clipping (anti-ghosting, Karis weighted, FP32 moments).
+    // 4. 3x3 render-space YCoCg variance clipping from LDS tile (reuses cardinal taps for RCAS).
+    vec3 rL = vec3(0.0), rR = vec3(0.0), rU = vec3(0.0), rD = vec3(0.0);
+    bool haveCardinalRcas = false;
     if (pc.u_DebugView == 0u && !isDisoccluded && historyValid && pc.u_EnableColorClamping != 0u) {
         CBR_F16V3 colorMin = CBR_F16V3(CBR_F16_C(65000.0));
         CBR_F16V3 colorMax = CBR_F16V3(CBR_F16_C(-65000.0));
@@ -256,13 +316,19 @@ void main() {
         vec3 m2 = vec3(0.0);
         float wSum = 0.0;
         float sampleCount = 0.0;
+        haveCardinalRcas = true;
 
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 ivec2 nc = clamp(centerRC + ivec2(dx, dy), ivec2(0), rMax);
-                vec3 rawCol = texelFetch(u_QuarterColorMSAA, nc, 0).rgb;
-                if (any(isnan(rawCol)) || any(isinf(rawCol))) continue;
-                CBR_F16V3 c16 = ToClampSpace16(max(rawCol, vec3(0.0)));
+                vec4 sc = LoadColorCached(nc, tileOrigin, tileSize);
+                if (dx == -1 && dy == 0) rL = sc.rgb;
+                else if (dx == 1 && dy == 0) rR = sc.rgb;
+                else if (dx == 0 && dy == -1) rU = sc.rgb;
+                else if (dx == 0 && dy == 1) rD = sc.rgb;
+                if (sc.w < 0.0) continue;
+
+                CBR_F16V3 c16 = ToClampSpace16(sc.rgb);
                 vec3 c = vec3(c16);
                 colorMin = min(colorMin, c16);
                 colorMax = max(colorMax, c16);
@@ -298,12 +364,14 @@ void main() {
     }
     finalColor = SafeColor(finalColor);
 
-    // Optional 5-tap RCAS sharpening in FP32 to prevent bright HDR overflow.
+    // Optional 5-tap RCAS sharpening in FP32 (reuses cardinal LDS samples from Step 4).
     if (cam.u_SharpeningStrength > 0.0 && pc.u_DebugView == 0u && (cam.u_CameraReserved & 32u) == 0u) {
-        vec3 rL = SafeColor(texelFetch(u_QuarterColorMSAA, clamp(centerRC + ivec2(-1, 0), ivec2(0), rMax), 0).rgb);
-        vec3 rR = SafeColor(texelFetch(u_QuarterColorMSAA, clamp(centerRC + ivec2( 1, 0), ivec2(0), rMax), 0).rgb);
-        vec3 rU = SafeColor(texelFetch(u_QuarterColorMSAA, clamp(centerRC + ivec2(0, -1), ivec2(0), rMax), 0).rgb);
-        vec3 rD = SafeColor(texelFetch(u_QuarterColorMSAA, clamp(centerRC + ivec2(0,  1), ivec2(0), rMax), 0).rgb);
+        if (!haveCardinalRcas) {
+            rL = LoadColorCached(clamp(centerRC + ivec2(-1, 0), ivec2(0), rMax), tileOrigin, tileSize).rgb;
+            rR = LoadColorCached(clamp(centerRC + ivec2( 1, 0), ivec2(0), rMax), tileOrigin, tileSize).rgb;
+            rU = LoadColorCached(clamp(centerRC + ivec2(0, -1), ivec2(0), rMax), tileOrigin, tileSize).rgb;
+            rD = LoadColorCached(clamp(centerRC + ivec2(0,  1), ivec2(0), rMax), tileOrigin, tileSize).rgb;
+        }
         vec3 mn4 = min(min(rL, rR), min(rU, rD));
         vec3 mx4 = max(max(rL, rR), max(rU, rD));
         vec3 mn5 = min(mn4, finalColor);
@@ -327,7 +395,7 @@ void main() {
         vec2 normVel = velocity * 20.0;
         finalColor = vec3(clamp(normVel * 0.5 + 0.5, 0.0, 1.0), clamp(length(normVel), 0.0, 1.0));
     } else if (pc.u_DebugView == 4u) {
-        finalColor = SafeColor(texelFetch(u_QuarterColorMSAA, centerRC, 0).rgb);
+        finalColor = LoadColorCached(centerRC, tileOrigin, tileSize).rgb;
     } else if (pc.u_DebugView == 5u) {
         finalColor = currentColor;
     } else if (pc.u_DebugView == 6u) {

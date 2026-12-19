@@ -219,7 +219,7 @@ bool CBREngine::Initialize() {
             ReconstructionPass::Get().InitializeDX12(nullptr);
         }
 
-        if (config.msaaSamples == 1u) {
+        if (config.msaaSamples == 1u && !config.interceptFsr2) {
             CBR_LOG_WARN("MsaaSamples = 1 configured: active path is single-sample 1x spatial upscale (EASU+RCAS); alternating even/odd checkerboard reconstruction is inactive. Set MsaaSamples = 2 (with in-game 2x MSAA) for true Sony CBR.");
         }
 #if defined(_WIN32)

@@ -180,6 +180,14 @@ OverlayMetrics UIOverlay::GetCurrentMetrics() const {
     metrics.fp16Active = ReconstructionPass::Get().IsVulkanFloat16Enabled();
     metrics.zeroCopyActive = ReconstructionPass::Get().IsLastZeroCopyActive();
     metrics.fsr2Active = ReconstructionPass::Get().IsLastFsr2Active();
+    if (metrics.fsr2Active) {
+        const uint32_t fw = ReconstructionPass::Get().GetLastFsr2RenderWidth();
+        const uint32_t fh = ReconstructionPass::Get().GetLastFsr2RenderHeight();
+        if (fw > 0u && fh > 0u) {
+            metrics.quarterWidth = fw;
+            metrics.quarterHeight = fh;
+        }
+    }
     metrics.msaaSamples = dims.msaaSamples;
     metrics.strategyA = ReconstructionPass::Get().IsForcingStrategyA() ||
                         (config.samplingStrategy == SamplingStrategy::StrategyA);
@@ -254,7 +262,9 @@ std::string UIOverlay::FormatTelemetry(const OverlayMetrics& m) const {
     const uint32_t msaa = RenderTargetManager::Get().GetDimensions().msaaSamples;
     const char* activeLabel = !m.isHooked
         ? "STANDBY (Awaiting graphics hook)"
-        : ((msaa == 1u) ? "ACTIVE (1x Spatial EASU+RCAS; No CBR)" : "ACTIVE (Checkerboard 2x MSAA)");
+        : (m.fsr2Active
+               ? "ACTIVE (Pre-Tonemap FSR2 1x Temporal)"
+               : ((msaa == 1u) ? "ACTIVE (1x Spatial EASU+RCAS; No CBR)" : "ACTIVE (Checkerboard 2x MSAA)"));
     static constexpr const char* kModeNames[8] = {
         "Normal", "CheckerboardMask", "DisocclusionHeatmap",
         "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr", "SampleDiff"
