@@ -4291,7 +4291,7 @@ bool ReconstructionPass::RecordHudOverlayOnPresentOut(void* vkCommandBuffer, uin
     hud.panelW       = panelW;
     hud.panelH       = panelH;
     hud.scale        = scale;
-    hud.lineCount    = std::min(payload.lineCount, kHudMaxLines);
+    hud.lineCount    = (std::min)(payload.lineCount, kHudMaxLines);
     hud.accentRgba   = payload.accentRgba;
     hud.cols         = kHudMaxCols;
     for (uint32_t r = 0u; r < hud.lineCount; ++r) {
