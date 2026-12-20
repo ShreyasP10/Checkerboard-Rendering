@@ -18,19 +18,22 @@
  *   - 1129x635 -> 1080p (Balanced):   preloads ~13x13 texels via 2D gl_LocalInvocationID (0 div/loop)
  *   - 1280x720 -> 1080p (Quality):    preloads ~15x15 texels via 2D gl_LocalInvocationID (0 div/loop)
  *   - 1920x1080 -> 1080p (Native):    clamps to 18x18 (2D base + 1..2 texel edge strip)
- * Compile with -DCBR_NO_LDS=1 for the direct texelFetch hardware-cache A/B variant.
+ * Compile with -DCBR_NO_LDS=1 for the hardware-bilinear no-LDS Vega 7 fast path.
+ * Compile with -DCBR_NO_LDS=1 -DCBR_DIRECT_OUT=1 to also write RGBA16F output directly (skips 1080p blit).
  */
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) uniform sampler2D u_QuarterColorMSAA; // Variable-ratio 1x HDR color
-layout(set = 0, binding = 1) uniform sampler2D u_QuarterDepthMSAA; // Variable-ratio 1x depth
+layout(set = 0, binding = 0) uniform sampler2D u_QuarterColorMSAA; // Variable-ratio 1x HDR color (linearSampler in no-LDS)
+layout(set = 0, binding = 1) uniform sampler2D u_QuarterDepthMSAA; // Variable-ratio 1x depth (pointSampler)
 layout(set = 0, binding = 2) uniform sampler2D u_HistoryColor;     // Full-res previous HDR color (linear clamp)
-layout(set = 0, binding = 3) uniform sampler2D u_HistoryDepth;     // Full-res previous depth (nearest clamp)
-layout(set = 0, binding = 4) uniform sampler2D u_Velocity;         // Variable-ratio 1x motion vectors
+layout(set = 0, binding = 3) uniform sampler2D u_HistoryDepth;     // Render-res previous depth copy (nearest clamp)
+layout(set = 0, binding = 4) uniform sampler2D u_Velocity;         // Variable-ratio 1x motion vectors (pointSampler)
 
 layout(set = 0, binding = 5, r11f_g11f_b10f) writeonly uniform image2D u_OutputImage;
-layout(set = 0, binding = 6, r32f)           writeonly uniform image2D u_OutputDepth;
+#ifdef CBR_DIRECT_OUT
+layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D u_DirectOutput;
+#endif
 
 layout(std140, set = 0, binding = 7) uniform CBRCameraData {
     mat4  u_CurrViewProjInv;
@@ -83,11 +86,12 @@ CBR_F16V3 RGBtoYCoCg16(CBR_F16V3 rgb) {
     return CBR_F16V3(Y, Co, Cg);
 }
 
-CBR_F16V3 YCoCgtoRGB16(CBR_F16V3 ycocg) {
-    CBR_F16 Y  = ycocg.x;
-    CBR_F16 Co = ycocg.y;
-    CBR_F16 Cg = ycocg.z;
-    return max(CBR_F16V3(CBR_F16_C(0.0)), CBR_F16V3(Y + Co - Cg, Y + Cg, Y - Co - Cg));
+vec3 YCoCgtoRGB16(CBR_F16V3 ycocg) {
+    // Evaluate in FP32 so extreme AABB corners (Y<=64992, Co/Cg) cannot overflow FP16 (>65504 -> +Inf).
+    float Y  = float(ycocg.x);
+    float Co = float(ycocg.y);
+    float Cg = float(ycocg.z);
+    return max(vec3(0.0), vec3(Y + Co - Cg, Y + Cg, Y - Co - Cg));
 }
 
 vec3 RGBtoICtCp(vec3 rgb) {
@@ -95,7 +99,7 @@ vec3 RGBtoICtCp(vec3 rgb) {
     lms.x = dot(rgb, vec3(0.3593094, 0.6976081, -0.0358878));
     lms.y = dot(rgb, vec3(0.0828188, 0.7938356,  0.1233592));
     lms.z = dot(rgb, vec3(0.0125411, 0.0767544,  0.9107026));
-    vec3 lmsPrime = sign(lms) * pow(abs(lms), vec3(0.25));
+    vec3 lmsPrime = sign(lms) * sqrt(sqrt(abs(lms)));
     return vec3(
         dot(lmsPrime, vec3(0.5, 0.5, 0.0)),
         dot(lmsPrime, vec3(1.613769, -3.323439, 1.709670)),
@@ -125,13 +129,13 @@ CBR_F16V3 ToClampSpace16(vec3 rgb) {
 }
 
 vec3 FromClampSpace16(CBR_F16V3 c) {
-    if (pc.u_ColorSpace == 0u) return vec3(YCoCgtoRGB16(c));
+    if (pc.u_ColorSpace == 0u) return YCoCgtoRGB16(c);
     if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return ICtCptoRGB(vec3(c));
-    return vec3(c);
+    return max(vec3(0.0), vec3(c));
 }
 
 float LinearizeDepth(float d) {
-    if (isnan(d) || isinf(d) || pc.u_DepthNear <= 0.0) return uintBitsToFloat(0x7fc00000u);
+    if (isnan(d) || isinf(d) || d < 0.0 || pc.u_DepthNear <= 0.0) return uintBitsToFloat(0x7fc00000u);
     float n = pc.u_DepthNear;
     float f = pc.u_DepthFar;
     if (pc.u_DepthMode == 1u) {
@@ -199,7 +203,9 @@ void main() {
     if (renderSize.x <= 0 || renderSize.y <= 0) {
         if (pixelCoord.x < targetSize.x && pixelCoord.y < targetSize.y) {
             imageStore(u_OutputImage, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
-            imageStore(u_OutputDepth, pixelCoord, vec4((pc.u_DepthMode == 1u) ? 0.0 : 1.0, 0.0, 0.0, 0.0));
+#ifdef CBR_DIRECT_OUT
+            imageStore(u_DirectOutput, pixelCoord, vec4(0.0, 0.0, 0.0, 1.0));
+#endif
         }
         return;
     }
@@ -249,9 +255,15 @@ void main() {
         : clamp(cam.u_JitterOffset, vec2(-1.0), vec2(1.0));
     vec2 rPos = uv * renderSizeF - 0.5;
     vec2 rSamplePos = rPos + jitterPx;
-    ivec2 centerRC = clamp(ivec2(floor(rPos + 0.5)), ivec2(0), rMax);
+    // Align depth, velocity, dilation, variance clip, and RCAS with the jittered sample position.
+    ivec2 centerRC = clamp(ivec2(floor(rSamplePos + 0.5)), ivec2(0), rMax);
 
-    // 1. Software 2x2 jitter-aware bilinear reconstruction from LDS tile (works with pointSampler at any ratio).
+#ifdef CBR_NO_LDS
+    // 1 hardware bilinear fetch via linearSampler (depth/velocity remain strictly point-sampled via texelFetch).
+    vec2 colorUV = clamp((rSamplePos + 0.5) / renderSizeF, vec2(0.5) / renderSizeF, vec2(1.0) - vec2(0.5) / renderSizeF);
+    vec3 currentColor = SafeColor(textureLod(u_QuarterColorMSAA, colorUV, 0.0).rgb);
+#else
+    // Software 2x2 jitter-aware bilinear reconstruction from LDS tile.
     ivec2 baseRC = ivec2(floor(rSamplePos));
     vec2 f = clamp(rSamplePos - vec2(baseRC), vec2(0.0), vec2(1.0));
     ivec2 r00 = clamp(baseRC,               ivec2(0), rMax);
@@ -264,6 +276,7 @@ void main() {
     vec3 c01 = LoadColorCached(r01, tileOrigin, tileSize).rgb;
     vec3 c11 = LoadColorCached(r11, tileOrigin, tileSize).rgb;
     vec3 currentColor = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+#endif
 
     float currentDepth = LoadDepthCached(centerRC, tileOrigin, tileSize);
     float currentLinear = LinearizeDepth(currentDepth);
@@ -292,7 +305,8 @@ void main() {
     vec2 velocity = velFinite ? clamp(scaledVel, vec2(-0.5), vec2(0.5)) : vec2(0.0);
     bool velocityBad = !velFinite || isnan(uv.x) || isinf(uv.x) || isnan(uv.y) || isinf(uv.y);
 
-    vec2 rawHistoryUV = uv - velocity;
+    // AMD FSR 2 convention: prevUV = currUV + motionVector (VelocityScaleX/Y flips axis live via cbr.ini).
+    vec2 rawHistoryUV = uv + velocity;
     bool offScreen = rawHistoryUV.x < 0.0 || rawHistoryUV.x > 1.0 || rawHistoryUV.y < 0.0 || rawHistoryUV.y > 1.0;
     vec2 minUV = 0.5 * pc.u_InvTargetResolution;
     vec2 maxUV = vec2(1.0) - minUV;
@@ -312,7 +326,8 @@ void main() {
     if (historyUVBad || pc.u_FrameIndex == 0u || forceHistoryReset) {
         isDisoccluded = true;
     } else if (pc.u_DebugView == 0u || pc.u_DebugView == 2u) {
-        ivec2 historyCoord = clamp(ivec2(historyUV * pc.u_TargetResolution), ivec2(0), targetSize - ivec2(1));
+        ivec2 prevDepthSize = textureSize(u_HistoryDepth, 0);
+        ivec2 historyCoord = clamp(ivec2(historyUV * vec2(prevDepthSize)), ivec2(0), max(prevDepthSize - ivec2(1), ivec2(0)));
         previousDepth = texelFetch(u_HistoryDepth, historyCoord, 0).r;
         historyValid = previousDepth >= 0.0;
         float prevLin = LinearizeDepth(previousDepth);
@@ -434,10 +449,7 @@ void main() {
 
     finalColor = SafeColor(finalColor);
     imageStore(u_OutputImage, pixelCoord, vec4(finalColor, 1.0));
-
-    float outDepth = currentDepth;
-    if (isnan(outDepth) || isinf(outDepth)) {
-        outDepth = (pc.u_DepthMode == 1u) ? 0.0 : 1.0;
-    }
-    imageStore(u_OutputDepth, pixelCoord, vec4(outDepth, 0.0, 0.0, 0.0));
+#ifdef CBR_DIRECT_OUT
+    imageStore(u_DirectOutput, pixelCoord, vec4(finalColor, 1.0));
+#endif
 }

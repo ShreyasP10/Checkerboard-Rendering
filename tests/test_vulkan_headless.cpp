@@ -2116,7 +2116,7 @@ int main() {
             makeTempImg(kFsrRenderW, kFsrRenderH, kVkFormatR16G16B16A16Sfloat, 0x02u | 0x04u, fCol, fColM) &&
             makeTempImg(kFsrRenderW, kFsrRenderH, kVkFormatD32Sfloat,           0x02u | 0x04u, fDep, fDepM) &&
             makeTempImg(kFsrRenderW, kFsrRenderH, 83u /* RG16F */,             0x02u | 0x04u, fVel, fVelM) &&
-            makeTempImg(kTargetW,    kTargetH,    kVkFormatR16G16B16A16Sfloat, 0x01u | 0x02u, fOut, fOutM);
+            makeTempImg(kTargetW,    kTargetH,    kVkFormatR16G16B16A16Sfloat, 0x01u | 0x02u | 0x08u, fOut, fOutM);
 
         if (fAllocOk && rtm.CreateVulkanResources(device, physDev) && pass.InitializeVulkan(device, physDev)) {
             const auto& rT = rtm.GetVulkanResources();
@@ -2126,9 +2126,12 @@ int main() {
                     rT.historyColor[1].view, rT.historyDepth[1].view,
                     rT.velocity.view, rT.outputColor.view, rT.outputDepth.view,
                     rT.linearSampler, rT.pointSampler)) {
-                const uint32_t variants = std::filesystem::exists(spvDir / "cbr_temporal_1x_nolds.spv") ? 2u : 1u;
+                const bool hasNoLds = std::filesystem::exists(spvDir / "cbr_temporal_1x_nolds.spv");
+                const bool hasDirect = std::filesystem::exists(spvDir / "cbr_temporal_1x_nolds_direct.spv");
+                const uint32_t variants = hasDirect ? 3u : (hasNoLds ? 2u : 1u);
                 for (uint32_t v = 0u; v < variants && !failed; ++v) {
-                    const bool noLdsMode = (v == 1u);
+                    const bool noLdsMode = (v >= 1u);
+                    const uint32_t outUsageArg = (v == 2u) ? (0x01u | 0x02u | 0x08u) : 0u;
                     cbr::ConfigManager::Get().Modify([noLdsMode](cbr::CBRConfig& c) {
                         c.temporal1xNoLds = noLdsMode;
                     });
@@ -2162,8 +2165,9 @@ int main() {
                                 fOut, kVkFormatR16G16B16A16Sfloat, kVkImageLayoutTransferDstOptimal,
                                 kTargetW, kTargetH,
                                 (tf == 0u) ? 0.25f : -0.25f, (tf == 0u) ? -0.25f : 0.25f,
-                                1.0f, 1.0f, 0.1f, 0.0f, (tf == 0u))) {
-                            std::cerr << "[FAIL] ExecuteFsr2PreTonemapTemporal(42x21->64x32, noLds=" << noLdsMode << ") returned false on frame " << tf << ".\n";
+                                1.0f, 1.0f, 0.1f, 0.0f, (tf == 0u), outUsageArg)) {
+                            std::cerr << "[FAIL] ExecuteFsr2PreTonemapTemporal(42x21->64x32, noLds=" << noLdsMode
+                                      << ", direct=" << (v == 2u ? 1 : 0) << ") returned false on frame " << tf << ".\n";
                             failed = true;
                         }
                         // Transition fOut to TRANSFER_SRC and copy back
@@ -2192,7 +2196,8 @@ int main() {
                                     }
                                 }
                                 pfnUnmapMem(device, stagingMem);
-                                std::cout << "[INFO] Variable-ratio FSR2 temporal subtest (42x21->64x32, noLds=" << noLdsMode << ", frame=" << tf << "): "
+                                std::cout << "[INFO] Variable-ratio FSR2 temporal subtest (42x21->64x32, noLds=" << noLdsMode
+                                          << ", direct=" << (v == 2u ? 1 : 0) << ", frame=" << tf << "): "
                                           << validCount << "/" << (kTargetW * kTargetH) << " valid pixels.\n";
                                 if (validCount != static_cast<size_t>(kTargetW) * kTargetH) {
                                     failed = true;

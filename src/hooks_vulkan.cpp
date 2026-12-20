@@ -778,6 +778,7 @@ std::atomic<void*> g_activeSwapchain{ nullptr };
 std::atomic<uint32_t> g_activeImageIndex{ 0 };
 std::atomic<void*> g_activePhysicalDevice{ nullptr };
 std::atomic<uint32_t> g_swapchainFormat{ 0 };
+std::atomic<uint32_t> g_swapchainColorSpace{ 0 };
 std::atomic<uint32_t> g_swapchainUsage{ 0 };
 std::atomic<uint32_t> g_swapchainWidth{ 0 };
 std::atomic<uint32_t> g_swapchainHeight{ 0 };
@@ -785,7 +786,7 @@ std::atomic<uint32_t> g_swapchainHeight{ 0 };
 inline bool IsSrgbSwapchainFormat(uint32_t fmt) {
     return fmt == 43u /* R8G8B8A8_SRGB */ ||
            fmt == 50u /* B8G8R8A8_SRGB */ ||
-           fmt == 56u /* A8B8G8R8_SRGB_PACK32 */;
+           fmt == 57u /* A8B8G8R8_SRGB_PACK32 */;
 }
 
 inline void* GetActiveSwapchainImage() {
@@ -1470,6 +1471,7 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
 
     uint32_t w = 0, h = 0;
     uint32_t swpFmt = 0;
+    uint32_t swpColorSpace = 0;
     uint32_t swpUsage = 0;
     MinimalVkSwapchainCreateInfoKHR modInfo{};
     bool hasValidInfo = false;
@@ -1485,6 +1487,7 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
             w = modInfo.imageExtent.width;
             h = modInfo.imageExtent.height;
             swpFmt = static_cast<uint32_t>(modInfo.imageFormat);
+            swpColorSpace = static_cast<uint32_t>(modInfo.imageColorSpace);
             swpUsage = modInfo.imageUsage;
             if (w < 2 || h < 2 || w > 16384 || h > 16384) { w = 0; h = 0; }
 
@@ -1538,6 +1541,7 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
         }
         if (hasValidInfo) {
             g_swapchainFormat.store(swpFmt, std::memory_order_release);
+            g_swapchainColorSpace.store(swpColorSpace, std::memory_order_release);
             g_swapchainUsage.store(swpUsage, std::memory_order_release);
             g_swapchainWidth.store(w, std::memory_order_release);
             g_swapchainHeight.store(h, std::memory_order_release);
@@ -1549,6 +1553,7 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
             ResetNativeQuarterFrameState();
             CBREngine::Get().OnSwapchainRecreated(w, h);
             void* physDev = g_activePhysicalDevice.load();
+            ReconstructionPass::Get().InvalidateDescriptorBindings();
             const bool rtmOk = RenderTargetManager::Get().CreateVulkanResources(device, physDev);
             ReconstructionPass::Get().ResetLayoutTransitions();
             const bool rpOk = ReconstructionPass::Get().InitializeVulkan(device, physDev);
@@ -1985,11 +1990,18 @@ void Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAl
                 for (void* img : retiredImages) {
                     if (img) {
                         g_images.erase(img);
+                        for (auto vit = g_imageViews.begin(); vit != g_imageViews.end(); ) {
+                            if (vit->second.image == img) vit = g_imageViews.erase(vit);
+                            else ++vit;
+                        }
                     }
                 }
             }
             for (void* img : retiredImages) {
-                RenderTargetManager::Get().ForgetVulkanImageLayouts(img);
+                if (img) {
+                    ReconstructionPass::Get().InvalidateCachedVulkanImageViews(img);
+                    RenderTargetManager::Get().ForgetVulkanImageLayouts(img);
+                }
             }
         }
         void* activeSc = g_activeSwapchain.load(std::memory_order_acquire);
@@ -2160,6 +2172,22 @@ void Hooked_vkDestroyImage(void* device, void* image, const void* pAllocator) {
         {
             std::lock_guard<std::mutex> lock(g_attachmentMutex);
             g_images.erase(image);
+            for (auto vit = g_imageViews.begin(); vit != g_imageViews.end(); ) {
+                if (vit->second.image == image) vit = g_imageViews.erase(vit);
+                else ++vit;
+            }
+        }
+        {
+            void* pending = g_pendingResolveColorImage.load(std::memory_order_acquire);
+            if (pending == image) {
+                g_pendingResolveColorImage.compare_exchange_strong(pending, nullptr, std::memory_order_release);
+            }
+        }
+        for (size_t i = 0; i < kMaxPassSlots; ++i) {
+            PassSlot& s = g_passSlots[i];
+            if (s.sceneColorImage.load(std::memory_order_acquire) == image) s.sceneColorImage.store(nullptr, std::memory_order_release);
+            if (s.sceneDepthImage.load(std::memory_order_acquire) == image) s.sceneDepthImage.store(nullptr, std::memory_order_release);
+            if (s.sceneVelocityImage.load(std::memory_order_acquire) == image) s.sceneVelocityImage.store(nullptr, std::memory_order_release);
         }
         {
             std::lock_guard<std::mutex> lock(g_nativeQuarterMutex);
@@ -2253,10 +2281,10 @@ inline bool IsAcceptedDepthFinalLayout(uint32_t finalLayout) {
            finalLayout == 5u /* SHADER_READ_ONLY_OPTIMAL */ ||
            finalLayout == 1000117000u /* DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL */ ||
            finalLayout == 1000117001u /* DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL */ ||
-           finalLayout == 1000241000u /* DEPTH_READ_ONLY_OPTIMAL */ ||
-           finalLayout == 1000241001u /* DEPTH_ATTACHMENT_OPTIMAL */ ||
-           finalLayout == 1000314000u /* ATTACHMENT_OPTIMAL */ ||
-           finalLayout == 1000314001u /* READ_ONLY_OPTIMAL */;
+           finalLayout == 1000241000u /* DEPTH_ATTACHMENT_OPTIMAL */ ||
+           finalLayout == 1000241001u /* DEPTH_READ_ONLY_OPTIMAL */ ||
+           finalLayout == 1000314000u /* READ_ONLY_OPTIMAL */ ||
+           finalLayout == 1000314001u /* ATTACHMENT_OPTIMAL */;
 }
 
 inline bool IsHdrColorFormat(int32_t fmt) {
@@ -2591,7 +2619,7 @@ inline void HandleSetViewportCommon(void* commandBuffer, uint32_t firstViewport,
         return;
     }
 
-    if (viewportCount == 1 && isQuarterExtent) {
+    if (firstViewport == 0u && viewportCount == 1 && isQuarterExtent) {
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
             slot->savedViewport = pViewports[0];
@@ -2632,7 +2660,7 @@ inline void HandleSetViewportCommon(void* commandBuffer, uint32_t firstViewport,
         }
     }
 
-    if (viewportCount == 1 && isFullTarget) {
+    if (firstViewport == 0u && viewportCount == 1 && isFullTarget) {
         PassSlot* slot = GetOrCreatePassSlot(commandBuffer);
         if (slot) {
             slot->savedViewport = pViewports[0];
@@ -2775,6 +2803,9 @@ inline bool PrepareAndCopyQuarterInputs(void* commandBuffer,
             CBR_LOG_INFO("Depth format mismatch (scene=%u vs quarterDepth=%u); recreating Vulkan resources & descriptors (F-01).",
                          depthMetaPre.format, curRes.quarterDepth.format);
             rtm.SetPreferredVulkanDepthFormat(depthMetaPre.format);
+            if (activeDev) {
+                ReconstructionPass::Get().InvalidateDescriptorBindings();
+            }
             if (activeDev && rtm.CreateVulkanResources(activeDev, physDev)) {
                 ReconstructionPass::Get().ResetLayoutTransitions();
                 ReconstructionPass::Get().InitializeVulkan(activeDev, physDev);
@@ -3033,6 +3064,11 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
         const bool hasGuide = !cfg.skipStage2Guide &&
                               ((swpUsage & 0x00000001u /* TRANSFER_SRC_BIT */) != 0u) &&
                               (res.swapchainGuide.image != nullptr);
+        const uint32_t swpColorSpace = g_swapchainColorSpace.load(std::memory_order_acquire);
+        if (swpColorSpace != 0u /* VK_COLOR_SPACE_SRGB_NONLINEAR_KHR */) {
+            rollbackConsumed();
+            return;
+        }
         const uint32_t swpFmt = g_swapchainFormat.load(std::memory_order_acquire);
         const bool encodeSrgb = !IsSrgbSwapchainFormat(swpFmt);
 
@@ -3055,9 +3091,14 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                 const auto velMeta = LookupImageMetadata(velImg);
                 velFmt = velMeta.format;
                 velSamples = velMeta.samples;
+                const bool isFloatNormVelFmt = IsVelocityCandidateFormat(static_cast<int32_t>(velFmt)) &&
+                                               velFmt != 82u /* R16G16_SINT */ &&
+                                               velFmt != 102u /* R32G32_SINT */;
                 if (velSamples == dims.msaaSamples &&
                     (velMeta.usage & kVkImageUsageSampledBit) != 0u &&
-                    velFmt != 0u && velLay != 0u) {
+                    isFloatNormVelFmt &&
+                    velMeta.width >= dims.quarterWidth && velMeta.height >= dims.quarterHeight &&
+                    velLay != 0u) {
                     zeroCopyVelEligible = true;
                 } else if (rtm.CanCopyToVelocity(velMeta) && (velSamples == dims.msaaSamples || velSamples == 1u)) {
                     // H-07: MSAA RG16F velocity takes the resolve/copy path; blit is
@@ -4344,22 +4385,27 @@ void Hooked_vkCmdResolveImage(void* commandBuffer, void* srcImage, uint32_t srcI
                 const auto dims = rtm.GetDimensions();
                 const uint32_t justWrittenIdx = rtm.GetCurrentHistoryIndex() & 1u;
                 void* blitSource = res.historyColor[justWrittenIdx].image ? res.historyColor[justWrittenIdx].image : res.outputColor.image;
-                if (blitSource && dstImage && dstImageLayout != 0u) {
-                    const uint32_t blitSrcLayout = rtm.GetVulkanImageLayout(blitSource);
+                if (blitSource && dstImage && dstImageLayout != 0u && regionCount == 1u && !IsSwapchainImage(dstImage)) {
+                    const uint32_t blitSrcLayout = rtm.GetVulkanImageLayoutForCmdBuffer(commandBuffer, blitSource);
                     const VulkanImageMetadata dstMeta = LookupImageMetadata(dstImage);
-                    const uint32_t dstW = (dstMeta.width > 0) ? dstMeta.width : dims.fullWidth;
-                    const uint32_t dstH = (dstMeta.height > 0) ? dstMeta.height : dims.fullHeight;
-                    ReconstructionPass::BlitToImage(
-                        commandBuffer,
-                        blitSource,
-                        dstImage,
-                        dims.fullWidth, dims.fullHeight,
-                        dstW, dstH,
-                        dstImageLayout,
-                        blitSrcLayout,
-                        dstImageLayout
-                    );
-                    return;
+                    constexpr uint32_t kTransferDstBit = 0x00000002u;
+                    if (dstMeta.width > 0u && dstMeta.height > 0u &&
+                        dstMeta.samples <= 1u &&
+                        (dstMeta.usage & kTransferDstBit) != 0u &&
+                        !IsVulkanDepthFormat(static_cast<int32_t>(dstMeta.format)) &&
+                        rtm.ShouldBlitReconstructionToSceneColor(dstImage, false, dims.fullWidth, dims.fullHeight, dstMeta)) {
+                        ReconstructionPass::BlitToImage(
+                            commandBuffer,
+                            blitSource,
+                            dstImage,
+                            dims.fullWidth, dims.fullHeight,
+                            dstMeta.width, dstMeta.height,
+                            dstImageLayout,
+                            blitSrcLayout,
+                            dstImageLayout
+                        );
+                        return;
+                    }
                 }
             }
         }
@@ -4405,7 +4451,7 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
         constexpr uint32_t kVkStructureTypePipelineMultisampleStateCreateInfo = 24u;
         constexpr uint32_t kVkStructureTypePipelineDepthStencilStateCreateInfo = 25u;
         constexpr uint32_t kVkStructureTypePipelineColorBlendStateCreateInfo = 26u;
-        constexpr uint32_t kVkDynamicStateDepthWriteEnable = 1000267008u;
+        constexpr uint32_t kVkDynamicStateDepthWriteEnable = 1000267007u;
         static constexpr MinimalVkSampleLocationEXT kDefaultStrategyBLocations[2] = {
             { 0.75f, 0.75f }, { 0.25f, 0.25f }
         };
@@ -4946,11 +4992,11 @@ bool HookManager::InstallVulkanHooks() {
 }
 
 void HookManager::UninstallVulkanHooks() {
-    if (m_vulkanHooked.load()) {
+    std::lock_guard<std::mutex> lock(g_vkHookMutex);
+    if (m_vulkanHooked.load() || !g_HookedVulkanTargets.empty()) {
         CBR_LOG_INFO("Restoring original Vulkan function dispatch table (scoped M-04 teardown).");
         RenderTargetManager::Get().SetRawVulkanDeviceProcResolver(nullptr);
         ReconstructionPass::Get().SetRawVulkanDeviceProcResolver(nullptr);
-        std::lock_guard<std::mutex> lock(g_vkHookMutex);
         for (void* target : g_HookedVulkanTargets) {
             if (target) {
                 MH_DisableHook(target);
@@ -4959,62 +5005,8 @@ void HookManager::UninstallVulkanHooks() {
         }
         g_HookedVulkanTargets.clear();
         m_vulkanHooked.store(false);
-        g_Original_vkGetDeviceProcAddr = nullptr;
-        g_Original_vkGetInstanceProcAddr = nullptr;
-        g_Original_vkQueuePresentKHR = nullptr;
-        g_Original_vkCreateSwapchainKHR = nullptr;
-        g_Original_vkDestroySwapchainKHR = nullptr;
-        g_Original_vkCreateDevice = nullptr;
-        g_Original_vkDestroyDevice = nullptr;
-        g_Original_vkCreateGraphicsPipelines = nullptr;
-        g_Original_vkGetSwapchainImagesKHR = nullptr;
-        g_Original_vkAcquireNextImageKHR = nullptr;
-        g_Original_vkAcquireNextImage2KHR = nullptr;
-        g_Original_vkCmdSetViewport = nullptr;
-        g_Original_vkCmdSetScissor = nullptr;
-        g_Original_vkCmdSetViewportWithCount = nullptr;
-        g_Original_vkCmdSetViewportWithCountEXT = nullptr;
-        g_Original_vkCmdSetScissorWithCount = nullptr;
-        g_Original_vkCmdSetScissorWithCountEXT = nullptr;
-        g_Original_vkCmdBeginRenderPass = nullptr;
-        g_Original_vkCmdEndRenderPass = nullptr;
-        g_Original_vkCmdBeginRenderPass2 = nullptr;
-        g_Original_vkCmdEndRenderPass2 = nullptr;
-        g_Original_vkCmdBeginRenderPass2KHR = nullptr;
-        g_Original_vkCmdEndRenderPass2KHR = nullptr;
-        g_Original_vkCmdBeginRendering = nullptr;
-        g_Original_vkCmdEndRendering = nullptr;
-        g_Original_vkCmdBeginRenderingKHR = nullptr;
-        g_Original_vkCmdEndRenderingKHR = nullptr;
-        g_Original_vkBeginCommandBuffer = nullptr;
-        g_Original_vkCmdExecuteCommands = nullptr;
-        g_Original_vkCmdDraw = nullptr;
-        g_Original_vkCmdDrawIndexed = nullptr;
-        g_Original_vkCmdDrawIndirect = nullptr;
-        g_Original_vkCmdDrawIndexedIndirect = nullptr;
-        g_Original_vkCmdDrawIndirectCount = nullptr;
-        g_Original_vkCmdDrawIndexedIndirectCount = nullptr;
-        g_Original_vkCmdDrawIndirectCountKHR = nullptr;
-        g_Original_vkCmdDrawIndexedIndirectCountKHR = nullptr;
-        g_Original_vkCmdSetSampleLocationsEXT = nullptr;
-        g_Original_vkCreateSampler = nullptr;
-        g_Original_vkCreateImage = nullptr;
-        g_Original_vkDestroyImage = nullptr;
-        g_Original_vkCreateImageView = nullptr;
-        g_Original_vkDestroyImageView = nullptr;
-        g_Original_vkCreateFramebuffer = nullptr;
-        g_Original_vkDestroyFramebuffer = nullptr;
-        g_Original_vkCreateRenderPass = nullptr;
-        g_Original_vkCreateRenderPass2 = nullptr;
-        g_Original_vkCreateRenderPass2KHR = nullptr;
-        g_Original_vkDestroyRenderPass = nullptr;
-        g_Original_vkEnumeratePhysicalDevices = nullptr;
-        g_Original_vkGetPhysicalDeviceProperties = nullptr;
-        g_Original_vkGetPhysicalDeviceMemoryProperties = nullptr;
-        g_Original_vkCmdResolveImage = nullptr;
-        g_Original_vkCmdDispatch = nullptr;
-        g_Original_vkCmdBlitImage = nullptr;
         g_activeDevice.store(nullptr, std::memory_order_release);
+        g_activeSwapchain.store(nullptr, std::memory_order_release);
         g_pendingResolveColorImage.store(nullptr, std::memory_order_release);
         {
             std::lock_guard<std::mutex> attLock(g_attachmentMutex);

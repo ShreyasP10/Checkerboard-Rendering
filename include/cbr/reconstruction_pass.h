@@ -48,8 +48,8 @@ struct alignas(16) CBRCameraUniforms {
     uint32_t reservedPad;
     float    velocityScaleX{ 1.0f };
     float    velocityScaleY{ 1.0f };
-    float    jitterOffsetX{ 0.0f }; // formerly velocityPad[0]: FSR2 sub-pixel jitter X (UV units)
-    float    jitterOffsetY{ 0.0f }; // formerly velocityPad[1]: FSR2 sub-pixel jitter Y (UV units)
+    float    jitterOffsetX{ 0.0f }; // FSR2 sub-pixel jitter X in render-space px (scaled to UV for m_pipeline1x fallback)
+    float    jitterOffsetY{ 0.0f }; // FSR2 sub-pixel jitter Y in render-space px (scaled to UV for m_pipeline1x fallback)
 };
 static_assert(sizeof(CBRCameraUniforms) == 160, "CBRCameraUniforms layout drifted from shader UBO/cbuffer");
 
@@ -103,7 +103,8 @@ public:
                                        float jitterOffsetX = 0.0f, float jitterOffsetY = 0.0f,
                                        float motionVectorScaleX = 0.0f, float motionVectorScaleY = 0.0f,
                                        float cameraNear = 0.0f, float cameraFar = 0.0f,
-                                       bool reset = false);
+                                       bool reset = false,
+                                       uint32_t outputUsage = 0u);
     bool DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
 
     // Updates descriptor set with active Vulkan image views and samplers
@@ -181,6 +182,11 @@ public:
 
     void EnsureInitialLayoutsTransitioned(void* vkCommandBuffer);
     void ResetLayoutTransitions() { m_initialLayoutsTransitioned.store(false, std::memory_order_release); }
+    void InvalidateDescriptorBindings() {
+        m_descriptorsBound.store(false, std::memory_order_release);
+        m_presentDescriptorsBound.store(false, std::memory_order_release);
+        m_hudDescriptorsBound.store(false, std::memory_order_release);
+    }
 
     bool AreDescriptorsBound() const { return m_descriptorsBound.load(); }
     bool ArePresentDescriptorsBound() const { return m_presentDescriptorsBound.load(); }
@@ -293,7 +299,22 @@ private:
     bool  m_ownsTemporal1xPipeline{ false };
     void* m_temporal1xNoLdsPipeline{ nullptr };
     bool  m_ownsTemporal1xNoLdsPipeline{ false };
+    void* m_temporal1xDirectPipeline{ nullptr };
+    bool  m_ownsTemporal1xDirectPipeline{ false };
     std::atomic<int> m_lastTemporal1xMode{ -1 };
+    struct Fsr2PrevDepthState {
+        void*    image{ nullptr };
+        void*    memory{ nullptr };
+        void*    view{ nullptr };
+        uint32_t width{ 0u };
+        uint32_t height{ 0u };
+        uint32_t format{ 0u };
+        uint32_t barrierAspect{ 2u };
+        bool     initialized{ false };
+    };
+    Fsr2PrevDepthState m_fsr2PrevDepth{};
+    bool EnsureFsr2PrevDepth(uint32_t width, uint32_t height, uint32_t format);
+    void DestroyFsr2PrevDepth();
     void* m_presentPipeline{ nullptr };
     bool  m_ownsPresentPipeline{ false };
     void* m_hudPipeline{ nullptr };
@@ -316,6 +337,7 @@ private:
     void* m_descriptorPool{ nullptr };
     void* m_descriptorSets[2][kMaxInFlightFrames]{};
     void* m_presentDescriptorSets[2][kMaxInFlightFrames]{};
+    void* m_fsr2DescriptorSets[2][kMaxInFlightFrames]{};
     void* m_boundStage1QuarterColorView[2][kMaxInFlightFrames]{};
     void* m_boundStage1QuarterDepthView[2][kMaxInFlightFrames]{};
     void* m_boundStage1VelocityView[2][kMaxInFlightFrames]{};
