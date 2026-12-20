@@ -2183,7 +2183,7 @@ void Hooked_vkDestroyImage(void* device, void* image, const void* pAllocator) {
                 g_pendingResolveColorImage.compare_exchange_strong(pending, nullptr, std::memory_order_release);
             }
         }
-        for (size_t i = 0; i < kMaxPassSlots; ++i) {
+        for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
             PassSlot& s = g_passSlots[i];
             if (s.sceneColorImage.load(std::memory_order_acquire) == image) s.sceneColorImage.store(nullptr, std::memory_order_release);
             if (s.sceneDepthImage.load(std::memory_order_acquire) == image) s.sceneDepthImage.store(nullptr, std::memory_order_release);
@@ -4392,7 +4392,7 @@ void Hooked_vkCmdResolveImage(void* commandBuffer, void* srcImage, uint32_t srcI
                     if (dstMeta.width > 0u && dstMeta.height > 0u &&
                         dstMeta.samples <= 1u &&
                         (dstMeta.usage & kTransferDstBit) != 0u &&
-                        !IsVulkanDepthFormat(static_cast<int32_t>(dstMeta.format)) &&
+                        !RenderTargetManager::IsVulkanDepthFormat(static_cast<int32_t>(dstMeta.format)) &&
                         rtm.ShouldBlitReconstructionToSceneColor(dstImage, false, dims.fullWidth, dims.fullHeight, dstMeta)) {
                         ReconstructionPass::BlitToImage(
                             commandBuffer,

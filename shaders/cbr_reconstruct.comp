@@ -147,7 +147,7 @@ vec3 ICtCptoRGB(vec3 ictcp) {
 layout(constant_id = 0) const uint kEnableICtCp = 0u;
 
 CBR_F16V3 ClampColorF16(vec3 c) {
-    return CBR_F16V3(clamp(c, vec3(0.0), vec3(65000.0)));
+    return CBR_F16V3(clamp(c, vec3(-65000.0), vec3(65000.0)));
 }
 
 CBR_F16V3 RGBtoYCoCg16(CBR_F16V3 rgb) {
@@ -165,7 +165,7 @@ CBR_F16V3 YCoCgtoRGB16(CBR_F16V3 ycocg) {
 }
 
 CBR_F16V3 ToClampSpace16(vec3 rgb) {
-    CBR_F16V3 c16 = ClampColorF16(rgb);
+    CBR_F16V3 c16 = ClampColorF16(max(rgb, vec3(0.0)));
     if (pc.u_ColorSpace == 0u) return RGBtoYCoCg16(c16);
     if (kEnableICtCp != 0u && pc.u_ColorSpace == 2u) return ClampColorF16(RGBtoICtCp(rgb));
     return c16;
@@ -673,10 +673,10 @@ void main() {
                 spatialDepth = cardinalDepth[0];
             } else {
                 // Sony / Decima contour-directed edge resolve: combine luminance gradient and linear-depth boundary proxy
-                CBR_F16V3 c0m = ClampColorF16(cardinalColor[0]);
-                CBR_F16V3 c1m = ClampColorF16(cardinalColor[1]);
-                CBR_F16V3 c2m = ClampColorF16(cardinalColor[2]);
-                CBR_F16V3 c3m = ClampColorF16(cardinalColor[3]);
+                CBR_F16V3 c0m = ClampColorF16(max(cardinalColor[0], vec3(0.0)));
+                CBR_F16V3 c1m = ClampColorF16(max(cardinalColor[1], vec3(0.0)));
+                CBR_F16V3 c2m = ClampColorF16(max(cardinalColor[2], vec3(0.0)));
+                CBR_F16V3 c3m = ClampColorF16(max(cardinalColor[3], vec3(0.0)));
                 CBR_F16V3 horizDiff = abs(c0m - c1m);
                 CBR_F16V3 vertDiff  = abs(c2m - c3m);
                 CBR_F16V3 kDirLuma  = CBR_F16V3(CBR_F16_C(0.299), CBR_F16_C(0.587), CBR_F16_C(0.114));
