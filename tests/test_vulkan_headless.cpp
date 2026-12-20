@@ -2114,7 +2114,7 @@ int main() {
 
         const bool fAllocOk =
             makeTempImg(kFsrRenderW, kFsrRenderH, kVkFormatR16G16B16A16Sfloat, 0x02u | 0x04u, fCol, fColM) &&
-            makeTempImg(kFsrRenderW, kFsrRenderH, kVkFormatD32Sfloat,           0x02u | 0x04u, fDep, fDepM) &&
+            makeTempImg(kFsrRenderW, kFsrRenderH, kVkFormatD32Sfloat,           0x01u | 0x02u | 0x04u, fDep, fDepM) &&
             makeTempImg(kFsrRenderW, kFsrRenderH, 83u /* RG16F */,             0x02u | 0x04u, fVel, fVelM) &&
             makeTempImg(kTargetW,    kTargetH,    kVkFormatR16G16B16A16Sfloat, 0x01u | 0x02u | 0x08u, fOut, fOutM);
 
