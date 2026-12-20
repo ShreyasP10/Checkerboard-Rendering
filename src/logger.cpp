@@ -75,17 +75,21 @@ void Logger::Disable() {
 }
 
 void Logger::Shutdown() {
+    std::thread worker;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_initialized && !m_running.load()) {
+        if (!m_initialized && !m_running.load() && !m_workerThread.joinable()) {
             return;
         }
         m_running.store(false);
         m_cv.notify_all();
+        if (m_workerThread.joinable()) {
+            worker = std::move(m_workerThread);
+        }
     }
 
-    if (m_workerThread.joinable()) {
-        m_workerThread.join();
+    if (worker.joinable()) {
+        worker.join();
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);

@@ -308,6 +308,8 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                 parsed.interceptFsr2 = ParseBool(val, parsed.interceptFsr2);
             } else if (key == "SkipStage2Guide") {
                 parsed.skipStage2Guide = ParseBool(val, parsed.skipStage2Guide);
+            } else if (key == "Temporal1xNoLds") {
+                parsed.temporal1xNoLds = ParseBool(val, parsed.temporal1xNoLds);
             } else if (key == "JitterPattern") {
                 if (ToUpper(val) == "HALTON") {
                     warnings.emplace_back("JitterPattern=Halton is not implemented yet; using Checkerboard.");
@@ -420,7 +422,8 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
     file << "VelocityScaleX = " << snapshot.velocityScaleX << "\n";
     file << "VelocityScaleY = " << snapshot.velocityScaleY << "\n";
     file << "EnableCameraMotionFallback = " << (snapshot.enableCameraMotionFallback ? "true" : "false") << "\n";
-    file << "SkipStage2Guide = " << (snapshot.skipStage2Guide ? "true" : "false") << "\n\n";
+    file << "SkipStage2Guide = " << (snapshot.skipStage2Guide ? "true" : "false") << "\n";
+    file << "Temporal1xNoLds = " << (snapshot.temporal1xNoLds ? "true" : "false") << "\n\n";
 
     file << "[Jitter]\n";
     // Halton is reserved/not implemented: always persist Checkerboard so a

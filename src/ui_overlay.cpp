@@ -5,6 +5,7 @@
 #include "cbr/config.h"
 #include "cbr/cbr_engine.h"
 #include "cbr/render_target_manager.h"
+#include "cbr/reconstruction_pass.h"
 #include "cbr/hooks.h"
 #include "cbr/logger.h"
 
@@ -23,27 +24,12 @@ namespace cbr {
 namespace {
 
 void DefaultTelemetryHudCallback(const OverlayMetrics& metrics) {
-    static std::atomic<uint64_t> s_lastStampNs{ 0 };
     static std::atomic<uint32_t> s_lastOutputFrame{ ~0u };
-    static std::atomic<double>   s_smoothedFrameMs{ 16.667 };
-
-    const auto nowNs = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-    const uint64_t prevNs = s_lastStampNs.exchange(nowNs, std::memory_order_acq_rel);
-    if (prevNs != 0u && nowNs > prevNs) {
-        const double instMs = static_cast<double>(nowNs - prevNs) * 1e-6;
-        if (instMs > 0.05 && instMs < 2000.0) {
-            const double prevMs = s_smoothedFrameMs.load(std::memory_order_relaxed);
-            s_smoothedFrameMs.store(prevMs * 0.9 + instMs * 0.1, std::memory_order_relaxed);
-        }
-    }
-
     const uint32_t lastFrame = s_lastOutputFrame.load(std::memory_order_relaxed);
     if (lastFrame == ~0u || metrics.currentFrame < lastFrame || (metrics.currentFrame - lastFrame) >= 60u) {
         s_lastOutputFrame.store(metrics.currentFrame, std::memory_order_relaxed);
-        const double frameMs = s_smoothedFrameMs.load(std::memory_order_relaxed);
-        const double fps = (frameMs > 0.01) ? (1000.0 / frameMs) : 0.0;
+        const double frameMs = static_cast<double>(metrics.frameTimeMs);
+        const double fps = static_cast<double>(metrics.fps);
         const std::string text = UIOverlay::Get().FormatTelemetry(metrics);
 #if defined(_WIN32)
         char perfLine[192];
@@ -79,14 +65,27 @@ void UIOverlay::Initialize() {
     m_lastHotkeyDown.store(false, std::memory_order_relaxed);
     m_lastInsertHotkeyDown.store(false, std::memory_order_relaxed);
     m_lastDebugHotkeyDown.store(false, std::memory_order_relaxed);
+    m_lastStampNs.store(0u, std::memory_order_relaxed);
+    m_smoothedFrameMs.store(16.667, std::memory_order_relaxed);
     if (m_hudCallback.load(std::memory_order_acquire) == nullptr) {
         RegisterHudRenderCallback(&DefaultTelemetryHudCallback);
     }
+    ReconstructionPass::Get().SetHudPayloadProvider([](ReconstructionPass::HudOverlayPayload& out) -> bool {
+        auto& ui = UIOverlay::Get();
+        if (!ui.IsVisible()) {
+            out.visible = false;
+            return false;
+        }
+        out.visible = true;
+        ui.BuildHudLines(ui.GetCurrentMetrics(), out.lines, out.lineCount, out.accentRgba);
+        return true;
+    });
     m_initialized.store(true, std::memory_order_release);
     CBR_LOG_INFO("UIOverlay initialized (Visible: %s)", show ? "true" : "false");
 }
 
 void UIOverlay::Shutdown() {
+    ReconstructionPass::Get().SetHudPayloadProvider(nullptr);
     m_initialized.store(false, std::memory_order_release);
     m_visible.store(false, std::memory_order_release);
     CBR_LOG_INFO("UIOverlay shut down.");
@@ -175,6 +174,23 @@ OverlayMetrics UIOverlay::GetCurrentMetrics() const {
     metrics.lastStage1DurationMs = CBREngine::Get().GetLastStage1DurationMs();
     metrics.lastStage2DurationMs = CBREngine::Get().GetLastStage2DurationMs();
     metrics.jitterPhase = metrics.currentFrame & 1u;
+    const double frameMs = m_smoothedFrameMs.load(std::memory_order_relaxed);
+    metrics.frameTimeMs = static_cast<float>(frameMs);
+    metrics.fps = (frameMs > 0.01) ? static_cast<float>(1000.0 / frameMs) : 0.0f;
+    metrics.fp16Active = ReconstructionPass::Get().IsVulkanFloat16Enabled();
+    metrics.zeroCopyActive = ReconstructionPass::Get().IsLastZeroCopyActive();
+    metrics.fsr2Active = ReconstructionPass::Get().IsLastFsr2Active();
+    if (metrics.fsr2Active) {
+        const uint32_t fw = ReconstructionPass::Get().GetLastFsr2RenderWidth();
+        const uint32_t fh = ReconstructionPass::Get().GetLastFsr2RenderHeight();
+        if (fw > 0u && fh > 0u) {
+            metrics.quarterWidth = fw;
+            metrics.quarterHeight = fh;
+        }
+    }
+    metrics.msaaSamples = dims.msaaSamples;
+    metrics.strategyA = ReconstructionPass::Get().IsForcingStrategyA() ||
+                        (config.samplingStrategy == SamplingStrategy::StrategyA);
 
     return metrics;
 }
@@ -246,7 +262,9 @@ std::string UIOverlay::FormatTelemetry(const OverlayMetrics& m) const {
     const uint32_t msaa = RenderTargetManager::Get().GetDimensions().msaaSamples;
     const char* activeLabel = !m.isHooked
         ? "STANDBY (Awaiting graphics hook)"
-        : ((msaa == 1u) ? "ACTIVE (1x Spatial EASU+RCAS; No CBR)" : "ACTIVE (Checkerboard 2x MSAA)");
+        : (m.fsr2Active
+               ? "ACTIVE (Pre-Tonemap FSR2 1x Temporal)"
+               : ((msaa == 1u) ? "ACTIVE (1x Spatial EASU+RCAS; No CBR)" : "ACTIVE (Checkerboard 2x MSAA)"));
     static constexpr const char* kModeNames[8] = {
         "Normal", "CheckerboardMask", "DisocclusionHeatmap",
         "MotionVectors", "QuarterResRaw", "SpatialUpscaleBaseline", "RawStage1Hdr", "SampleDiff"
@@ -286,9 +304,66 @@ std::string UIOverlay::GetFormattedTelemetry() const {
     return FormatTelemetry(GetCurrentMetrics());
 }
 
+void UIOverlay::BuildHudLines(const OverlayMetrics& m,
+                              char outLines[10][33],
+                              uint32_t& outLineCount,
+                              uint32_t& outAccentRgba) const {
+    const auto cfg = ConfigManager::Get().GetConfig();
+    static constexpr const char* kShortModes[8] = {
+        "NORMAL", "MASK", "DISOCCL", "MOTION", "QRAW", "SPATIAL", "STAGE1", "SMPDIFF"
+    };
+    const char* dbgName = (m.debugView < 8u) ? kShortModes[m.debugView] : "UNK";
+
+    const char* modeLabel = "STANDBY";
+    // Packed ABGR little-endian for shader R=bits 0..7, G=8..15, B=16..23, A=24..31
+    outAccentRgba = 0xFF33B8FFu; // amber (standby / bypass)
+    if (!m.cbrEnabled) {
+        modeLabel = "BYPASS";
+    } else if (m.fsr2Active) {
+        modeLabel = "FSR2 1X TEMP";
+        outAccentRgba = 0xFFFFD840u; // cyan
+    } else if (m.isHooked && m.msaaSamples == 1u) {
+        modeLabel = "1X EASU+RCAS";
+        outAccentRgba = 0xFFFFD840u; // cyan
+    } else if (m.isHooked) {
+        modeLabel = "2X MSAA CBR";
+        outAccentRgba = 0xFF70E840u; // emerald green
+    }
+
+    const char* apiStr = (CBREngine::Get().GetActiveApi() == GraphicsApi::Vulkan)
+        ? (m.isHooked ? "VK" : "VK?")
+        : (m.isHooked ? "DX12" : "WAIT");
+
+    std::snprintf(outLines[0], 33, "%-30s", "CBR HUD [F11/INS]");
+    std::snprintf(outLines[1], 33, "MODE: %-24s", modeLabel);
+    std::snprintf(outLines[2], 33, "API : %-4s FP16:%d ZC:%d", apiStr, m.fp16Active ? 1 : 0, m.zeroCopyActive ? 1 : 0);
+    std::snprintf(outLines[3], 33, "RES : %ux%u->%ux%u", m.quarterWidth, m.quarterHeight, m.targetWidth, m.targetHeight);
+    std::snprintf(outLines[4], 33, "FPS : %.1f (%.1f MS)", static_cast<double>(m.fps), static_cast<double>(m.frameTimeMs));
+    std::snprintf(outLines[5], 33, "GPU : S1 %.2f S2 %.2f MS",
+                  static_cast<double>(m.lastStage1DurationMs), static_cast<double>(m.lastStage2DurationMs));
+    std::snprintf(outLines[6], 33, "PH  : %u  DBG:%u %s", m.jitterPhase, m.debugView, dbgName);
+    std::snprintf(outLines[7], 33, "VRAM: %.1f MIB HW:%.2f", m.vramFootprintMiB, static_cast<double>(cfg.historyWeight));
+    std::snprintf(outLines[8], 33, "STR : %s  DT:%.3f SH:%.2f",
+                  m.strategyA ? "A" : "B", static_cast<double>(cfg.depthTolerance), static_cast<double>(cfg.sharpeningStrength));
+    std::snprintf(outLines[9], 33, "%-30s", "F9:VIEW  F11/INS:HUD");
+    outLineCount = 10u;
+}
+
 void UIOverlay::Render() {
     // Check toggle hotkeys every presentation interval regardless of current visibility
     CheckHotkeys();
+
+    const auto nowNs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    const uint64_t prevNs = m_lastStampNs.exchange(nowNs, std::memory_order_acq_rel);
+    if (prevNs != 0u && nowNs > prevNs) {
+        const double instMs = static_cast<double>(nowNs - prevNs) * 1e-6;
+        if (instMs > 0.05 && instMs < 2000.0) {
+            const double prevMs = m_smoothedFrameMs.load(std::memory_order_relaxed);
+            m_smoothedFrameMs.store(prevMs * 0.9 + instMs * 0.1, std::memory_order_relaxed);
+        }
+    }
 
     if (!m_initialized.load(std::memory_order_acquire) || !m_visible.load(std::memory_order_acquire)) {
         return;

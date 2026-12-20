@@ -88,6 +88,8 @@ struct CBRConfig {
     bool            interceptFsr2{ false };
     // Bypass swapchainGuide downsample/blend in Stage 2 (faster, avoids 540p guide blur).
     bool            skipStage2Guide{ false };
+    // Use direct texelFetch variant (cbr_temporal_1x_nolds[_fp16].spv) without LDS preload for A/B benchmarking.
+    bool            temporal1xNoLds{ false };
 
     // Jitter
     JitterPattern jitterPattern{ JitterPattern::Checkerboard };

@@ -48,8 +48,8 @@ struct alignas(16) CBRCameraUniforms {
     uint32_t reservedPad;
     float    velocityScaleX{ 1.0f };
     float    velocityScaleY{ 1.0f };
-    float    jitterOffsetX{ 0.0f }; // formerly velocityPad[0]: FSR2 sub-pixel jitter X (UV units)
-    float    jitterOffsetY{ 0.0f }; // formerly velocityPad[1]: FSR2 sub-pixel jitter Y (UV units)
+    float    jitterOffsetX{ 0.0f }; // FSR2 sub-pixel jitter X in render-space px (scaled to UV for m_pipeline1x fallback)
+    float    jitterOffsetY{ 0.0f }; // FSR2 sub-pixel jitter Y in render-space px (scaled to UV for m_pipeline1x fallback)
 };
 static_assert(sizeof(CBRCameraUniforms) == 160, "CBRCameraUniforms layout drifted from shader UBO/cbuffer");
 
@@ -103,7 +103,8 @@ public:
                                        float jitterOffsetX = 0.0f, float jitterOffsetY = 0.0f,
                                        float motionVectorScaleX = 0.0f, float motionVectorScaleY = 0.0f,
                                        float cameraNear = 0.0f, float cameraFar = 0.0f,
-                                       bool reset = false);
+                                       bool reset = false,
+                                       uint32_t outputUsage = 0u);
     bool DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
 
     // Updates descriptor set with active Vulkan image views and samplers
@@ -181,6 +182,11 @@ public:
 
     void EnsureInitialLayoutsTransitioned(void* vkCommandBuffer);
     void ResetLayoutTransitions() { m_initialLayoutsTransitioned.store(false, std::memory_order_release); }
+    void InvalidateDescriptorBindings() {
+        m_descriptorsBound.store(false, std::memory_order_release);
+        m_presentDescriptorsBound.store(false, std::memory_order_release);
+        m_hudDescriptorsBound.store(false, std::memory_order_release);
+    }
 
     bool AreDescriptorsBound() const { return m_descriptorsBound.load(); }
     bool ArePresentDescriptorsBound() const { return m_presentDescriptorsBound.load(); }
@@ -191,6 +197,38 @@ public:
     bool IsForcingStrategyA() const { return m_forceStrategyA.load(std::memory_order_acquire); }
     void SetVulkanFloat16Enabled(bool enabled) { m_vulkanFloat16Enabled.store(enabled, std::memory_order_release); }
     [[nodiscard]] bool IsVulkanFloat16Enabled() const { return m_vulkanFloat16Enabled.load(std::memory_order_acquire); }
+    [[nodiscard]] bool IsHudReady() const {
+        return m_hudPipeline != nullptr && m_hudDescriptorsBound.load(std::memory_order_acquire) && m_hudUboMapped != nullptr;
+    }
+    [[nodiscard]] bool IsLastZeroCopyActive() const { return m_lastZeroCopyActive.load(std::memory_order_relaxed); }
+    [[nodiscard]] bool IsLastFsr2Active() const { return m_lastFsr2Active.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t GetLastFsr2RenderWidth() const { return m_lastFsr2RenderWidth.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t GetLastFsr2RenderHeight() const { return m_lastFsr2RenderHeight.load(std::memory_order_relaxed); }
+
+    static constexpr uint32_t kHudMaxLines = 10u;
+    static constexpr uint32_t kHudMaxCols  = 30u;
+    static constexpr size_t   kHudUboSlotStride = 512u;
+
+    struct HudOverlayPayload {
+        bool     visible{ false };
+        uint32_t lineCount{ 0u };
+        uint32_t accentRgba{ 0xFF70E840u };
+        char     lines[10][33]{};
+    };
+    using HudPayloadProviderFn = bool (*)(HudOverlayPayload& outPayload);
+    void SetHudPayloadProvider(HudPayloadProviderFn fn) { m_hudProvider.store(fn, std::memory_order_release); }
+
+    static void ComputeHudPanelRect(uint32_t targetWidth, uint32_t targetHeight,
+                                    uint32_t& outX, uint32_t& outY,
+                                    uint32_t& outW, uint32_t& outH,
+                                    uint32_t& outScale);
+    bool RecordHudOverlayOnPresentOut(void* vkCommandBuffer, uint32_t frameIndex,
+                                      bool linearTarget = false);
+    bool ExecuteHudOverlayOnSwapchain(void* vkCommandBuffer, uint32_t frameIndex,
+                                      void* swapchainImage, uint32_t swapchainInitialLayout,
+                                      uint32_t swapchainWidth, uint32_t swapchainHeight,
+                                      bool linearTarget = false);
+
     void InvalidateCachedVulkanImageViews(void* vkImage);
 
     // Camera-only depth unprojection matrices (Section 5.4).
@@ -261,13 +299,47 @@ private:
     bool  m_ownsPipeline1x{ false };
     void* m_temporal1xPipeline{ nullptr };
     bool  m_ownsTemporal1xPipeline{ false };
+    void* m_temporal1xNoLdsPipeline{ nullptr };
+    bool  m_ownsTemporal1xNoLdsPipeline{ false };
+    void* m_temporal1xDirectPipeline{ nullptr };
+    bool  m_ownsTemporal1xDirectPipeline{ false };
+    std::atomic<int> m_lastTemporal1xMode{ -1 };
+    struct Fsr2PrevDepthState {
+        void*    image{ nullptr };
+        void*    memory{ nullptr };
+        void*    view{ nullptr };
+        uint32_t width{ 0u };
+        uint32_t height{ 0u };
+        uint32_t format{ 0u };
+        uint32_t barrierAspect{ 2u };
+        bool     initialized{ false };
+    };
+    Fsr2PrevDepthState m_fsr2PrevDepth{};
+    bool EnsureFsr2PrevDepth(uint32_t width, uint32_t height, uint32_t format);
+    void DestroyFsr2PrevDepth();
     void* m_presentPipeline{ nullptr };
     bool  m_ownsPresentPipeline{ false };
+    void* m_hudPipeline{ nullptr };
+    bool  m_ownsHudPipeline{ false };
+    void* m_hudPipelineLayout{ nullptr };
+    void* m_hudDescriptorSetLayout{ nullptr };
+    void* m_hudDescriptorPool{ nullptr };
+    void* m_hudDescriptorSets[kMaxInFlightFrames]{};
+    void* m_hudUboBuffer{ nullptr };
+    void* m_hudUboMemory{ nullptr };
+    void* m_hudUboMapped{ nullptr };
+    std::atomic<bool> m_hudDescriptorsBound{ false };
+    std::atomic<HudPayloadProviderFn> m_hudProvider{ nullptr };
+    std::atomic<bool> m_lastZeroCopyActive{ false };
+    std::atomic<bool> m_lastFsr2Active{ false };
+    std::atomic<uint32_t> m_lastFsr2RenderWidth{ 0u };
+    std::atomic<uint32_t> m_lastFsr2RenderHeight{ 0u };
     void* m_pipelineLayout{ nullptr };
     void* m_descriptorSetLayout{ nullptr };
     void* m_descriptorPool{ nullptr };
     void* m_descriptorSets[2][kMaxInFlightFrames]{};
     void* m_presentDescriptorSets[2][kMaxInFlightFrames]{};
+    void* m_fsr2DescriptorSets[2][kMaxInFlightFrames]{};
     void* m_boundStage1QuarterColorView[2][kMaxInFlightFrames]{};
     void* m_boundStage1QuarterDepthView[2][kMaxInFlightFrames]{};
     void* m_boundStage1VelocityView[2][kMaxInFlightFrames]{};
