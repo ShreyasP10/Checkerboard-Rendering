@@ -815,6 +815,7 @@ void HookManager::UninstallDX12Hooks() {
         }
         g_HookedDX12Targets.clear();
         m_dx12Hooked.store(false);
+        std::lock_guard<std::mutex> initLock(g_dx12InitMutex);
         void* prevDev = g_liveD3D12Device.exchange(nullptr, std::memory_order_acq_rel);
         if (prevDev) {
             ReleaseCom(prevDev);

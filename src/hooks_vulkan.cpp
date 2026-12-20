@@ -2977,8 +2977,9 @@ inline void TryDrawStandaloneHudOnSwapchain(void* commandBuffer,
     if (g_hudDrawnFrame.exchange(curFrame, std::memory_order_acq_rel) == curFrame) {
         return;
     }
+    const bool isSrgbSwp = IsSrgbSwapchainFormat(g_swapchainFormat.load(std::memory_order_acquire));
     if (!ReconstructionPass::Get().ExecuteHudOverlayOnSwapchain(
-            commandBuffer, curFrame, resolved.colorImage, resolved.colorInitialLayout, w, h)) {
+            commandBuffer, curFrame, resolved.colorImage, resolved.colorInitialLayout, w, h, isSrgbSwp)) {
         uint32_t expected = curFrame;
         g_hudDrawnFrame.compare_exchange_strong(expected, ~0u, std::memory_order_release);
     }

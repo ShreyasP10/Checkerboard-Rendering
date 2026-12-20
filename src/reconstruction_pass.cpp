@@ -2096,7 +2096,7 @@ bool ReconstructionPass::CreateDX12Pipeline() {
 
         MinimalD3D12BufferDesc bufDesc{};
         bufDesc.Dimension = kD3D12ResourceDimensionBuffer;
-        bufDesc.Width = 256;
+        bufDesc.Width = kUboSlotStride * kMaxInFlightFrames;
         bufDesc.Height = 1;
         bufDesc.DepthOrArraySize = 1;
         bufDesc.MipLevels = 1;
@@ -2115,7 +2115,9 @@ bool ReconstructionPass::CreateDX12Pipeline() {
                 void* mapped = nullptr;
                 if (reinterpret_cast<PFN_Map>(resVmt[8])(cbvRes, 0, nullptr, &mapped) >= 0 && mapped) {
                     const CBRCameraUniforms initial = BuildCameraUniforms(false);
-                    std::memcpy(mapped, &initial, sizeof(initial));
+                    for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
+                        std::memcpy(static_cast<char*>(mapped) + s * kUboSlotStride, &initial, sizeof(initial));
+                    }
                     m_d3d12CameraCbvResource = cbvRes;
                     m_d3d12CameraCbvMapped = mapped;
                     m_d3d12CameraCbvGpuVa = reinterpret_cast<PFN_GetGpuVa>(resVmt[11])(cbvRes);
@@ -3484,7 +3486,7 @@ bool ReconstructionPass::ExecuteNativeQuarterEasuComposite(void* vkCommandBuffer
             kVkAccessShaderWriteBit, kVkAccessShaderReadBit | kVkAccessShaderWriteBit, res.presentOut.aspectMask
         };
         TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageComputeShaderBit, kVkPipelineStageComputeShaderBit, &hudPre, 1u);
-        RecordHudOverlayOnPresentOut(vkCommandBuffer, frameIndex);
+        RecordHudOverlayOnPresentOut(vkCommandBuffer, frameIndex, !encodeSrgb);
     }
 
     // Barrier #3: presentOut GENERAL -> TRANSFER_SRC_OPTIMAL
@@ -4495,7 +4497,7 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
             kVkAccessShaderWriteBit, kVkAccessShaderReadBit | kVkAccessShaderWriteBit, res.presentOut.aspectMask
         };
         TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageComputeShaderBit, kVkPipelineStageComputeShaderBit, &hudPre, 1u);
-        RecordHudOverlayOnPresentOut(vkCommandBuffer, frameIndex);
+        RecordHudOverlayOnPresentOut(vkCommandBuffer, frameIndex, !encodeSrgb);
     }
 
     // Barrier #3: presentOut GENERAL -> TRANSFER_SRC_OPTIMAL
@@ -4569,7 +4571,8 @@ void ReconstructionPass::ComputeHudPanelRect(uint32_t targetWidth, uint32_t targ
     }
 }
 
-bool ReconstructionPass::RecordHudOverlayOnPresentOut(void* vkCommandBuffer, uint32_t frameIndex) {
+bool ReconstructionPass::RecordHudOverlayOnPresentOut(void* vkCommandBuffer, uint32_t frameIndex,
+                                                      bool linearTarget) {
     auto provider = m_hudProvider.load(std::memory_order_acquire);
     if (!vkCommandBuffer || !provider || !IsHudReady() ||
         !m_hudPipelineLayout || !RenderTargetManager::Get().AreVulkanResourcesCreated()) {
@@ -4623,6 +4626,7 @@ bool ReconstructionPass::RecordHudOverlayOnPresentOut(void* vkCommandBuffer, uin
     hud.lineCount    = (std::min)(payload.lineCount, kHudMaxLines);
     hud.accentRgba   = payload.accentRgba;
     hud.cols         = kHudMaxCols;
+    hud.pad0         = linearTarget ? 1u : 0u;
     for (uint32_t r = 0u; r < hud.lineCount; ++r) {
         for (uint32_t c = 0u; c < kHudMaxCols; ++c) {
             const uint8_t ch = static_cast<uint8_t>(payload.lines[r][c]);
@@ -4649,7 +4653,8 @@ bool ReconstructionPass::RecordHudOverlayOnPresentOut(void* vkCommandBuffer, uin
 
 bool ReconstructionPass::ExecuteHudOverlayOnSwapchain(void* vkCommandBuffer, uint32_t frameIndex,
                                                       void* swapchainImage, uint32_t swapchainInitialLayout,
-                                                      uint32_t swapchainWidth, uint32_t swapchainHeight) {
+                                                      uint32_t swapchainWidth, uint32_t swapchainHeight,
+                                                      bool linearTarget) {
     auto provider = m_hudProvider.load(std::memory_order_acquire);
     if (!vkCommandBuffer || !swapchainImage || swapchainInitialLayout == 0u ||
         !provider || !IsHudReady() ||
@@ -4705,7 +4710,7 @@ bool ReconstructionPass::ExecuteHudOverlayOnSwapchain(void* vkCommandBuffer, uin
     };
     TransitionImageBarriers(vkCommandBuffer, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, toHud, 1u);
 
-    const bool drew = RecordHudOverlayOnPresentOut(vkCommandBuffer, frameIndex);
+    const bool drew = RecordHudOverlayOnPresentOut(vkCommandBuffer, frameIndex, linearTarget);
 
     const VulkanImageTransition toBlitBack[2] = {
         { res.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutTransferSrcOptimal,
@@ -4885,9 +4890,11 @@ bool ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t f
             }
             pfnSetRootSig(d3d12GraphicsCommandList, m_d3d12RootSignature);
             pfnSetPSO(d3d12GraphicsCommandList, m_d3d12PipelineState);
+            const uint32_t cbvSlot = frameIndex % kMaxInFlightFrames;
+            const size_t cbvOffset = static_cast<size_t>(cbvSlot) * kUboSlotStride;
             if (m_d3d12CameraCbvMapped) {
                 const CBRCameraUniforms camUniforms = BuildCameraUniforms();
-                std::memcpy(m_d3d12CameraCbvMapped, &camUniforms, sizeof(camUniforms));
+                std::memcpy(static_cast<char*>(m_d3d12CameraCbvMapped) + cbvOffset, &camUniforms, sizeof(camUniforms));
             }
             pfnSetConstants(d3d12GraphicsCommandList, 0, static_cast<uint32_t>(sizeof(pushConstants) / 4u), &pushConstants, 0);
             pfnSetRootTable(d3d12GraphicsCommandList, 1, dx12.srvGpuHandle[activeSetIdx]);
@@ -4895,7 +4902,7 @@ bool ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t f
             pfnSetRootTable(d3d12GraphicsCommandList, 3, dx12.samplerGpuHandle);
             if (m_d3d12CameraCbvGpuVa && vmt[37]) {
                 auto pfnSetRootCBV = reinterpret_cast<PFN_SetComputeRootConstantBufferView>(vmt[37]);
-                pfnSetRootCBV(d3d12GraphicsCommandList, 4, m_d3d12CameraCbvGpuVa);
+                pfnSetRootCBV(d3d12GraphicsCommandList, 4, m_d3d12CameraCbvGpuVa + static_cast<uint64_t>(cbvOffset));
             }
 
             const auto cpuStart = std::chrono::steady_clock::now();

@@ -412,8 +412,11 @@ void CrashHandler::Uninstall() {
     if (!m_installed.exchange(false, std::memory_order_acq_rel)) return;
     SetUnhandledExceptionFilter(g_previousFilter.exchange(nullptr, std::memory_order_acq_rel));
 
-    g_moduleCacheCount[0].store(0, std::memory_order_release);
-    g_moduleCacheCount[1].store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_moduleCacheMutex);
+        g_moduleCacheCount[0].store(0, std::memory_order_release);
+        g_moduleCacheCount[1].store(0, std::memory_order_release);
+    }
 
     g_pfnMiniDumpWriteDump.store(nullptr, std::memory_order_release);
     if (g_hDbgHelp) {

@@ -222,10 +222,12 @@ public:
                                     uint32_t& outX, uint32_t& outY,
                                     uint32_t& outW, uint32_t& outH,
                                     uint32_t& outScale);
-    bool RecordHudOverlayOnPresentOut(void* vkCommandBuffer, uint32_t frameIndex);
+    bool RecordHudOverlayOnPresentOut(void* vkCommandBuffer, uint32_t frameIndex,
+                                      bool linearTarget = false);
     bool ExecuteHudOverlayOnSwapchain(void* vkCommandBuffer, uint32_t frameIndex,
                                       void* swapchainImage, uint32_t swapchainInitialLayout,
-                                      uint32_t swapchainWidth, uint32_t swapchainHeight);
+                                      uint32_t swapchainWidth, uint32_t swapchainHeight,
+                                      bool linearTarget = false);
 
     void InvalidateCachedVulkanImageViews(void* vkImage);
 

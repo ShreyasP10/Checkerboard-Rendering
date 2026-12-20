@@ -295,7 +295,7 @@ bool CBREngine::TryInstallHooks() {
 }
 
 void CBREngine::Shutdown(bool isProcessExit) {
-    if (!m_initialized.load()) return;
+    if (!m_initialized.exchange(false, std::memory_order_acq_rel)) return;
 
     if (!isProcessExit) {
         CBR_LOG_INFO("Shutting down CBREngine cleanly...");
@@ -306,8 +306,6 @@ void CBREngine::Shutdown(bool isProcessExit) {
         RenderTargetManager::Get().Shutdown();
         Logger::Get().Shutdown();
     }
-
-    m_initialized.store(false);
 }
 
 bool CBREngine::ConsumeCandidatePassActive(void* cmdBuffer) {
