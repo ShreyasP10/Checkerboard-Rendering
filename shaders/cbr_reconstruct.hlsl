@@ -102,7 +102,7 @@ float3 RGBtoICtCp(float3 rgb)
     lms.y = dot(rgb, float3(0.0828188f, 0.7938356f,  0.1233592f));
     lms.z = dot(rgb, float3(0.0125411f, 0.0767544f,  0.9107026f));
 
-    float3 lmsPrime = sign(lms) * pow(abs(lms), float3(0.25f, 0.25f, 0.25f));
+    float3 lmsPrime = sign(lms) * sqrt(sqrt(abs(lms)));
 
     float3 ictcp;
     ictcp.x = dot(lmsPrime, float3(0.5f, 0.5f, 0.0f));
@@ -200,7 +200,7 @@ float FetchDepth(CbrSample s) {
 // MIRRORS include/cbr/depth_convention.h
 // NaN/Inf device depth yields NaN so the disocclusion test must reject it.
 float LinearizeDepth(float d) {
-    if (!isnan(d) && !isinf(d) && g_DepthNear > 0.0f) {
+    if (!isnan(d) && !isinf(d) && d >= 0.0f && g_DepthNear > 0.0f) {
         float n = g_DepthNear;
         float f = g_DepthFar;
         if (g_DepthMode == 1u) {
@@ -372,17 +372,20 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
     bool velZero = dot(velocity, velocity) < 1e-12f;
     if (g_HasCameraMatrices != 0u &&
         (g_EnableCameraFallback != 0u || velZero || velocityBad)) {
-        float4 clipPos = float4(uv * 2.0f - 1.0f, currentDepth, 1.0f);
+        float4 clipPos = float4(uv.x * 2.0f - 1.0f, 1.0f - 2.0f * uv.y, currentDepth, 1.0f);
         float4 worldH = mul(g_CurrViewProjInv, clipPos);
         if (!isinf(worldH.w) && !isnan(worldH.w) && abs(worldH.w) > 1e-6f) {
             float4 worldPos = worldH / worldH.w;
             float4 prevClip = mul(g_PrevViewProj, worldPos);
             if (!isinf(prevClip.w) && !isnan(prevClip.w) && abs(prevClip.w) > 1e-6f) {
-                float2 prevUV = (prevClip.xy / prevClip.w) * 0.5f + 0.5f;
-                float2 camVel = clamp(uv - prevUV, float2(-0.5f, -0.5f), float2(0.5f, 0.5f));
-                if (!isinf(camVel.x) && !isnan(camVel.x) && !isinf(camVel.y) && !isnan(camVel.y)) {
-                    velocity = camVel;
+                float2 prevNDC = prevClip.xy / prevClip.w;
+                float2 prevUV = float2(prevNDC.x * 0.5f + 0.5f, 0.5f - 0.5f * prevNDC.y);
+                if (prevUV.x >= 0.0f && prevUV.x <= 1.0f && prevUV.y >= 0.0f && prevUV.y <= 1.0f &&
+                    !isinf(prevUV.x) && !isnan(prevUV.x) && !isinf(prevUV.y) && !isnan(prevUV.y)) {
+                    velocity = clamp(uv - prevUV, float2(-0.5f, -0.5f), float2(0.5f, 0.5f));
                     velocityBad = isinf(uv.x) || isnan(uv.x) || isinf(uv.y) || isnan(uv.y);
+                } else {
+                    velocityBad = true;
                 }
             }
         }
@@ -415,7 +418,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         int2 historyCoord = clamp(int2(historyUV * g_TargetResolution), int2(0, 0), targetSize - int2(1, 1));
         previousDepth = g_HistoryDepth.Load(int3(historyCoord, 0)).r;
         float prevLin = LinearizeDepth(previousDepth);
-        bool depthBad = isinf(currentLinear) || isnan(currentLinear) || isinf(prevLin) || isnan(prevLin);
+        bool depthBad = (previousDepth < 0.0f) || isinf(currentLinear) || isnan(currentLinear) || isinf(prevLin) || isnan(prevLin);
         float deltaAvg = depthBad ? 10.0f : abs(currentLinear - prevLin) / max(currentLinear, 1e-5f);
         float deltaClosest = depthBad ? 10.0f : abs(closestCardinalLin - prevLin) / max(closestCardinalLin, 1e-5f);
         float coplanarLin = (abs(cardinalLinear[0] - cardinalLinear[1]) < abs(cardinalLinear[2] - cardinalLinear[3]))
@@ -432,8 +435,8 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
             isDisoccluded = true;
         } else if (!isCurrentSampleActive || (isStatic && g_HistoryWeight > 0.0f) || g_DebugView == 2u) {
             historyColor = g_HistoryColor.SampleLevel(g_LinearClampSampler, historyUV, 0.0f);
-            if (historyColor.a < 0.5f) {
-                isDisoccluded = true; // Cleared history buffer
+            if (historyColor.a < 0.5f || any(isnan(historyColor.rgb)) || any(isinf(historyColor.rgb))) {
+                isDisoccluded = true; // Cleared or non-finite history buffer
             }
         }
     }
@@ -550,6 +553,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
                 float3 accumColor = float3(0.0f, 0.0f, 0.0f);
                 float accumDepth = 0.0f;
                 float accumWeight = 0.0f;
+                float accumDepthWeight = 0.0f;
 
                 for (int i = 0; i < 4; ++i) {
                     if (!cardinalColValid[i]) continue;
@@ -562,13 +566,16 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
                     float totalWeight = depthWeight * dirBias[i];
 
                     accumColor += sCol * totalWeight;
-                    accumDepth += cardinalDepth[i] * totalWeight;
                     accumWeight += totalWeight;
+                    if (cardinalValid[i]) {
+                        accumDepth += cardinalDepth[i] * totalWeight;
+                        accumDepthWeight += totalWeight;
+                    }
                 }
 
                 if (accumWeight > 1e-4f) {
                     spatialColor = accumColor / accumWeight;
-                    spatialDepth = accumDepth / accumWeight;
+                    spatialDepth = (accumDepthWeight > 1e-4f) ? (accumDepth / accumDepthWeight) : currentDepth;
                 } else {
                     spatialColor = isCurrentSampleActive ? currentColor : (
                         cardinalColor[0] + cardinalColor[1] + cardinalColor[2] + cardinalColor[3]

@@ -411,11 +411,12 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
             void* p = rawResolver(vkDevice, name);
             if (p) return p;
         }
-        if (pfnGetDeviceProcAddr && vkDevice) {
+        // Fallback avoids loader trampolines only when no raw resolver is attached.
+        if (!rawResolver && pfnGetDeviceProcAddr && vkDevice) {
             void* p = pfnGetDeviceProcAddr(vkDevice, name);
             if (p) return p;
         }
-        return GetVulkanLoaderSymbol(vulkanModule, name);
+        return rawResolver ? nullptr : GetVulkanLoaderSymbol(vulkanModule, name);
     };
 
     auto pfnCreateImage = reinterpret_cast<PFN_vkCreateImage>(resolveDeviceFunc("vkCreateImage"));
@@ -716,11 +717,11 @@ void RenderTargetManager::DestroyVulkanResources() {
             void* p = rawResolver(m_vkDevice, name);
             if (p) return p;
         }
-        if (pfnGetDeviceProcAddr && m_vkDevice) {
+        if (!rawResolver && pfnGetDeviceProcAddr && m_vkDevice) {
             void* p = pfnGetDeviceProcAddr(m_vkDevice, name);
             if (p) return p;
         }
-        return GetVulkanLoaderSymbol(vulkanModule, name);
+        return rawResolver ? nullptr : GetVulkanLoaderSymbol(vulkanModule, name);
     };
 
     auto pfnDeviceWaitIdle = reinterpret_cast<int (*)(void*)>(resolveDeviceFunc("vkDeviceWaitIdle"));
@@ -1329,7 +1330,7 @@ bool RenderTargetManager::ShouldBlitReconstructionToSceneColor(const void* gameC
     srcMeta.width = dims.fullWidth;
     srcMeta.height = dims.fullHeight;
     srcMeta.samples = kVkSampleCount1Bit;
-    srcMeta.format = kVkFormatR16G16B16A16Sfloat;
+    srcMeta.format = kVkFormatB10G11R11UfloatPack32;
     srcMeta.usage = kVkImageUsageTransferSrcBit;
 
     return ValidateImageTransfer(srcMeta, dstMeta, true /* isBlit */);

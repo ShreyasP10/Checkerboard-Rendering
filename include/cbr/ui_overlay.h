@@ -22,6 +22,13 @@ struct OverlayMetrics {
     float    lastStage1DurationMs{ 0.0f };
     float    lastStage2DurationMs{ 0.0f };
     uint32_t jitterPhase{ 0 };
+    float    fps{ 0.0f };
+    float    frameTimeMs{ 0.0f };
+    bool     fp16Active{ false };
+    bool     zeroCopyActive{ false };
+    bool     fsr2Active{ false };
+    uint32_t msaaSamples{ 2 };
+    bool     strategyA{ true };
 };
 
 // Function callback signature for custom in-game HUD or Dear ImGui renderers
@@ -44,6 +51,10 @@ public:
     OverlayMetrics GetCurrentMetrics() const;
     std::string    FormatTelemetry(const OverlayMetrics& metrics) const;
     std::string    GetFormattedTelemetry() const;
+    void           BuildHudLines(const OverlayMetrics& metrics,
+                                 char outLines[10][33],
+                                 uint32_t& outLineCount,
+                                 uint32_t& outAccentRgba) const;
 
     // Interactive Control HUD API (Category 7, Item 96)
     void SetHistoryWeight(float weight);
@@ -67,6 +78,8 @@ private:
     std::atomic<bool>              m_lastHotkeyDown{ false };
     std::atomic<bool>              m_lastInsertHotkeyDown{ false };
     std::atomic<bool>              m_lastDebugHotkeyDown{ false };
+    std::atomic<uint64_t>          m_lastStampNs{ 0 };
+    std::atomic<double>            m_smoothedFrameMs{ 16.667 };
     std::atomic<HudRenderCallback> m_hudCallback{ nullptr };
 };
 

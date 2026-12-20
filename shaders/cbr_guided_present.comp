@@ -216,6 +216,7 @@ CBR_F16V3 ComputeGuidedSrgbAt(ivec2 p, int lx, int ly, CBR_F16V3 toneH, vec2 min
     CBR_F16 ratio = CBR_F16_C(1.0) + (rawRatio - CBR_F16_C(1.0)) * veilWeight * mix(CBR_F16_C(0.65), CBR_F16_C(1.0), highlightKnee);
     CBR_F16 lumDetail = (lumH - lumL) * veilWeight * highlightKnee;
     CBR_F16 addContrast = clamp(lumDetail * CBR_F16_C(0.35), CBR_F16_C(-0.14), CBR_F16_C(0.14))
+                        * smoothstep(CBR_F16_C(0.01), CBR_F16_C(0.06), curL)
                         * (CBR_F16_C(1.0) - smoothstep(CBR_F16_C(0.04), CBR_F16_C(0.22), curL));
 
     CBR_F16 guidedL = clamp(curL * ratio + addContrast, CBR_F16_C(0.0), CBR_F16_C(1.0));

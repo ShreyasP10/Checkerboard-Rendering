@@ -1084,7 +1084,8 @@ static void TestPatternScanner() {
     // Instruction starts at mockMemory + 3, length is 7 bytes (48 8B 05 12 34 00 00), displacement is 0x00003412
     const uint8_t* ripTarget = PatternScanner::ResolveRipRelative(mockMemory + 3, 7, 3);
     const int32_t expectedDisplacement = 0x00003412;
-    CHECK(ripTarget == (mockMemory + 3 + 7 + expectedDisplacement));
+    const uintptr_t expectedAddr = reinterpret_cast<uintptr_t>(mockMemory) + 3u + 7u + static_cast<uintptr_t>(expectedDisplacement);
+    CHECK(reinterpret_cast<uintptr_t>(ripTarget) == expectedAddr);
 
     // 5. Malformed/empty patterns, buffer-too-short bounds, and wildcard-leading pattern fallback
     CHECK(!PatternScanner::ParseIdaPattern("", bytes, mask));

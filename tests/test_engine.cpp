@@ -9,6 +9,7 @@
 #include "cbr/config.h"
 #include "cbr/hooks.h"
 #include "cbr/hooks_fsr2.h"
+#include "cbr/reconstruction_pass.h"
 #include "cbr/render_target_manager.h"
 #include "cbr/ui_overlay.h"
 
@@ -173,6 +174,24 @@ static void RunVulkanTests() {
     // Default HUD callback runs cleanly when visible before custom override (Item H-04)
     ui.SetVisible(true);
     ui.Render();
+    {
+        uint32_t px = 0u, py = 0u, pw = 0u, ph = 0u, sc = 0u;
+        const uint32_t testRes[4][2] = { { 1280u, 720u }, { 1920u, 1080u }, { 2560u, 1440u }, { 3840u, 2160u } };
+        for (const auto& r : testRes) {
+            ReconstructionPass::ComputeHudPanelRect(r[0], r[1], px, py, pw, ph, sc);
+            CHECK(px > r[0] / 2u); // Right-side anchored (leaves left side clear for MSI Afterburner)
+            CHECK(px + pw <= r[0]);
+            CHECK(py >= 100u);     // Clears RDR2 top-right clock/bounty icon
+            CHECK(py + ph <= r[1]);
+            CHECK(sc >= 1u);
+        }
+        char hudLines[10][33]{};
+        uint32_t hudCount = 0u, hudAccent = 0u;
+        ui.BuildHudLines(metrics, hudLines, hudCount, hudAccent);
+        CHECK(hudCount == 10u);
+        CHECK(std::string(hudLines[0]).find("CBR HUD") != std::string::npos);
+        CHECK(hudAccent != 0u);
+    }
     ui.SetVisible(false);
 
     // Interactive HUD control testing (Item 96)

@@ -8,8 +8,11 @@
 
 #include <MinHook.h>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -133,8 +136,17 @@ using PFN_ffxFsr2ContextDispatch = int32_t (*)(void* context, const FfxFsr2Dispa
 std::atomic<PFN_ffxFsr2ContextDispatch> g_Original_ffxFsr2ContextDispatch{ nullptr };
 void* g_fsr2DispatchTarget = nullptr;
 std::atomic<bool> g_fsr2HookInstalled{ false };
+std::atomic<uint32_t> g_fsr2InFlight{ 0u };
+std::mutex g_fsr2HookMutex;
+std::mutex g_fsr2DispatchMutex;
+
+struct ScopedFsr2InFlight {
+    ScopedFsr2InFlight() { g_fsr2InFlight.fetch_add(1u, std::memory_order_acq_rel); }
+    ~ScopedFsr2InFlight() { g_fsr2InFlight.fetch_sub(1u, std::memory_order_acq_rel); }
+};
 
 int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescription* desc) {
+    ScopedFsr2InFlight inFlightGuard;
     PFN_ffxFsr2ContextDispatch origFn = g_Original_ffxFsr2ContextDispatch.load(std::memory_order_acquire);
     if (!origFn) {
         return -1;
@@ -190,6 +202,9 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
     }
 
     // Only intercept when Vulkan backend is active and resources match target output dimensions
+    if (CBREngine::Get().GetActiveApi() != GraphicsApi::Vulkan) {
+        return origFn(context, desc);
+    }
     const auto dims = RenderTargetManager::Get().GetDimensions();
     if (dims.fullWidth != outW || dims.fullHeight != outH) {
         static std::atomic<bool> s_loggedSizeMismatch{ false };
@@ -217,6 +232,10 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
     const uint32_t depthFmt = resolveVkFormat(desc->depth.resource, desc->depth.description.format, true);
     const uint32_t velFmt   = resolveVkFormat(desc->motionVectors.resource, desc->motionVectors.description.format, false);
     const uint32_t outFmt   = resolveVkFormat(desc->output.resource, desc->output.description.format, false);
+    uint32_t outTrackedFmt = 0u, outTrackedSamples = 0u, outUsage = 0u;
+    if (desc->output.resource) {
+        LookupTrackedVulkanImageMetadata(desc->output.resource, outTrackedFmt, outTrackedSamples, outUsage);
+    }
 
     // (The first-call ABI values are logged at detour entry, before the guards.)
     const uint32_t colorLayout = FfxStateToVkLayout(desc->color.state);
@@ -225,22 +244,29 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
     const uint32_t outLayout   = FfxStateToVkLayout(desc->output.state);
 
     const uint32_t frameIdx = CBREngine::Get().GetCurrentFrameIndex();
-    if (ReconstructionPass::Get().ExecuteFsr2PreTonemapTemporal(
-            desc->commandList,
-            frameIdx,
-            desc->color.resource, colorFmt, colorLayout, renderW, renderH,
-            desc->depth.resource, depthFmt, depthLayout,
-            desc->motionVectors.resource, velFmt, velLayout,
-            desc->output.resource, outFmt, outLayout, outW, outH,
-            desc->jitterOffset.x, desc->jitterOffset.y,
-            desc->motionVectorScale.x, desc->motionVectorScale.y,
-            desc->cameraNear, desc->cameraFar, desc->reset)) {
-        if (desc->reset) {
-            RenderTargetManager::Get().ResetHistory();
+    bool dispatched = false;
+    {
+        std::lock_guard<std::mutex> dispatchLock(g_fsr2DispatchMutex);
+        if (CBREngine::Get().HasDispatchedThisFrame()) {
+            return origFn(context, desc);
         }
-        CBREngine::Get().TryClaimFrameDispatch();
-        CBREngine::Get().SetLastStageDurationsMs(
-            ReconstructionPass::Get().GetLastDispatchDurationMs(), 0.0f);
+        dispatched = ReconstructionPass::Get().ExecuteFsr2PreTonemapTemporal(
+                desc->commandList,
+                frameIdx,
+                desc->color.resource, colorFmt, colorLayout, renderW, renderH,
+                desc->depth.resource, depthFmt, depthLayout,
+                desc->motionVectors.resource, velFmt, velLayout,
+                desc->output.resource, outFmt, outLayout, outW, outH,
+                desc->jitterOffset.x, desc->jitterOffset.y,
+                desc->motionVectorScale.x, desc->motionVectorScale.y,
+                desc->cameraNear, desc->cameraFar, desc->reset, outUsage);
+        if (dispatched) {
+            CBREngine::Get().TryClaimFrameDispatch();
+            CBREngine::Get().SetLastStageDurationsMs(
+                ReconstructionPass::Get().GetLastDispatchDurationMs(), 0.0f);
+        }
+    }
+    if (dispatched) {
         static std::atomic<bool> s_loggedFsr2{ false };
         if (!s_loggedFsr2.exchange(true, std::memory_order_relaxed)) {
             CBR_LOG_INFO("Pre-Tonemap FSR 2 Temporal active! %ux%u -> %ux%u (1x, zero MSAA, no Stage 2, fp16=%d)",
@@ -256,6 +282,7 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
 } // namespace
 
 bool InstallFsr2Hooks() {
+    std::lock_guard<std::mutex> lock(g_fsr2HookMutex);
     if (g_fsr2HookInstalled.load(std::memory_order_acquire)) {
         return true;
     }
@@ -279,25 +306,35 @@ bool InstallFsr2Hooks() {
     void* origPtr = nullptr;
     if (MH_CreateHook(dispatchAddr,
                       reinterpret_cast<void*>(&Hooked_ffxFsr2ContextDispatch),
-                      &origPtr) == MH_OK &&
-        MH_EnableHook(dispatchAddr) == MH_OK) {
+                      &origPtr) == MH_OK) {
+        // Store trampoline BEFORE MH_EnableHook so concurrent callers never observe nullptr.
         g_Original_ffxFsr2ContextDispatch.store(
             reinterpret_cast<PFN_ffxFsr2ContextDispatch>(origPtr), std::memory_order_release);
-        g_fsr2DispatchTarget = dispatchAddr;
-        g_fsr2HookInstalled.store(true, std::memory_order_release);
-        CBR_LOG_INFO("MinHook: Detoured ffxFsr2ContextDispatch at %p (Pre-Tonemap 1x Temporal ready).", dispatchAddr);
-        return true;
+        if (MH_EnableHook(dispatchAddr) == MH_OK) {
+            g_fsr2DispatchTarget = dispatchAddr;
+            g_fsr2HookInstalled.store(true, std::memory_order_release);
+            CBR_LOG_INFO("MinHook: Detoured ffxFsr2ContextDispatch at %p (Pre-Tonemap 1x Temporal ready).", dispatchAddr);
+            return true;
+        }
+        g_Original_ffxFsr2ContextDispatch.store(nullptr, std::memory_order_release);
+        MH_RemoveHook(dispatchAddr);
     }
 #endif
     return false;
 }
 
 void RemoveFsr2Hooks() {
+    std::lock_guard<std::mutex> lock(g_fsr2HookMutex);
 #if defined(_WIN32)
     if (g_fsr2HookInstalled.exchange(false, std::memory_order_acq_rel) && g_fsr2DispatchTarget) {
-        MH_DisableHook(g_fsr2DispatchTarget);
-        MH_RemoveHook(g_fsr2DispatchTarget);
+        void* target = g_fsr2DispatchTarget;
         g_fsr2DispatchTarget = nullptr;
+        MH_DisableHook(target);
+        g_Original_ffxFsr2ContextDispatch.store(nullptr, std::memory_order_release);
+        for (int spin = 0; spin < 200 && g_fsr2InFlight.load(std::memory_order_acquire) != 0u; ++spin) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        MH_RemoveHook(target);
     }
 #endif
 }

@@ -164,23 +164,31 @@ def calculate_vram_footprint():
     fw, fh = 3840, 2160
     samples = 2
 
-    # Quarter-res 2x MSAA buffers
+    # Quarter-res 2x MSAA buffers (mirroring RenderTargetManager::CreateVulkanResources)
     q_color = qw * qh * 8 * samples      # 33,177,600 B (RGBA16F, 2x MSAA)
     q_depth = qw * qh * 4 * samples      # 16,588,800 B (D32_SFLOAT, 2x MSAA)
+    q_vel   = qw * qh * 4 * samples      # 16,588,800 B (R16G16_SFLOAT, 2x MSAA)
 
     # Ping-pong history buffers (A & B)
-    hist_color = fw * fh * 8 * 2         # 132,710,400 B (RGBA16F, full-res)
+    hist_color = fw * fh * 4 * 2         # 66,355,200 B (B10G11R11_UFLOAT_PACK32, full-res)
     hist_depth = fw * fh * 4 * 2         # 66,355,200 B (R32_SFLOAT, full-res)
 
-    total_bytes = q_color + q_depth + hist_color + hist_depth
+    # Stage-2 guide & tonemapped LDR present output
+    swap_guide = qw * qh * 8             # 16,588,800 B (RGBA16F, quarter-res)
+    present_out = fw * fh * 4            # 33,177,600 B (R8G8B8A8_UNORM, full-res)
+
+    total_bytes = q_color + q_depth + q_vel + hist_color + hist_depth + swap_guide + present_out
     mib = total_bytes / (1024.0 * 1024.0)
     mb = total_bytes / 1000000.0
 
     print(f"4K CBR Render Target Allocations:")
     print(f"  - QuarterColor (1920x1080 2x MSAA RGBA16F): {q_color:>12,d} B ({q_color / (1024**2):.2f} MiB)")
     print(f"  - QuarterDepth (1920x1080 2x MSAA D32F):    {q_depth:>12,d} B ({q_depth / (1024**2):.2f} MiB)")
-    print(f"  - HistoryColor A & B (3840x2160 RGBA16F):   {hist_color:>12,d} B ({hist_color / (1024**2):.2f} MiB)")
+    print(f"  - Velocity (1920x1080 2x MSAA RG16F):       {q_vel:>12,d} B ({q_vel / (1024**2):.2f} MiB)")
+    print(f"  - HistoryColor A & B (3840x2160 B10G11R11): {hist_color:>12,d} B ({hist_color / (1024**2):.2f} MiB)")
     print(f"  - HistoryDepth A & B (3840x2160 R32F):      {hist_depth:>12,d} B ({hist_depth / (1024**2):.2f} MiB)")
+    print(f"  - SwapchainGuide (1920x1080 RGBA16F):       {swap_guide:>12,d} B ({swap_guide / (1024**2):.2f} MiB)")
+    print(f"  - PresentOut (3840x2160 RGBA8):             {present_out:>12,d} B ({present_out / (1024**2):.2f} MiB)")
     print(f"  Total Active Allocated VRAM:                {total_bytes:>12,d} B ({mib:.2f} MiB / {mb:.2f} MB)")
 
     # Omitted auxiliary output buffers (Item M-06):
