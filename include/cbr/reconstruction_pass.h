@@ -104,7 +104,11 @@ public:
                                        float motionVectorScaleX = 0.0f, float motionVectorScaleY = 0.0f,
                                        float cameraNear = 0.0f, float cameraFar = 0.0f,
                                        bool reset = false,
-                                       uint32_t outputUsage = 0u);
+                                       uint32_t outputUsage = 0u,
+                                       void* reactiveImage = nullptr, uint32_t reactiveFormat = 0u,
+                                       uint32_t reactiveLayout = 0u, uint32_t reactiveUsage = 0u,
+                                       void* transCompImage = nullptr, uint32_t transCompFormat = 0u,
+                                       uint32_t transCompLayout = 0u, uint32_t transCompUsage = 0u);
     bool DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
 
     // Updates descriptor set with active Vulkan image views and samplers
@@ -317,6 +321,15 @@ private:
     Fsr2PrevDepthState m_fsr2PrevDepth{};
     bool EnsureFsr2PrevDepth(uint32_t width, uint32_t height, uint32_t format);
     void DestroyFsr2PrevDepth();
+    struct Fsr2DummyMaskState {
+        void* image{ nullptr };
+        void* memory{ nullptr };
+        void* view{ nullptr };
+        bool  initialized{ false };
+    };
+    Fsr2DummyMaskState m_fsr2DummyMask{};
+    bool EnsureFsr2DummyMask();
+    void DestroyFsr2DummyMask();
     void* m_presentPipeline{ nullptr };
     bool  m_ownsPresentPipeline{ false };
     void* m_hudPipeline{ nullptr };
@@ -337,6 +350,9 @@ private:
     void* m_pipelineLayout{ nullptr };
     void* m_descriptorSetLayout{ nullptr };
     void* m_descriptorPool{ nullptr };
+    void* m_fsr2PipelineLayout{ nullptr };
+    void* m_fsr2DescriptorSetLayout{ nullptr };
+    void* m_fsr2DescriptorPool{ nullptr };
     void* m_descriptorSets[2][kMaxInFlightFrames]{};
     void* m_presentDescriptorSets[2][kMaxInFlightFrames]{};
     void* m_fsr2DescriptorSets[2][kMaxInFlightFrames]{};

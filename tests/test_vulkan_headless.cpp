@@ -2100,6 +2100,8 @@ int main() {
         void* fCol = nullptr; void* fColM = nullptr;
         void* fDep = nullptr; void* fDepM = nullptr;
         void* fVel = nullptr; void* fVelM = nullptr;
+        void* fReact = nullptr; void* fReactM = nullptr;
+        void* fTrans = nullptr; void* fTransM = nullptr;
         void* fOut = nullptr; void* fOutM = nullptr;
 
         cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) {
@@ -2116,6 +2118,8 @@ int main() {
             makeTempImg(kFsrRenderW, kFsrRenderH, kVkFormatR16G16B16A16Sfloat, 0x02u | 0x04u, fCol, fColM) &&
             makeTempImg(kFsrRenderW, kFsrRenderH, kVkFormatD32Sfloat,           0x01u | 0x02u | 0x04u, fDep, fDepM) &&
             makeTempImg(kFsrRenderW, kFsrRenderH, 83u /* RG16F */,             0x02u | 0x04u, fVel, fVelM) &&
+            makeTempImg(kFsrRenderW, kFsrRenderH, 9u /* R8_UNORM */,           0x02u | 0x04u, fReact, fReactM) &&
+            makeTempImg(kFsrRenderW, kFsrRenderH, 9u /* R8_UNORM */,           0x02u | 0x04u, fTrans, fTransM) &&
             makeTempImg(kTargetW,    kTargetH,    kVkFormatR16G16B16A16Sfloat, 0x01u | 0x02u | 0x08u, fOut, fOutM);
 
         if (fAllocOk && rtm.CreateVulkanResources(device, physDev) && pass.InitializeVulkan(device, physDev)) {
@@ -2144,6 +2148,8 @@ int main() {
                         cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fCol, colOld, kVkImageLayoutTransferDstOptimal, (v == 0u && tf == 0u) ? kVkPipelineStageTopOfPipeBit : kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
                         cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fDep, colOld, kVkImageLayoutTransferDstOptimal, (v == 0u && tf == 0u) ? kVkPipelineStageTopOfPipeBit : kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectDepthBit);
                         cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fVel, colOld, kVkImageLayoutTransferDstOptimal, (v == 0u && tf == 0u) ? kVkPipelineStageTopOfPipeBit : kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fReact, colOld, kVkImageLayoutTransferDstOptimal, (v == 0u && tf == 0u) ? kVkPipelineStageTopOfPipeBit : kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fTrans, colOld, kVkImageLayoutTransferDstOptimal, (v == 0u && tf == 0u) ? kVkPipelineStageTopOfPipeBit : kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
                         cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fOut, outOld, kVkImageLayoutTransferDstOptimal, (v == 0u && tf == 0u) ? kVkPipelineStageTopOfPipeBit : kVkPipelineStageTransferBit, kVkPipelineStageTransferBit, (v == 0u && tf == 0u) ? 0u : kVkAccessTransferReadBit, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
                         const VkImageSubresourceRangeMin cRange{ kVkImageAspectColorBit, 0u, 1u, 0u, 1u };
                         const VkImageSubresourceRangeMin dRange{ kVkImageAspectDepthBit, 0u, 1u, 0u, 1u };
@@ -2153,10 +2159,16 @@ int main() {
                         pfnCmdClearColorImage(cmdBuf, fCol, kVkImageLayoutTransferDstOptimal, &colVal, 1u, &cRange);
                         pfnCmdClearDepthStencilImage(cmdBuf, fDep, kVkImageLayoutTransferDstOptimal, &depVal, 1u, &dRange);
                         pfnCmdClearColorImage(cmdBuf, fVel, kVkImageLayoutTransferDstOptimal, &velVal, 1u, &cRange);
+                        pfnCmdClearColorImage(cmdBuf, fReact, kVkImageLayoutTransferDstOptimal, &velVal, 1u, &cRange);
+                        pfnCmdClearColorImage(cmdBuf, fTrans, kVkImageLayoutTransferDstOptimal, &velVal, 1u, &cRange);
                         cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fCol, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectColorBit);
                         cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fDep, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectDepthBit);
                         cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fVel, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectColorBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fReact, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectColorBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fTrans, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectColorBit);
 
+                        // v == 1 tests the 1x1 dummy mask fallback (null masks); v == 0/2 bind real R8_UNORM masks.
+                        const bool bindRealMasks = (v != 1u);
                         if (!pass.ExecuteFsr2PreTonemapTemporal(
                                 cmdBuf, v * 2u + tf,
                                 fCol, kVkFormatR16G16B16A16Sfloat, kVkImageLayoutShaderReadOnlyOptimal, kFsrRenderW, kFsrRenderH,
@@ -2165,7 +2177,9 @@ int main() {
                                 fOut, kVkFormatR16G16B16A16Sfloat, kVkImageLayoutTransferDstOptimal,
                                 kTargetW, kTargetH,
                                 (tf == 0u) ? 0.25f : -0.25f, (tf == 0u) ? -0.25f : 0.25f,
-                                1.0f, 1.0f, 0.1f, 0.0f, (tf == 0u), outUsageArg)) {
+                                1.0f, 1.0f, 0.1f, 0.0f, (tf == 0u), outUsageArg,
+                                bindRealMasks ? fReact : nullptr, 9u, kVkImageLayoutShaderReadOnlyOptimal, 0x06u,
+                                bindRealMasks ? fTrans : nullptr, 9u, kVkImageLayoutShaderReadOnlyOptimal, 0x06u)) {
                             std::cerr << "[FAIL] ExecuteFsr2PreTonemapTemporal(42x21->64x32, noLds=" << noLdsMode
                                       << ", direct=" << (v == 2u ? 1 : 0) << ") returned false on frame " << tf << ".\n";
                             failed = true;
@@ -2209,6 +2223,90 @@ int main() {
                     }
                 }
                 cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) { c.temporal1xNoLds = false; });
+
+                // Reactive mask dampening subtest: seed green history, then swap to red with reactive=1.0;
+                // effective history weight must collapse so output snaps sharply toward red.
+                if (!failed) {
+                    cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) {
+                        c.temporal1xNoLds = false;
+                        c.enableColorClamping = false;
+                        c.sharpeningStrength = 0.0f;
+                    });
+                    for (uint32_t rf = 0u; rf < 2u && !failed; ++rf) {
+                        pfnResetCmdBuf(cmdBuf, 0);
+                        VkCommandBufferBeginInfoMin tb{ kVkStructureTypeCommandBufferBeginInfo, nullptr, kVkCommandBufferUsageOneTimeSubmitBit, nullptr };
+                        pfnBeginCmdBuf(cmdBuf, &tb);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fCol, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutTransferDstOptimal, kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fDep, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutTransferDstOptimal, kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectDepthBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fVel, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutTransferDstOptimal, kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fReact, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutTransferDstOptimal, kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fTrans, kVkImageLayoutShaderReadOnlyOptimal, kVkImageLayoutTransferDstOptimal, kVkPipelineStageComputeShaderBit, kVkPipelineStageTransferBit, 0u, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fOut, kVkImageLayoutTransferSrcOptimal, kVkImageLayoutTransferDstOptimal, kVkPipelineStageTransferBit, kVkPipelineStageTransferBit, kVkAccessTransferReadBit, kVkAccessTransferWriteBit, kVkImageAspectColorBit);
+                        const VkImageSubresourceRangeMin cRange{ kVkImageAspectColorBit, 0u, 1u, 0u, 1u };
+                        const VkImageSubresourceRangeMin dRange{ kVkImageAspectDepthBit, 0u, 1u, 0u, 1u };
+                        const VkClearColorValueMin colVal{ (rf == 0u) ? VkClearColorValueMin{ { 0.1f, 0.9f, 0.1f, 1.0f } } : VkClearColorValueMin{ { 0.9f, 0.1f, 0.1f, 1.0f } } };
+                        const VkClearColorValueMin zeroVal{ { 0.0f, 0.0f, 0.0f, 0.0f } };
+                        const VkClearColorValueMin reactVal{ { (rf == 0u) ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0f } };
+                        const VkClearDepthStencilValueMin depVal{ 0.5f, 0u };
+                        pfnCmdClearColorImage(cmdBuf, fCol, kVkImageLayoutTransferDstOptimal, &colVal, 1u, &cRange);
+                        pfnCmdClearDepthStencilImage(cmdBuf, fDep, kVkImageLayoutTransferDstOptimal, &depVal, 1u, &dRange);
+                        pfnCmdClearColorImage(cmdBuf, fVel, kVkImageLayoutTransferDstOptimal, &zeroVal, 1u, &cRange);
+                        pfnCmdClearColorImage(cmdBuf, fReact, kVkImageLayoutTransferDstOptimal, &reactVal, 1u, &cRange);
+                        pfnCmdClearColorImage(cmdBuf, fTrans, kVkImageLayoutTransferDstOptimal, &zeroVal, 1u, &cRange);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fCol, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectColorBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fDep, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectDepthBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fVel, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectColorBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fReact, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectColorBit);
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fTrans, kVkImageLayoutTransferDstOptimal, kVkImageLayoutShaderReadOnlyOptimal, kVkPipelineStageTransferBit, kVkPipelineStageComputeShaderBit, kVkAccessTransferWriteBit, kVkAccessShaderReadBit, kVkImageAspectColorBit);
+                        if (!pass.ExecuteFsr2PreTonemapTemporal(
+                                cmdBuf, 10u + rf,
+                                fCol, kVkFormatR16G16B16A16Sfloat, kVkImageLayoutShaderReadOnlyOptimal, kFsrRenderW, kFsrRenderH,
+                                fDep, kVkFormatD32Sfloat, kVkImageLayoutShaderReadOnlyOptimal,
+                                fVel, 83u, kVkImageLayoutShaderReadOnlyOptimal,
+                                fOut, kVkFormatR16G16B16A16Sfloat, kVkImageLayoutTransferDstOptimal,
+                                kTargetW, kTargetH, 0.0f, 0.0f, 1.0f, 1.0f, 0.1f, 0.0f, (rf == 0u), 0u,
+                                fReact, 9u, kVkImageLayoutShaderReadOnlyOptimal, 0x06u,
+                                fTrans, 9u, kVkImageLayoutShaderReadOnlyOptimal, 0x06u)) {
+                            std::cerr << "[FAIL] Reactive mask subtest ExecuteFsr2PreTonemapTemporal failed on frame " << rf << ".\n";
+                            failed = true;
+                        }
+                        cbr::ReconstructionPass::TransitionImageLayout(cmdBuf, fOut, kVkImageLayoutTransferDstOptimal, kVkImageLayoutTransferSrcOptimal, kVkPipelineStageTransferBit, kVkPipelineStageTransferBit, kVkAccessTransferWriteBit, kVkAccessTransferReadBit, kVkImageAspectColorBit);
+                        VkBufferImageCopyMin fCopy{};
+                        fCopy.imageSubresource = { kVkImageAspectColorBit, 0u, 0u, 1u };
+                        fCopy.imageExtent = { kTargetW, kTargetH, 1u };
+                        pfnCmdCopyImageToBuffer(cmdBuf, fOut, kVkImageLayoutTransferSrcOptimal, stagingBuf, 1u, &fCopy);
+                        pfnEndCmdBuf(cmdBuf);
+                        VkSubmitInfoMin fSub{ kVkStructureTypeSubmitInfo, nullptr, 0u, nullptr, nullptr, 1u, &cmdBuf, 0u, nullptr };
+                        pfnQueueSubmit(queue, 1u, &fSub, nullptr);
+                        pfnQueueWaitIdle(queue);
+                        if (rf == 1u && !failed) {
+                            void* fm = nullptr;
+                            if (pfnMapMem(device, stagingMem, 0u, kStagingSize, 0u, &fm) == 0 && fm) {
+                                const auto* h = static_cast<const uint16_t*>(fm);
+                                size_t snapped = 0u;
+                                for (uint32_t i = 0u; i < kTargetW * kTargetH; ++i) {
+                                    const float r = HalfToFloat(h[i * 4u + 0u]);
+                                    const float g = HalfToFloat(h[i * 4u + 1u]);
+                                    if (std::isfinite(r) && std::isfinite(g) && r > 0.75f && g < 0.25f) {
+                                        ++snapped;
+                                    }
+                                }
+                                pfnUnmapMem(device, stagingMem);
+                                std::cout << "[INFO] FSR2 reactive mask dampening subtest (react=1.0): "
+                                          << snapped << "/" << (kTargetW * kTargetH) << " snapped to current frame.\n";
+                                if (snapped != static_cast<size_t>(kTargetW) * kTargetH) {
+                                    failed = true;
+                                }
+                            } else {
+                                failed = true;
+                            }
+                        }
+                    }
+                    cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) {
+                        c.enableColorClamping = true;
+                        c.sharpeningStrength = 0.2f;
+                    });
+                }
             } else {
                 failed = true;
             }
@@ -2222,6 +2320,8 @@ int main() {
         if (fCol) pfnDestroyImage(device, fCol, nullptr); if (fColM) pfnFreeMem(device, fColM, nullptr);
         if (fDep) pfnDestroyImage(device, fDep, nullptr); if (fDepM) pfnFreeMem(device, fDepM, nullptr);
         if (fVel) pfnDestroyImage(device, fVel, nullptr); if (fVelM) pfnFreeMem(device, fVelM, nullptr);
+        if (fReact) pfnDestroyImage(device, fReact, nullptr); if (fReactM) pfnFreeMem(device, fReactM, nullptr);
+        if (fTrans) pfnDestroyImage(device, fTrans, nullptr); if (fTransM) pfnFreeMem(device, fTransM, nullptr);
         if (fOut) pfnDestroyImage(device, fOut, nullptr); if (fOutM) pfnFreeMem(device, fOutM, nullptr);
     }
 
