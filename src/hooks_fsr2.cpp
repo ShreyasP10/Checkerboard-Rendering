@@ -170,13 +170,16 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
                              entryDims.fullWidth, entryDims.fullHeight);
             } else {
                 CBR_LOG_INFO("FSR2 dispatch entered (first call): ctx=%p cmd=%p enabled=%d interceptFsr2=%d "
-                             "color=%p(fmt=%u,%ux%u) depth=%p(fmt=%u) mv=%p(fmt=%u) output=%p(fmt=%u,%ux%u) "
+                             "color=%p(fmt=%u,%ux%u) depth=%p(fmt=%u) mv=%p(fmt=%u) "
+                             "reactive=%p(fmt=%u) trans=%p(fmt=%u) output=%p(fmt=%u,%ux%u) "
                              "render=%ux%u target=%ux%u jitter=(%.6f,%.6f) mvScale=(%.4f,%.4f) near=%.4f far=%.4f reset=%d",
                              context, desc->commandList, enabledFlag, interceptFlag,
                              desc->color.resource, desc->color.description.format,
                              desc->color.description.width, desc->color.description.height,
                              desc->depth.resource, desc->depth.description.format,
                              desc->motionVectors.resource, desc->motionVectors.description.format,
+                             desc->reactive.resource, desc->reactive.description.format,
+                             desc->transparencyAndComposition.resource, desc->transparencyAndComposition.description.format,
                              desc->output.resource, desc->output.description.format,
                              desc->output.description.width, desc->output.description.height,
                              desc->renderSize.width, desc->renderSize.height,
@@ -236,12 +239,28 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
     if (desc->output.resource) {
         LookupTrackedVulkanImageMetadata(desc->output.resource, outTrackedFmt, outTrackedSamples, outUsage);
     }
+    const uint32_t reactiveFmt = desc->reactive.resource
+        ? resolveVkFormat(desc->reactive.resource, desc->reactive.description.format, false)
+        : 0u;
+    const uint32_t transFmt = desc->transparencyAndComposition.resource
+        ? resolveVkFormat(desc->transparencyAndComposition.resource, desc->transparencyAndComposition.description.format, false)
+        : 0u;
+    uint32_t reactTrackedFmt = 0u, reactTrackedSamples = 0u, reactiveUsage = 0u;
+    if (desc->reactive.resource) {
+        LookupTrackedVulkanImageMetadata(desc->reactive.resource, reactTrackedFmt, reactTrackedSamples, reactiveUsage);
+    }
+    uint32_t transTrackedFmt = 0u, transTrackedSamples = 0u, transUsage = 0u;
+    if (desc->transparencyAndComposition.resource) {
+        LookupTrackedVulkanImageMetadata(desc->transparencyAndComposition.resource, transTrackedFmt, transTrackedSamples, transUsage);
+    }
 
     // (The first-call ABI values are logged at detour entry, before the guards.)
-    const uint32_t colorLayout = FfxStateToVkLayout(desc->color.state);
-    const uint32_t depthLayout = FfxStateToVkLayout(desc->depth.state);
-    const uint32_t velLayout   = FfxStateToVkLayout(desc->motionVectors.state);
-    const uint32_t outLayout   = FfxStateToVkLayout(desc->output.state);
+    const uint32_t colorLayout    = FfxStateToVkLayout(desc->color.state);
+    const uint32_t depthLayout    = FfxStateToVkLayout(desc->depth.state);
+    const uint32_t velLayout      = FfxStateToVkLayout(desc->motionVectors.state);
+    const uint32_t outLayout      = FfxStateToVkLayout(desc->output.state);
+    const uint32_t reactiveLayout = desc->reactive.resource ? FfxStateToVkLayout(desc->reactive.state) : 0u;
+    const uint32_t transLayout    = desc->transparencyAndComposition.resource ? FfxStateToVkLayout(desc->transparencyAndComposition.state) : 0u;
 
     const uint32_t frameIdx = CBREngine::Get().GetCurrentFrameIndex();
     bool dispatched = false;
@@ -259,7 +278,9 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
                 desc->output.resource, outFmt, outLayout, outW, outH,
                 desc->jitterOffset.x, desc->jitterOffset.y,
                 desc->motionVectorScale.x, desc->motionVectorScale.y,
-                desc->cameraNear, desc->cameraFar, desc->reset, outUsage);
+                desc->cameraNear, desc->cameraFar, desc->reset, outUsage,
+                desc->reactive.resource, reactiveFmt, reactiveLayout, reactiveUsage,
+                desc->transparencyAndComposition.resource, transFmt, transLayout, transUsage);
         if (dispatched) {
             CBREngine::Get().TryClaimFrameDispatch();
             CBREngine::Get().SetLastStageDurationsMs(
