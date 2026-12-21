@@ -27,7 +27,7 @@ While Rockstar's internal **RAGE Technology Group** (Rockstar San Diego, formerl
 - **CBR Mod Implementation**: In `shaders/cbr_reconstruct.comp`, the depth linearization function handles this directly (and caches cardinal linearized depths in `cardinalLinear[4]` for Step-5 spatial fallback):
   ```glsl
   float LinearizeDepth(float d) {
-      if (isnan(d) || isinf(d) || pc.u_DepthNear <= 0.0) return uintBitsToFloat(0x7fc00000u); // quiet NaN
+      if (isnan(d) || isinf(d) || d < 0.0 || pc.u_DepthNear <= 0.0) return uintBitsToFloat(0x7fc00000u); // quiet NaN
       float n = pc.u_DepthNear;
       float f = pc.u_DepthFar;
       if (pc.u_DepthMode == 1u) { // Reversed-Z: 1.0 near -> 0.0 far (0.0 = infinite far plane)
