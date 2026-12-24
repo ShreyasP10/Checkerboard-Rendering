@@ -21,20 +21,6 @@ Native C++20 ASI graphics plugin (`rdr2-cbr.asi`) built with **MinHook**, mixed-
   </a>
 </p>
 
-### Live 4-screen gameplay demo
-
-<p align="center">
-  <a href="docs/assets/cbr_video_demo.mp4">
-    <img src="docs/assets/cbr_video_demo.gif" alt="Live 4-screen CBR demo on RDR2 gameplay: current frame, Only X, Only Y, and CBR output with pixel zoom insets" width="100%">
-  </a>
-</p>
-
-Real footage (GIF: train-heist 13:02–14:58 segment, brightest 4 s; MP4 below: 8:28:53–8:31:47 daylight train-top fight, full 174 s): **1** current frame, **2** Only X (this frame's parity), **3** Only Y (history parity), **4** CBR output (X now + Y history with spatial fallback). Yellow ×12 insets keep individual pixels readable after compression. Full-quality video: [`docs/assets/cbr_video_demo2.mp4`](docs/assets/cbr_video_demo2.mp4). Regenerate with:
-
-```powershell
-python scripts/video_cbr_4screen_demo.py <input.mp4> --out docs/assets/cbr_video_demo
-```
-
 ---
 
 ## Features

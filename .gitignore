@@ -63,7 +63,4 @@ temp/
 tmp/
 CODEBASE_CORE.md
 *.mp4
-# Large video renders: keep only lightweight GIFs in-repo; host MP4s externally
-docs/assets/cbr_video_demo*.mp4
-docs/assets/cbr_video_demo*.gif
 vendor/minhook/build/
