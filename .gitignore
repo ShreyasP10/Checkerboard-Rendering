@@ -39,11 +39,31 @@ imgui.ini
 *.bak
 SYSTEM_AND_GAME_STATS.md
 
+# Python (demo scripts, tests, tooling)
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+.Python
+*.egg-info/
+build/lib/
+dist/
+
 # Temporary / OS / Local artifacts
 .DS_Store
 Thumbs.db
+*.tmp
+*.part
 temp/
 tmp/
 CODEBASE_CORE.md
 *.mp4
+# Large video renders: keep only lightweight GIFs in-repo; host MP4s externally
+docs/assets/cbr_video_demo*.mp4
+docs/assets/cbr_video_demo*.gif
 vendor/minhook/build/
