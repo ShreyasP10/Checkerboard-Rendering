@@ -21,20 +21,6 @@ Native C++20 ASI graphics plugin (`rdr2-cbr.asi`) built with **MinHook**, mixed-
   </a>
 </p>
 
-### Pixel-by-pixel demo
-
-<p align="center">
-  <a href="docs/assets/checkerboard_pixel_demo.gif">
-    <img src="docs/assets/checkerboard_pixel_demo.gif" alt="Checkerboard rendering pixel-by-pixel demo: white pixels are shaded this frame, dark pixels are holes filled from history" width="100%">
-  </a>
-</p>
-
-Each frame shades only half the pixels (**white**). The other half (**dark**) are holes filled from the previous frame's history. Toggling parity each frame means every pixel is refreshed every two frames. Run it yourself:
-
-```powershell
-python scripts/checkerboard_pixel_demo.py
-```
-
 ### Live 4-screen gameplay demo
 
 <p align="center">
