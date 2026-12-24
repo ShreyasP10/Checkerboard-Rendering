@@ -1,4 +1,5 @@
 #include "cbr/hooks.h"
+#include "cbr/hooks_fsr2.h"
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -35,6 +36,14 @@ typedef void (__stdcall *PFN_D3D12SetDescriptorHeaps)(void* commandList, unsigne
 typedef void (__stdcall *PFN_D3D12SetComputeRootSignature)(void* commandList, void* pRootSignature);
 typedef void (__stdcall *PFN_D3D12SetGraphicsRootSignature)(void* commandList, void* pRootSignature);
 typedef long (__stdcall *PFN_D3D12CommandListReset)(void* commandList, void* pAllocator, void* pInitialState);
+typedef void (__stdcall *PFN_D3D12ResourceBarrier)(void* commandList, unsigned int numBarriers, const void* pBarriers);
+typedef long (__stdcall *PFN_D3D12Close)(void* commandList);
+typedef long (__stdcall *PFN_D3D12ResizeBuffers1)(void* swapChain, unsigned int bufferCount, unsigned int width, unsigned int height, unsigned int newFormat, unsigned int swapChainFlags, const void* pColorSpace, const void* pCreationFlags);
+typedef long (__stdcall *PFN_D3D12CreateCommittedResource)(void* device, const void* pHeapProperties, unsigned int heapFlags, const void* pDesc, unsigned int initialState, const void* pOptimizedClearValue, const GUID* riid, void** ppvObject);
+typedef long (__stdcall *PFN_D3D12CreatePlacedResource)(void* device, void* pHeap, uint64_t heapOffset, const void* pDesc, unsigned int initialState, const void* pOptimizedClearValue, const GUID* riid, void** ppvObject);
+typedef void (__stdcall *PFN_D3D12CreateView)(void* device, void* pResource, const void* pDesc, uint64_t destDescriptor);
+typedef long (__stdcall *PFN_D3D12CreateGraphicsPipelineState)(void* device, const void* pDesc, const GUID* riid, void** ppvObject);
+typedef unsigned long (__stdcall *PFN_IUnknownRelease)(void* obj);
 
 PFN_D3D12Present              g_Original_D3D12Present = nullptr;
 PFN_D3D12Present1             g_Original_D3D12Present1 = nullptr;
@@ -50,14 +59,43 @@ PFN_D3D12SetDescriptorHeaps  g_Original_D3D12SetDescriptorHeaps = nullptr;
 PFN_D3D12SetComputeRootSignature g_Original_D3D12SetComputeRootSignature = nullptr;
 PFN_D3D12SetGraphicsRootSignature g_Original_D3D12SetGraphicsRootSignature = nullptr;
 PFN_D3D12CommandListReset    g_Original_D3D12CommandListReset = nullptr;
+PFN_D3D12ResourceBarrier      g_Original_D3D12ResourceBarrier = nullptr;
+PFN_D3D12Close                g_Original_D3D12Close = nullptr;
+PFN_D3D12ResizeBuffers1       g_Original_D3D12ResizeBuffers1 = nullptr;
+PFN_D3D12CreateCommittedResource g_Original_D3D12CreateCommittedResource = nullptr;
+PFN_D3D12CreatePlacedResource g_Original_D3D12CreatePlacedResource = nullptr;
+PFN_D3D12CreateView           g_Original_D3D12CreateRenderTargetView = nullptr;
+PFN_D3D12CreateView           g_Original_D3D12CreateDepthStencilView = nullptr;
+PFN_D3D12CreateGraphicsPipelineState g_Original_D3D12CreateGraphicsPipelineState = nullptr;
+PFN_IUnknownRelease           g_Original_IUnknownRelease = nullptr;
+std::atomic<uint64_t>         g_dx12GraphicsPsoCount{ 0 };
 
 std::mutex         g_dx12HookMutex;
 std::mutex         g_dx12InitMutex;
 std::vector<void*> g_HookedDX12Targets;
 std::atomic<void*> g_liveD3D12Device{ nullptr };
 
-// Fail-open gate for D3D12 until CopyTextureRegion attachment capture & blit-back are implemented (C-03).
-constexpr bool kDx12AttachmentCaptureReady = false;
+// Runtime fail-open gate for D3D12 attachment capture (Phase 4): becomes true
+// only after the device creation hooks identify matching 2x MSAA color+depth
+// attachments for the active target. Until then every DX12 detour is a pure
+// pass-through and DispatchDX12 declines, so the game always renders natively.
+std::atomic<bool> g_dx12AttachmentCaptureReady{ false };
+inline bool IsDx12AttachmentCaptureReady() {
+    return g_dx12AttachmentCaptureReady.load(std::memory_order_acquire);
+}
+
+// Captured game attachments (hooks own the COM references; see
+// DX12CapturedAttachments in render_target_manager.h).
+std::mutex          g_dx12CaptureMutex;
+void*               g_capturedColor{ nullptr };
+DX12ResourceMeta    g_capturedColorMeta{};
+void*               g_capturedDepth{ nullptr };
+DX12ResourceMeta    g_capturedDepthMeta{};
+void*               g_capturedVelocity{ nullptr };
+DX12ResourceMeta    g_capturedVelocityMeta{};
+#if defined(_WIN32)
+void ClearCapturedAttachments();
+#endif
 
 constexpr long kHResultFail = static_cast<long>(0x80004005u); // E_FAIL
 
@@ -245,9 +283,18 @@ long __stdcall Hooked_D3D12ResizeBuffers(void* swapChain, unsigned int bufferCou
     }
 
     CBR_LOG_INFO("DXGI SwapChain ResizeBuffers intercepted (%ux%u).", width, height);
-    if (kDx12AttachmentCaptureReady) {
+    if (RenderTargetManager::Get().AreDX12ResourcesCreated()) {
+        try {
+            // Drain our fence before releasing DX12 resources the GPU may
+            // still reference (bounded wait; see ReconstructionPass).
+            ReconstructionPass::Get().WaitForDX12Idle(2000u);
+        } catch (...) {
+        }
         RenderTargetManager::Get().DestroyDX12Resources();
     }
+#if defined(_WIN32)
+    ClearCapturedAttachments();
+#endif
 
     long result = g_Original_D3D12ResizeBuffers(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
 
@@ -267,6 +314,34 @@ long __stdcall Hooked_D3D12ResizeBuffers(void* swapChain, unsigned int bufferCou
             }
 #endif
             CBREngine::Get().OnSwapchainRecreated(resolvedW, resolvedH);
+        } catch (...) {
+        }
+    }
+    return result;
+}
+
+long __stdcall Hooked_D3D12ResizeBuffers1(void* swapChain, unsigned int bufferCount, unsigned int width, unsigned int height, unsigned int newFormat, unsigned int swapChainFlags, const void* pColorSpace, const void* pCreationFlags) {
+    if (!g_Original_D3D12ResizeBuffers1) {
+        return kHResultFail;
+    }
+
+    CBR_LOG_INFO("DXGI SwapChain ResizeBuffers1 intercepted (%ux%u).", width, height);
+    if (RenderTargetManager::Get().AreDX12ResourcesCreated()) {
+        try {
+            ReconstructionPass::Get().WaitForDX12Idle(2000u);
+        } catch (...) {
+        }
+        RenderTargetManager::Get().DestroyDX12Resources();
+    }
+#if defined(_WIN32)
+    ClearCapturedAttachments();
+#endif
+
+    long result = g_Original_D3D12ResizeBuffers1(swapChain, bufferCount, width, height, newFormat, swapChainFlags, pColorSpace, pCreationFlags);
+
+    if (result >= 0) {
+        try {
+            CBREngine::Get().OnSwapchainRecreated(width, height);
         } catch (...) {
         }
     }
@@ -298,6 +373,11 @@ namespace D3D12Vmt {
         constexpr size_t CreateUnorderedAccessView        = 19;
         constexpr size_t CreateSampler                    = 22;
         constexpr size_t CreateCommittedResource          = 27;
+        constexpr size_t CreatePlacedResource             = 29;
+        constexpr size_t CreateRenderTargetView           = 20;
+        constexpr size_t CreateDepthStencilView           = 21;
+        constexpr size_t CreateFence                      = 36;
+        constexpr size_t CreateQueryHeap                  = 39;
     }
 
     namespace CommandList {
@@ -325,6 +405,7 @@ namespace D3D12Vmt {
         constexpr size_t Present                          = 8;
         constexpr size_t ResizeBuffers                    = 13;
         constexpr size_t Present1                         = 22;
+        constexpr size_t ResizeBuffers1                   = 39; // IDXGISwapChain3
     }
 
     namespace CommandQueue {
@@ -360,11 +441,334 @@ inline ULONG ReleaseCom(void* obj) {
     return reinterpret_cast<PFN_Release>(vmt[2])(obj);
 }
 
+inline ULONG AddRefCom(void* obj) {
+    if (!obj) return 0;
+    typedef ULONG (__stdcall *PFN_AddRef)(void*);
+    void** vmt = *reinterpret_cast<void***>(obj);
+    if (!vmt || !vmt[1]) return 0;
+    return reinterpret_cast<PFN_AddRef>(vmt[1])(obj);
+}
+
+struct MinimalDx12Barrier {
+    uint32_t Type;
+    uint32_t Flags;
+    void*    pResource;
+    uint32_t Subresource;
+    uint32_t StateBefore;
+    uint32_t StateAfter;
+};
+static_assert(sizeof(MinimalDx12Barrier) == 32, "D3D12_RESOURCE_BARRIER size mismatch");
+
+struct MinimalDx12ResourceDesc {
+    uint32_t Dimension;
+    uint32_t _pad0;
+    uint64_t Alignment;
+    uint64_t Width;
+    uint32_t Height;
+    uint16_t DepthOrArraySize;
+    uint16_t MipLevels;
+    uint32_t Format;
+    uint32_t SampleCount;
+    uint32_t SampleQuality;
+    uint32_t Layout;
+    uint32_t Flags;
+};
+static_assert(sizeof(MinimalDx12ResourceDesc) == 56, "D3D12_RESOURCE_DESC size mismatch");
+
+// Publishes captured attachments to RenderTargetManager. Caller holds
+// g_dx12CaptureMutex. Lock order: capture mutex -> RTM captured mutex.
+inline void PublishCapturedAttachmentsLocked() {
+    DX12CapturedAttachments captured{};
+    captured.color = g_capturedColor;
+    captured.colorMeta = g_capturedColorMeta;
+    captured.depth = g_capturedDepth;
+    captured.depthMeta = g_capturedDepthMeta;
+    captured.velocity = g_capturedVelocity;
+    captured.velocityMeta = g_capturedVelocityMeta;
+    captured.valid = (g_capturedColor != nullptr && g_capturedDepth != nullptr);
+    RenderTargetManager::Get().SetDX12CapturedAttachments(captured);
+    g_dx12AttachmentCaptureReady.store(captured.valid, std::memory_order_release);
+}
+
+inline void SetCapturedAttachment(void*& slot, DX12ResourceMeta& slotMeta, void* resource, const DX12ResourceMeta& meta) {
+    void* old = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_dx12CaptureMutex);
+        old = slot;
+        slot = resource;
+        slotMeta = meta;
+        if (resource) AddRefCom(resource);
+        PublishCapturedAttachmentsLocked();
+    }
+    if (old && old != resource) {
+        ReleaseCom(old);
+    }
+}
+
+void ClearCapturedAttachments() {
+    void* oldColor = nullptr;
+    void* oldDepth = nullptr;
+    void* oldVelocity = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_dx12CaptureMutex);
+        oldColor = g_capturedColor;
+        oldDepth = g_capturedDepth;
+        oldVelocity = g_capturedVelocity;
+        g_capturedColor = nullptr;
+        g_capturedDepth = nullptr;
+        g_capturedVelocity = nullptr;
+        g_capturedColorMeta = {};
+        g_capturedDepthMeta = {};
+        g_capturedVelocityMeta = {};
+        PublishCapturedAttachmentsLocked();
+    }
+    if (oldColor) ReleaseCom(oldColor);
+    if (oldDepth) ReleaseCom(oldDepth);
+    if (oldVelocity) ReleaseCom(oldVelocity);
+}
+
+// Called from the IUnknown::Release detour when a refcount reaches zero.
+// Uses try_lock: detours can re-enter while SetCapturedAttachment holds the
+// mutex (its ReleaseCom of the replaced pointer), in which case the pending
+// publish already reflects the new state and clearing is unnecessary.
+inline void OnResourceFullyReleased(void* obj) {
+    if (!obj) return;
+    RenderTargetManager::Get().EraseDX12ResourceMetadata(obj);
+    RenderTargetManager::Get().EraseDX12TrackedState(obj);
+    std::unique_lock<std::mutex> lock(g_dx12CaptureMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    bool changed = false;
+    if (g_capturedColor == obj) { g_capturedColor = nullptr; g_capturedColorMeta = {}; changed = true; }
+    if (g_capturedDepth == obj) { g_capturedDepth = nullptr; g_capturedDepthMeta = {}; changed = true; }
+    if (g_capturedVelocity == obj) { g_capturedVelocity = nullptr; g_capturedVelocityMeta = {}; changed = true; }
+    if (changed) PublishCapturedAttachmentsLocked();
+}
+
+inline void RestoreDX12GameState(DX12CmdListSlot* slot, void* commandList); // fwd (defined below)
+
+inline void RestoreDX12GameState(DX12CmdListSlot* slot, void* commandList) {
+    if (!slot || !commandList) return;
+    if (g_Original_D3D12SetDescriptorHeaps) {
+        std::lock_guard<std::mutex> lock(slot->heapMutex);
+        if (slot->lastNumDescriptorHeaps > 0) {
+            g_Original_D3D12SetDescriptorHeaps(commandList, slot->lastNumDescriptorHeaps, slot->lastDescriptorHeaps);
+        }
+    }
+    void* pso = slot->lastPipelineState.load(std::memory_order_acquire);
+    if (pso && g_Original_D3D12SetPipelineState) {
+        g_Original_D3D12SetPipelineState(commandList, pso);
+    }
+    void* gfxSig = slot->lastGraphicsRootSig.load(std::memory_order_acquire);
+    if (gfxSig && g_Original_D3D12SetGraphicsRootSignature) {
+        g_Original_D3D12SetGraphicsRootSignature(commandList, gfxSig);
+    }
+    void* compSig = slot->lastComputeRootSig.load(std::memory_order_acquire);
+    if (compSig && g_Original_D3D12SetComputeRootSignature) {
+        g_Original_D3D12SetComputeRootSignature(commandList, compSig);
+    }
+}
+
+ULONG __stdcall Hooked_IUnknownRelease(void* obj) {
+    if (!g_Original_IUnknownRelease) return 0;
+    const unsigned long result = g_Original_IUnknownRelease(obj);
+    if (result == 0u && obj) {
+        try {
+            OnResourceFullyReleased(obj);
+        } catch (...) {
+        }
+    }
+    return result;
+}
+
+long __stdcall Hooked_D3D12CreateCommittedResource(void* device, const void* pHeapProperties, unsigned int heapFlags,
+                                                    const void* pDesc, unsigned int initialState,
+                                                    const void* pOptimizedClearValue, const GUID* riid, void** ppvObject) {
+    if (!g_Original_D3D12CreateCommittedResource) return kHResultFail;
+    const long result = g_Original_D3D12CreateCommittedResource(device, pHeapProperties, heapFlags, pDesc,
+                                                                initialState, pOptimizedClearValue, riid, ppvObject);
+    if (result >= 0 && ppvObject && *ppvObject && pDesc) {
+        try {
+            const auto* desc = static_cast<const MinimalDx12ResourceDesc*>(pDesc);
+            DX12ResourceMeta meta{};
+            meta.width = static_cast<uint32_t>(desc->Width);
+            meta.height = desc->Height;
+            meta.format = desc->Format;
+            meta.samples = desc->SampleCount;
+            meta.flags = desc->Flags;
+            auto& rtm = RenderTargetManager::Get();
+            rtm.RecordDX12ResourceMetadata(*ppvObject, meta);
+            rtm.RecordDX12ResourceCreate(*ppvObject, initialState);
+        } catch (...) {
+        }
+    }
+    return result;
+}
+
+long __stdcall Hooked_D3D12CreatePlacedResource(void* device, void* pHeap, uint64_t heapOffset, const void* pDesc,
+                                                 unsigned int initialState, const void* pOptimizedClearValue,
+                                                 const GUID* riid, void** ppvObject) {
+    if (!g_Original_D3D12CreatePlacedResource) return kHResultFail;
+    const long result = g_Original_D3D12CreatePlacedResource(device, pHeap, heapOffset, pDesc, initialState,
+                                                             pOptimizedClearValue, riid, ppvObject);
+    if (result >= 0 && ppvObject && *ppvObject && pDesc) {
+        try {
+            const auto* desc = static_cast<const MinimalDx12ResourceDesc*>(pDesc);
+            DX12ResourceMeta meta{};
+            meta.width = static_cast<uint32_t>(desc->Width);
+            meta.height = desc->Height;
+            meta.format = desc->Format;
+            meta.samples = desc->SampleCount;
+            meta.flags = desc->Flags;
+            auto& rtm = RenderTargetManager::Get();
+            rtm.RecordDX12ResourceMetadata(*ppvObject, meta);
+            rtm.RecordDX12ResourceCreate(*ppvObject, initialState);
+        } catch (...) {
+        }
+    }
+    return result;
+}
+
+namespace {
+inline bool Dx12IsHdrColorFormat(uint32_t fmt) {
+    switch (fmt) {
+        case dxgi_format::kR16G16B16A16Float:
+        case dxgi_format::kR11G11B10Float:
+        case dxgi_format::kR8G8B8A8Unorm:
+        case dxgi_format::kR8G8B8A8UnormSrgb:
+        case dxgi_format::kB8G8R8A8Unorm:
+        case dxgi_format::kB8G8R8A8UnormSrgb:
+        case dxgi_format::kR10G10B10A2Unorm:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline void TryCaptureRenderTarget(void* resource, bool isDepth) {
+    if (!resource) return;
+    auto& rtm = RenderTargetManager::Get();
+    DX12ResourceMeta meta{};
+    if (!rtm.LookupDX12ResourceMetadata(resource, meta)) return;
+    const auto dims = rtm.GetDimensions();
+    if (!IsDx12MsaaAttachmentCandidate(meta.width, meta.height, meta.samples, dims.fullWidth, dims.fullHeight)) {
+        return;
+    }
+    if (isDepth) {
+        if (DxgiFormatIsDepthTypeless(meta.format)) {
+            SetCapturedAttachment(g_capturedDepth, g_capturedDepthMeta, resource, meta);
+            static std::atomic<bool> s_loggedDepth{ false };
+            if (!s_loggedDepth.exchange(true, std::memory_order_relaxed)) {
+                CBR_LOG_INFO("DX12 captured 2x MSAA depth attachment %p (%ux%u fmt %u samples %u).",
+                             resource, meta.width, meta.height, meta.format, meta.samples);
+            }
+        }
+        return;
+    }
+    if (meta.format == dxgi_format::kR16G16Float) {
+        SetCapturedAttachment(g_capturedVelocity, g_capturedVelocityMeta, resource, meta);
+        return;
+    }
+    if (Dx12IsHdrColorFormat(meta.format)) {
+        SetCapturedAttachment(g_capturedColor, g_capturedColorMeta, resource, meta);
+        static std::atomic<bool> s_loggedColor{ false };
+        if (!s_loggedColor.exchange(true, std::memory_order_relaxed)) {
+            CBR_LOG_INFO("DX12 captured 2x MSAA color attachment %p (%ux%u fmt %u samples %u).",
+                         resource, meta.width, meta.height, meta.format, meta.samples);
+        }
+        if (IsDx12AttachmentCaptureReady()) {
+            static std::atomic<bool> s_loggedReady{ false };
+            if (!s_loggedReady.exchange(true, std::memory_order_relaxed)) {
+                CBR_LOG_INFO("DX12 attachment capture READY (color+depth identified); reconstruction dispatch armed (fail-open still applies).");
+            }
+        }
+    }
+}
+} // namespace
+
+void __stdcall Hooked_D3D12CreateRenderTargetView(void* device, void* pResource, const void* pDesc, uint64_t destDescriptor) {
+    if (g_Original_D3D12CreateRenderTargetView) {
+        g_Original_D3D12CreateRenderTargetView(device, pResource, pDesc, destDescriptor);
+    }
+    try {
+        TryCaptureRenderTarget(pResource, false);
+    } catch (...) {
+    }
+}
+
+void __stdcall Hooked_D3D12CreateDepthStencilView(void* device, void* pResource, const void* pDesc, uint64_t destDescriptor) {
+    if (g_Original_D3D12CreateDepthStencilView) {
+        g_Original_D3D12CreateDepthStencilView(device, pResource, pDesc, destDescriptor);
+    }
+    try {
+        TryCaptureRenderTarget(pResource, true);
+    } catch (...) {
+    }
+}
+
+long __stdcall Hooked_D3D12CreateGraphicsPipelineState(void* device, const void* pDesc, const GUID* riid, void** ppvObject) {
+    if (!g_Original_D3D12CreateGraphicsPipelineState) return kHResultFail;
+    const long result = g_Original_D3D12CreateGraphicsPipelineState(device, pDesc, riid, ppvObject);
+    if (result >= 0) {
+        const uint64_t count = g_dx12GraphicsPsoCount.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (count == 1u) {
+            CBR_LOG_INFO("DX12 CreateGraphicsPipelineState observed (observation-only hook; sample-count forcing deferred, Strategy A viewport shift is the active jitter path).");
+        }
+    }
+    return result;
+}
+
+void __stdcall Hooked_D3D12ResourceBarrier(void* commandList, unsigned int numBarriers, const void* pBarriers) {
+    if (pBarriers && numBarriers > 0u && CBREngine::Get().IsEnabled()) {
+        try {
+            const auto* barriers = static_cast<const MinimalDx12Barrier*>(pBarriers);
+            auto& rtm = RenderTargetManager::Get();
+            for (unsigned int i = 0; i < numBarriers; ++i) {
+                if (barriers[i].Type == 0u && barriers[i].pResource) { // TRANSITION
+                    rtm.RecordDX12ResourceBarrier(barriers[i].pResource, barriers[i].Subresource,
+                                                  barriers[i].StateAfter, barriers[i].Flags);
+                }
+            }
+        } catch (...) {
+        }
+    }
+    if (g_Original_D3D12ResourceBarrier) {
+        g_Original_D3D12ResourceBarrier(commandList, numBarriers, pBarriers);
+    }
+}
+
+long __stdcall Hooked_D3D12Close(void* commandList) {
+    if (commandList && CBREngine::Get().IsEnabled() && IsDx12AttachmentCaptureReady()) {
+        try {
+            DX12CmdListSlot* slot = FindDX12Slot(commandList);
+            const bool capturedActive = RenderTargetManager::Get().GetDX12CapturedAttachments().valid;
+            if (slot && (slot->viewportDownscaled.load(std::memory_order_acquire) || capturedActive) &&
+                slot->drawCount.load(std::memory_order_acquire) >= 250u) {
+                CBREngine::Get().OnScenePassEnd(commandList);
+                RestoreDX12GameState(slot, commandList);
+                ReleaseDX12Slot(commandList);
+            }
+        } catch (...) {
+        }
+    }
+    return g_Original_D3D12Close ? g_Original_D3D12Close(commandList) : kHResultFail;
+}
+
 void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int numCommandLists, void* const* ppCommandLists) {
+    bool isDirectQueue = false;
     if (commandQueue && CBREngine::Get().IsEnabled()) {
         try {
-            // Skip DX12 CBR VRAM allocation & pipeline creation while attachment capture is fail-open gated (P1)
-            if (kDx12AttachmentCaptureReady) {
+            // Only the DIRECT queue owns scene command lists; COPY/COMPUTE
+            // queues are ignored for device capture and fence signalling.
+            {
+                typedef MinimalD3D12CommandQueueDesc* (__stdcall *PFN_GetDesc)(void*, MinimalD3D12CommandQueueDesc*);
+                MinimalD3D12CommandQueueDesc queueDesc{};
+                void** queueVmt = *reinterpret_cast<void***>(commandQueue);
+                if (queueVmt && queueVmt[18]) {
+                    reinterpret_cast<PFN_GetDesc>(queueVmt[18])(commandQueue, &queueDesc);
+                    isDirectQueue = (queueDesc.Type == 0u); // D3D12_COMMAND_LIST_TYPE_DIRECT
+                }
+            }
+            if (isDirectQueue) {
                 // Capture the live ID3D12Device from the game's command queue on first execution (Item H-02 / H-03)
                 if (!g_liveD3D12Device.load(std::memory_order_acquire) || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
                     std::lock_guard<std::mutex> initLock(g_dx12InitMutex);
@@ -393,6 +797,13 @@ void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int 
                         }
                     }
                 }
+
+                // Retry FSR 2 DX12 hook installation (throttled): the FSR 2
+                // runtime DLL loads after the plugin/queue in many titles.
+                static std::atomic<uint32_t> s_fsr2RetryCounter{ 0 };
+                if ((s_fsr2RetryCounter.fetch_add(1, std::memory_order_relaxed) % 180u) == 0u) {
+                    InstallFsr2Hooks();
+                }
             }
 
             if (ppCommandLists && numCommandLists > 0) {
@@ -407,12 +818,19 @@ void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int 
     if (g_Original_D3D12ExecuteCommandLists) {
         g_Original_D3D12ExecuteCommandLists(commandQueue, numCommandLists, ppCommandLists);
     }
+
+    if (isDirectQueue && commandQueue && CBREngine::Get().IsEnabled()) {
+        try {
+            ReconstructionPass::Get().NoteDX12QueueSubmission(commandQueue, CBREngine::Get().GetCurrentFrameIndex());
+        } catch (...) {
+        }
+    }
 }
 
 void __stdcall Hooked_D3D12RSSetViewports(void* commandList, unsigned int numViewports, const void* pViewports) {
     if (!g_Original_D3D12RSSetViewports) return;
 
-    if (!kDx12AttachmentCaptureReady || !pViewports || numViewports == 0 || !CBREngine::Get().IsEnabled()) {
+    if (!IsDx12AttachmentCaptureReady() || !pViewports || numViewports == 0 || !CBREngine::Get().IsEnabled()) {
         g_Original_D3D12RSSetViewports(commandList, numViewports, pViewports);
         return;
     }
@@ -463,7 +881,7 @@ void __stdcall Hooked_D3D12RSSetViewports(void* commandList, unsigned int numVie
 void __stdcall Hooked_D3D12RSSetScissorRects(void* commandList, unsigned int numRects, const void* pRects) {
     if (!g_Original_D3D12RSSetScissorRects) return;
 
-    if (!kDx12AttachmentCaptureReady || !pRects || numRects == 0 || !CBREngine::Get().IsEnabled()) {
+    if (!IsDx12AttachmentCaptureReady() || !pRects || numRects == 0 || !CBREngine::Get().IsEnabled()) {
         g_Original_D3D12RSSetScissorRects(commandList, numRects, pRects);
         return;
     }
@@ -545,35 +963,14 @@ void __stdcall Hooked_D3D12OMSetRenderTargets(void* commandList, unsigned int nu
             // If an intercepted scene pass just finished drawing on this open command list and is now switching targets,
             // inject CBR compute reconstruction before downstream post-processing / UI targets bind (Item H-02).
             DX12CmdListSlot* slot = FindDX12Slot(commandList);
-            if (slot && slot->viewportDownscaled.load(std::memory_order_acquire) &&
+            const bool capturedActive = RenderTargetManager::Get().GetDX12CapturedAttachments().valid;
+            if (slot && (slot->viewportDownscaled.load(std::memory_order_acquire) || capturedActive) &&
                 slot->drawCount.load(std::memory_order_acquire) >= 250u) {
-                
-                // Direct3D 12 scene target copy-in and blit-out pipeline is not yet implemented.
-                // Gate OnScenePassEnd behind kDx12AttachmentCaptureReady so D3D12 safely fails open without
-                // executing compute reconstruction over uninitialized buffers or corrupting root parameters (C-03).
-                if (kDx12AttachmentCaptureReady) {
+
+                if (IsDx12AttachmentCaptureReady()) {
                     try {
                         CBREngine::Get().OnScenePassEnd(commandList);
-
-                        // Restore game's active graphics/compute pipeline state and descriptor heaps (Item C-03)
-                        if (g_Original_D3D12SetDescriptorHeaps) {
-                            std::lock_guard<std::mutex> lock(slot->heapMutex);
-                            if (slot->lastNumDescriptorHeaps > 0) {
-                                g_Original_D3D12SetDescriptorHeaps(commandList, slot->lastNumDescriptorHeaps, slot->lastDescriptorHeaps);
-                            }
-                        }
-                        void* pso = slot->lastPipelineState.load(std::memory_order_acquire);
-                        if (pso && g_Original_D3D12SetPipelineState) {
-                            g_Original_D3D12SetPipelineState(commandList, pso);
-                        }
-                        void* gfxSig = slot->lastGraphicsRootSig.load(std::memory_order_acquire);
-                        if (gfxSig && g_Original_D3D12SetGraphicsRootSignature) {
-                            g_Original_D3D12SetGraphicsRootSignature(commandList, gfxSig);
-                        }
-                        void* compSig = slot->lastComputeRootSig.load(std::memory_order_acquire);
-                        if (compSig && g_Original_D3D12SetComputeRootSignature) {
-                            g_Original_D3D12SetComputeRootSignature(commandList, compSig);
-                        }
+                        RestoreDX12GameState(slot, commandList);
                     } catch (...) {
                     }
                 }
@@ -738,6 +1135,9 @@ bool HookManager::InstallDX12Hooks() {
         hooked |= installVmtHook(swapChainVmt[D3D12Vmt::SwapChain::Present],       reinterpret_cast<LPVOID>(&Hooked_D3D12Present),       reinterpret_cast<LPVOID*>(&g_Original_D3D12Present),       "IDXGISwapChain::Present[8]");
         hooked |= installVmtHook(swapChainVmt[D3D12Vmt::SwapChain::Present1],      reinterpret_cast<LPVOID>(&Hooked_D3D12Present1),      reinterpret_cast<LPVOID*>(&g_Original_D3D12Present1),      "IDXGISwapChain1::Present1[22]");
         installVmtHook(swapChainVmt[D3D12Vmt::SwapChain::ResizeBuffers],           reinterpret_cast<LPVOID>(&Hooked_D3D12ResizeBuffers), reinterpret_cast<LPVOID*>(&g_Original_D3D12ResizeBuffers), "IDXGISwapChain::ResizeBuffers[13]");
+        if (swapChainVmt[D3D12Vmt::SwapChain::ResizeBuffers1]) {
+            installVmtHook(swapChainVmt[D3D12Vmt::SwapChain::ResizeBuffers1],       reinterpret_cast<LPVOID>(&Hooked_D3D12ResizeBuffers1), reinterpret_cast<LPVOID*>(&g_Original_D3D12ResizeBuffers1), "IDXGISwapChain3::ResizeBuffers1[39]");
+        }
     }
 
     if (hooked && cmdQueue) {
@@ -760,6 +1160,63 @@ bool HookManager::InstallDX12Hooks() {
             installVmtHook(listVmt[D3D12Vmt::CommandList::SetComputeRootSignature],      reinterpret_cast<LPVOID>(&Hooked_D3D12SetComputeRootSignature),      reinterpret_cast<LPVOID*>(&g_Original_D3D12SetComputeRootSignature),      "ID3D12GraphicsCommandList::SetComputeRootSignature[29]");
             installVmtHook(listVmt[D3D12Vmt::CommandList::SetGraphicsRootSignature],     reinterpret_cast<LPVOID>(&Hooked_D3D12SetGraphicsRootSignature),     reinterpret_cast<LPVOID*>(&g_Original_D3D12SetGraphicsRootSignature),     "ID3D12GraphicsCommandList::SetGraphicsRootSignature[30]");
             installVmtHook(listVmt[D3D12Vmt::CommandList::OMSetRenderTargets],           reinterpret_cast<LPVOID>(&Hooked_D3D12OMSetRenderTargets),           reinterpret_cast<LPVOID*>(&g_Original_D3D12OMSetRenderTargets),           "ID3D12GraphicsCommandList::OMSetRenderTargets[46]");
+            installVmtHook(listVmt[D3D12Vmt::CommandList::Close],                         reinterpret_cast<LPVOID>(&Hooked_D3D12Close),                         reinterpret_cast<LPVOID*>(&g_Original_D3D12Close),                         "ID3D12GraphicsCommandList::Close[9]");
+            installVmtHook(listVmt[D3D12Vmt::CommandList::ResourceBarrier],               reinterpret_cast<LPVOID>(&Hooked_D3D12ResourceBarrier),               reinterpret_cast<LPVOID*>(&g_Original_D3D12ResourceBarrier),               "ID3D12GraphicsCommandList::ResourceBarrier[26]");
+        }
+    }
+
+    // Device creation hooks (Phase 4 capture + Phase 1 state tracking).
+    // Verified ID3D12Device vtable indices: RTV=20, DSV=21, GPS=10,
+    // CreateCommittedResource=27, CreatePlacedResource=29.
+    if (d3d12Device) {
+        void** deviceVmt = *reinterpret_cast<void***>(d3d12Device);
+        if (deviceVmt) {
+            if (deviceVmt[D3D12Vmt::Device::CreateCommittedResource]) {
+                installVmtHook(deviceVmt[D3D12Vmt::Device::CreateCommittedResource], reinterpret_cast<LPVOID>(&Hooked_D3D12CreateCommittedResource), reinterpret_cast<LPVOID*>(&g_Original_D3D12CreateCommittedResource), "ID3D12Device::CreateCommittedResource[27]");
+            }
+            if (deviceVmt[D3D12Vmt::Device::CreatePlacedResource]) {
+                installVmtHook(deviceVmt[D3D12Vmt::Device::CreatePlacedResource], reinterpret_cast<LPVOID>(&Hooked_D3D12CreatePlacedResource), reinterpret_cast<LPVOID*>(&g_Original_D3D12CreatePlacedResource), "ID3D12Device::CreatePlacedResource[29]");
+            }
+            if (deviceVmt[D3D12Vmt::Device::CreateRenderTargetView]) {
+                installVmtHook(deviceVmt[D3D12Vmt::Device::CreateRenderTargetView], reinterpret_cast<LPVOID>(&Hooked_D3D12CreateRenderTargetView), reinterpret_cast<LPVOID*>(&g_Original_D3D12CreateRenderTargetView), "ID3D12Device::CreateRenderTargetView[20]");
+            }
+            if (deviceVmt[D3D12Vmt::Device::CreateDepthStencilView]) {
+                installVmtHook(deviceVmt[D3D12Vmt::Device::CreateDepthStencilView], reinterpret_cast<LPVOID>(&Hooked_D3D12CreateDepthStencilView), reinterpret_cast<LPVOID*>(&g_Original_D3D12CreateDepthStencilView), "ID3D12Device::CreateDepthStencilView[21]");
+            }
+            if (deviceVmt[D3D12Vmt::Device::CreateGraphicsPipelineState]) {
+                installVmtHook(deviceVmt[D3D12Vmt::Device::CreateGraphicsPipelineState], reinterpret_cast<LPVOID>(&Hooked_D3D12CreateGraphicsPipelineState), reinterpret_cast<LPVOID*>(&g_Original_D3D12CreateGraphicsPipelineState), "ID3D12Device::CreateGraphicsPipelineState[10]");
+            }
+
+            // IUnknown::Release observation (slot 2) via a 1x1 dummy resource:
+            // cleans tracker/metadata/capture entries when a resource dies.
+            typedef HRESULT (__stdcall *PFN_CreateCommitted)(void*, const void*, unsigned int, const MinimalDx12ResourceDesc*, unsigned int, const void*, REFIID, void**);
+            struct MinimalHeapProps { uint32_t Type; uint32_t CPUPageProperty; uint32_t MemoryPoolPreference; uint32_t CreationNodeMask; uint32_t VisibleNodeMask; };
+            MinimalHeapProps heapProps{};
+            heapProps.Type = 1; // DEFAULT
+            heapProps.CreationNodeMask = 1;
+            heapProps.VisibleNodeMask = 1;
+            MinimalDx12ResourceDesc resDesc{};
+            resDesc.Dimension = 3; // TEXTURE2D
+            resDesc.Width = 1;
+            resDesc.Height = 1;
+            resDesc.DepthOrArraySize = 1;
+            resDesc.MipLevels = 1;
+            resDesc.Format = 41; // R32_FLOAT
+            resDesc.SampleCount = 1;
+            resDesc.Layout = 0;
+            static const GUID kIID_ID3D12ResourceDummy =
+                { 0x696442be, 0xa72e, 0x4059, { 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad } };
+            void* dummyResource = nullptr;
+            if (deviceVmt[D3D12Vmt::Device::CreateCommittedResource] &&
+                SUCCEEDED(CallVmt<PFN_CreateCommitted>(d3d12Device, D3D12Vmt::Device::CreateCommittedResource,
+                                                       &heapProps, 0u, &resDesc, 0x40u /* NON_PIXEL_SR */, nullptr,
+                                                       &kIID_ID3D12ResourceDummy, &dummyResource)) && dummyResource) {
+                void** resourceVmt = *reinterpret_cast<void***>(dummyResource);
+                if (resourceVmt && resourceVmt[2]) {
+                    installVmtHook(resourceVmt[2], reinterpret_cast<LPVOID>(&Hooked_IUnknownRelease), reinterpret_cast<LPVOID*>(&g_Original_IUnknownRelease), "IUnknown::Release[2] (DX12 resource lifetime)");
+                }
+                ReleaseCom(dummyResource);
+            }
         }
     }
 
@@ -787,12 +1244,7 @@ bool HookManager::InstallDX12Hooks() {
         if (wantStrategyB) {
             CBR_LOG_WARN("D3D12 does not expose VK_EXT_sample_locations; Strategy B falling back to Strategy A viewport shift.");
         }
-        if (!kDx12AttachmentCaptureReady) {
-            CBR_LOG_WARN("D3D12 interception installed, but attachment capture/blit-back is not yet implemented "
-                         "(kDx12AttachmentCaptureReady = false). No reconstruction will occur on D3D12.");
-        } else {
-            CBR_LOG_INFO("D3D12 graphics interception is now ACTIVE.");
-        }
+        CBR_LOG_INFO("D3D12 interception installed. Attachment capture arms at runtime once matching 2x MSAA color+depth attachments are identified (fail-open until then).");
         return true;
     }
 
@@ -815,11 +1267,41 @@ void HookManager::UninstallDX12Hooks() {
         }
         g_HookedDX12Targets.clear();
         m_dx12Hooked.store(false);
-        std::lock_guard<std::mutex> initLock(g_dx12InitMutex);
-        void* prevDev = g_liveD3D12Device.exchange(nullptr, std::memory_order_acq_rel);
-        if (prevDev) {
-            ReleaseCom(prevDev);
+#if defined(_WIN32)
+        ClearCapturedAttachments();
+#endif
+        {
+            std::lock_guard<std::mutex> initLock(g_dx12InitMutex);
+            void* prevDev = g_liveD3D12Device.exchange(nullptr, std::memory_order_acq_rel);
+            if (prevDev) {
+#if defined(_WIN32)
+                ReleaseCom(prevDev);
+#endif
+            }
         }
+        g_Original_D3D12Present = nullptr;
+        g_Original_D3D12Present1 = nullptr;
+        g_Original_D3D12ResizeBuffers = nullptr;
+        g_Original_D3D12ExecuteCommandLists = nullptr;
+        g_Original_D3D12RSSetViewports = nullptr;
+        g_Original_D3D12RSSetScissorRects = nullptr;
+        g_Original_D3D12OMSetRenderTargets = nullptr;
+        g_Original_D3D12DrawInstanced = nullptr;
+        g_Original_D3D12DrawIndexedInstanced = nullptr;
+        g_Original_D3D12SetPipelineState = nullptr;
+        g_Original_D3D12SetDescriptorHeaps = nullptr;
+        g_Original_D3D12SetComputeRootSignature = nullptr;
+        g_Original_D3D12SetGraphicsRootSignature = nullptr;
+        g_Original_D3D12CommandListReset = nullptr;
+        g_Original_D3D12ResourceBarrier = nullptr;
+        g_Original_D3D12Close = nullptr;
+        g_Original_D3D12ResizeBuffers1 = nullptr;
+        g_Original_D3D12CreateCommittedResource = nullptr;
+        g_Original_D3D12CreatePlacedResource = nullptr;
+        g_Original_D3D12CreateRenderTargetView = nullptr;
+        g_Original_D3D12CreateDepthStencilView = nullptr;
+        g_Original_D3D12CreateGraphicsPipelineState = nullptr;
+        g_Original_IUnknownRelease = nullptr;
     }
 }
 

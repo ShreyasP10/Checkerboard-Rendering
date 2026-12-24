@@ -342,6 +342,30 @@ static void RunVulkanTests() {
     rt.Initialize(3840, 2160);
 }
 
+static void RunDx12Tests() {
+    auto& e = CBREngine::Get();
+    CHECK(e.Initialize());
+    CHECK(e.GetActiveApi() == GraphicsApi::D3D12);
+    CHECK(g_vulkanAttempts.load() == 0); // DX12 mode must never touch Vulkan hooks
+
+    g_dx12Attempts.store(0);
+    CHECK(e.TryInstallHooks());
+    CHECK(g_dx12Attempts.load() == 1);
+    CHECK(e.TryInstallHooks());
+    CHECK(g_dx12Attempts.load() == 1); // already hooked: no repeated installs
+
+    // DX12 HUD telemetry: API/mode/FP16/ZC fields populated from the DX12 backend.
+    const OverlayMetrics metrics = UIOverlay::Get().GetCurrentMetrics();
+    CHECK(metrics.apiName == "DX12");
+    CHECK(metrics.activeMode == "2X MSAA CBR");
+    CHECK(metrics.isHooked);
+    const std::string text = UIOverlay::Get().FormatTelemetry(metrics);
+    CHECK(text.find("DX12") != std::string::npos);
+    CHECK(text.find("2X MSAA CBR") != std::string::npos);
+    CHECK(text.find("FP16:") != std::string::npos);
+    CHECK(text.find("ZC:") != std::string::npos);
+}
+
 static void RunAutoTests() {
     auto& e = CBREngine::Get();
     CHECK(e.Initialize());
@@ -354,21 +378,22 @@ static void RunAutoTests() {
 
 int main(int argc, char** argv) {
     const bool autoMode = (argc > 1 && std::strcmp(argv[1], "auto") == 0);
+    const bool dx12Mode = (argc > 1 && std::strcmp(argv[1], "dx12") == 0);
 
-    const fs::path dir = fs::temp_directory_path() / (autoMode ? "cbr_engine_tests_auto" : "cbr_engine_tests");
+    const fs::path dir = fs::temp_directory_path() / (autoMode ? "cbr_engine_tests_auto" : (dx12Mode ? "cbr_engine_tests_dx12" : "cbr_engine_tests"));
     fs::create_directories(dir);
     {
         std::ofstream f(dir / "cbr.ini");
         f << "[General]\nEnabled = true\nTargetWidth = 3840\nTargetHeight = 2160\n"
-          << "PreferredApi = " << (autoMode ? "Auto" : "Vulkan") << "\n[Debug]\nLogToFile = false\n";
+          << "PreferredApi = " << (autoMode ? "Auto" : (dx12Mode ? "D3D12" : "Vulkan")) << "\n[Debug]\nLogToFile = false\n";
     }
     CBREngine::Get().SetModuleDirectory(dir);
 
-    if (autoMode) RunAutoTests(); else RunVulkanTests();
+    if (autoMode) RunAutoTests(); else if (dx12Mode) RunDx12Tests(); else RunVulkanTests();
 
     fs::remove_all(dir);
     if (g_failures == 0) {
-        std::cout << (autoMode ? "Engine (auto) tests passed.\n" : "Engine tests passed.\n");
+        std::cout << (autoMode ? "Engine (auto) tests passed.\n" : (dx12Mode ? "Engine (dx12) tests passed.\n" : "Engine tests passed.\n"));
         return 0;
     }
     std::cerr << g_failures << " check(s) failed.\n";

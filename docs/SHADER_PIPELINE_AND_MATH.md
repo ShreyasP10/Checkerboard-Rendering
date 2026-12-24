@@ -20,7 +20,7 @@ Five shader source files live under [`shaders/`](../shaders/) and compile into t
 | `shaders/cbr_guided_present.comp` | `cbr_guided_present_fp16.spv` | `16×16×1` | Stage-2 Guided Present with explicit FP16 (`#ifdef CBR_USE_FP16`) |
 | [`shaders/cbr_reconstruct_quad.comp`](../shaders/cbr_reconstruct_quad.comp) | `cbr_reconstruct_quad.spv` | `8×8×1` | Quad-per-thread (`2×2` pixels/thread) GLSL reconstruction variant (shared active-sample math) |
 | [`shaders/cbr_resolve_simple.comp`](../shaders/cbr_resolve_simple.comp) | `cbr_resolve_simple.spv` | `16×16×1` | Spatial-only diagnostic resolve shader |
-| [`shaders/cbr_reconstruct.hlsl`](../shaders/cbr_reconstruct.hlsl) | `cbr_reconstruct.dxil`, `cbr_reconstruct_1x.dxil` | `16×16×1` | DirectX 12 SM 6.0 compute mirror of Stage 1 (also front-end validated via `glslangValidator`) |
+| [`shaders/cbr_reconstruct.hlsl`](../shaders/cbr_reconstruct.hlsl) | `cbr_reconstruct.dxil`, `cbr_reconstruct_1x.dxil`, `cbr_reconstruct_fp16.dxil`, `cbr_reconstruct_1x_fp16.dxil`, `cbr_temporal_1x.dxil`, `cbr_temporal_1x_fp16.dxil` | `16×16×1` | DirectX 12 compute mirror of Stage 1: SM 6.0 + SM 6.2 FP16 (`-enable-16bit-types`, selected via `Native16BitShaderOpsSupported`) and the `CBR_FSR2_TEMPORAL` variant adding reactive `t5` / transparency `t6` mask-dampened history weighting (also front-end validated via `glslangValidator`) |
 
 Runtime selection in [`src/reconstruction_pass.cpp`](../src/reconstruction_pass.cpp) prefers `cbr_reconstruct[_1x]_fp16.spv` and `cbr_guided_present_fp16.spv` whenever `m_vulkanFloat16Enabled` is true (`vkCreateDevice` reported `shaderFloat16` enabled), falling back to FP32 `.spv` if FP16 pipeline creation fails or the extension is unavailable.
 

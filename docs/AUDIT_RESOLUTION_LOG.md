@@ -47,7 +47,7 @@ Beyond the audit fixes above, four performance and 1080p fidelity upgrades were 
 ## 3. Intentionally Gated / Deferred Items (Open Scope)
 
 1. **In-Game Visual Dear ImGui Swapchain Render Pass:** `UIOverlay` currently operates via `F11`/`Insert`/`F9` hotkeys and `DefaultTelemetryHudCallback` (`cbr.log` + `OutputDebugStringA`). Visual swapchain drawing remains deferred to avoid unnecessary Vulkan/DX12 render-pass hook risk alongside ScriptHookRDR2/ReShade while live pipeline validation is underway.
-2. **DirectX 12 Live Attachment Capture:** `kDx12AttachmentCaptureReady` remains `false` (fail-open, zero wasted VRAM) until Vulkan 2× CBR is visually locked in-game and DX12 command-list target tracking + `ResizeBuffers` recreation are prioritized.
+2. **DirectX 12 Live Attachment Capture:** **RESOLVED (implementation)** — capture hooks, state tracker, FSR 2 temporal + zero-copy MSAA paths, resize drain, and WARP CI gate implemented; the gate is now runtime (`IsDx12AttachmentCaptureReady()` arms only after matching 2× MSAA color+depth are captured). Live in-game validation remains open — see §5 addendum and [`DX12_IMPLEMENTATION.md`](DX12_IMPLEMENTATION.md). (Historical note below preserved as written.)
 3. **Live RDR2 Camera ViewProj Matrix Memory Offsets (`CameraMatrixVerified = false`):** Safely gated off; engine velocity (per-sample `fmt=83` `R16G16_SFLOAT` via `sampler2DMS`) drives motion reprojection.
 
 4. **Live In-Game RDR2 Verification of `04f37c2`:** Pending user Story Mode run (`zeroCopy=1`, `fp16=1`, Strategy A `-0.5f * shiftDir` clarity check, first-call FSR 2 ABI log, `S1`/`S2` timings on Vega 7).
@@ -67,3 +67,16 @@ Beyond the audit fixes above, four performance and 1080p fidelity upgrades were 
 | Layout cache | Per-command-buffer layout map evicted on CB begin and image destroy. |
 | Shaders | `u_JitterOffset` history term, H-02 valid-history fast path, Mode-6 double-tonemap gate, `sampler2DMS` quad parity, `cbr_resolve_simple` border clamp. |
 | DX12 / logging | Present gated on `result >= 0`; `std::isfinite` viewport check; logger destructor no longer touches `m_logFile` after `detach()`. |
+
+---
+
+## 5. Addendum — DirectX 12 Backend Resolution (post-`04f37c2`)
+
+| Area | Resolution |
+|---|---|
+| Capture gate | Compile-time `kDx12AttachmentCaptureReady = false` replaced by runtime `IsDx12AttachmentCaptureReady()` (arms only after RTV/DSV creation hooks identify matching full-size 2× MSAA color+depth; quarter-sized color stays fail-open). |
+| Hooks | Added `ResizeBuffers1[39]`, `ResourceBarrier[26]` (state tracker feed), `Close[9]` (dispatch trigger + heap/root-signature restore), device creation capture (`CreateCommittedResource[27]`, `CreatePlacedResource[29]`, `CreateRenderTargetView[20]`, `CreateDepthStencilView[21]`), observation-only `CreateGraphicsPipelineState[10]`, and `IUnknown::Release[2]` lifetime cleanup (tracker/metadata/capture eviction at refcount 0). |
+| State safety | Thread-safe `Dx12ResourceStateTracker` (whole-resource, per-subresource, split BEGIN/END barriers); unknown `StateBefore` fails open before any barrier. Internal fence + 3-frame CBV/scratch/timestamp rings; bounded fence drain before `ResizeBuffers[1]` teardown; zero COM leaks (AddRef-owned captures/device/queue). |
+| FSR 2 (DX12) | Core-dispatch interception with reactive/transparency masks (`CBR_FSR2_TEMPORAL`), typeless-depth SRV mapping, 1×1 dummies, exact-2× guard, desc-validated `R16G16B16A16_FLOAT` output copy, Stage 2 = 0 on success. |
+| Shaders/CI | Six DXIL variants (SM 6.0 / SM 6.2 FP16 / temporal) selected via `Native16BitShaderOpsSupported`; new `cbr_engine_dx12` + `TestDx12Support` portable tests and `cbr_dx12_warp` WARP suite (0 `ID3D12InfoQueue` errors) in `windows-latest` CI. Linux suite 6/6, zero Vulkan regressions. |
+| Still open | Live in-game DX12 validation (velocity sign via F9 2/3, RAGE 8 DX12 states, FSR 2 output format, Alt+Tab/resize) and the visual ImGui draw layer. Checklist: [`DX12_IMPLEMENTATION.md`](DX12_IMPLEMENTATION.md). |

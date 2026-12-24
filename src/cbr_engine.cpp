@@ -213,9 +213,10 @@ bool CBREngine::Initialize() {
         if (api == GraphicsApi::Vulkan) {
             ReconstructionPass::Get().InitializeVulkan(nullptr, nullptr);
         } else {
-            // C-01: DX12 attachment capture is not implemented yet (kDx12AttachmentCaptureReady=false).
-            // Fail loudly instead of silently no-oping so users switch PreferredApi=Vulkan.
-            CBR_LOG_ERROR("PreferredApi=D3D12 selected, but the DX12 backend is not functional yet (attachment capture pending). CBR will remain INACTIVE and the game will render natively. Set PreferredApi=Vulkan.");
+            // DX12 backend: hooks arm fail-open and the FSR 2 temporal /
+            // 2x MSAA capture paths activate at runtime once resources are
+            // identified. Until then the game renders natively.
+            CBR_LOG_INFO("PreferredApi=D3D12 selected; DX12 backend hooks will arm fail-open (FSR 2 temporal + 2x MSAA capture pending resource identification).");
             ReconstructionPass::Get().InitializeDX12(nullptr);
         }
 
@@ -270,7 +271,7 @@ bool CBREngine::TryInstallHooks() {
             m_activeApi.store(detected);
             if (detected == GraphicsApi::Vulkan) ReconstructionPass::Get().InitializeVulkan(nullptr, nullptr);
             else {
-                CBR_LOG_ERROR("Auto-detected D3D12, but the DX12 backend is not functional yet (C-01). CBR inactive; set PreferredApi=Vulkan to enable.");
+                CBR_LOG_INFO("Auto-detected D3D12; DX12 backend hooks will arm fail-open.");
                 ReconstructionPass::Get().InitializeDX12(nullptr);
             }
         }

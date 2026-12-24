@@ -230,6 +230,7 @@ inline void* GetVulkanLoaderSymbol(void* mod, const char* name) {
 #if defined(_WIN32)
 // Minimal headerless D3D12 ABI structures (Item H-02)
 constexpr uint32_t kDxgiFormatR16G16B16A16Float     = 10;
+constexpr uint32_t kDxgiFormatR16G16Float           = 34;
 constexpr uint32_t kDxgiFormatR32Float              = 41;
 constexpr uint32_t kD3D12HeapTypeDefault            = 1;
 constexpr uint32_t kD3D12ResourceDimensionTexture2D = 3;
@@ -944,6 +945,7 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
         outTex.format = format;
         outTex.samples = samples;
         outTex.currentState = initialState;
+        m_dx12StateTracker.RecordCreate(resource, initialState);
         return true;
     };
 
@@ -954,7 +956,7 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
         !createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR32Float,
                    quarterSamples, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
                    m_dx12Resources.quarterDepth) ||
-        !createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR16G16B16A16Float,
+        !createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR16G16Float,
                    1, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
                    m_dx12Resources.velocity) ||
         !createTex(dims.fullWidth, dims.fullHeight, kDxgiFormatR16G16B16A16Float,
@@ -968,7 +970,13 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
                    m_dx12Resources.historyDepth[0]) ||
         !createTex(dims.fullWidth, dims.fullHeight, kDxgiFormatR32Float,
                    1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateUAV,
-                   m_dx12Resources.historyDepth[1])) {
+                   m_dx12Resources.historyDepth[1]) ||
+        !createTex(1, 1, kDxgiFormatR32Float,
+                   1, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
+                   m_dx12Resources.dummyFloat) ||
+        !createTex(1, 1, kDxgiFormatR16G16Float,
+                   1, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
+                   m_dx12Resources.dummyFloat2)) {
         // Item M-06: Auxiliary output storage color and depth omitted; direct ping-pong to history saves ~95 MiB at 4K.
         CBR_LOG_ERROR("CreateDX12Resources: failed to allocate one or more D3D12 textures.");
         DestroyDX12Resources();
@@ -1001,6 +1009,21 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
         return false;
     }
 
+    // Per-frame scratch CBV/SRV/UAV heap for zero-copy game-resource views
+    // (FSR 2 temporal inputs/output history and MSAA captured attachments).
+    // Slices are rewritten only after their fence slot retires; see
+    // ReconstructionPass::IsDX12SlotRetired.
+    MinimalD3D12DescriptorHeapDesc scratchHeapDesc{};
+    scratchHeapDesc.Type = kD3D12DescriptorHeapTypeCbvSrvUav;
+    scratchHeapDesc.NumDescriptors = kDx12FramesInFlight * kDx12ScratchDescriptorsPerFrame;
+    scratchHeapDesc.Flags = kD3D12DescriptorHeapFlagShaderVisible;
+    if (pfnCreateHeap(d3d12Device, &scratchHeapDesc, &kIID_ID3D12DescriptorHeap, &m_dx12Resources.scratchHeap) < 0 ||
+        !m_dx12Resources.scratchHeap) {
+        CBR_LOG_ERROR("CreateDX12Resources: failed to create scratch CBV/SRV/UAV descriptor heap.");
+        DestroyDX12Resources();
+        return false;
+    }
+
     // MSVC x64 C++ COM ABI: struct-returning GetCPUDescriptorHandleForHeapStart/GPU use explicit out-pointer in rdx
     typedef MinimalD3D12CpuDescriptorHandle* (__stdcall *PFN_GetCpuStart)(void*, MinimalD3D12CpuDescriptorHandle*);
     typedef MinimalD3D12GpuDescriptorHandle* (__stdcall *PFN_GetGpuStart)(void*, MinimalD3D12GpuDescriptorHandle*);
@@ -1021,6 +1044,19 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
     MinimalD3D12GpuDescriptorHandle sampGpuStart{};
     reinterpret_cast<PFN_GetCpuStart>(sampHeapVmt[9])(m_dx12Resources.samplerHeap, &sampCpuStart);
     reinterpret_cast<PFN_GetGpuStart>(sampHeapVmt[10])(m_dx12Resources.samplerHeap, &sampGpuStart);
+
+    void** scratchHeapVmt = *reinterpret_cast<void***>(m_dx12Resources.scratchHeap);
+    if (!scratchHeapVmt || !scratchHeapVmt[9] || !scratchHeapVmt[10]) {
+        DestroyDX12Resources();
+        return false;
+    }
+    MinimalD3D12CpuDescriptorHandle scratchCpuStart{};
+    MinimalD3D12GpuDescriptorHandle scratchGpuStart{};
+    reinterpret_cast<PFN_GetCpuStart>(scratchHeapVmt[9])(m_dx12Resources.scratchHeap, &scratchCpuStart);
+    reinterpret_cast<PFN_GetGpuStart>(scratchHeapVmt[10])(m_dx12Resources.scratchHeap, &scratchGpuStart);
+    m_dx12Resources.scratchCpuBase = scratchCpuStart.ptr;
+    m_dx12Resources.scratchGpuBase = scratchGpuStart.ptr;
+    m_dx12Resources.scratchDescriptorIncrement = pfnGetIncSize(d3d12Device, kD3D12DescriptorHeapTypeCbvSrvUav);
 
     const uint32_t srvInc  = pfnGetIncSize(d3d12Device, kD3D12DescriptorHeapTypeCbvSrvUav);
     const uint32_t sampInc = pfnGetIncSize(d3d12Device, kD3D12DescriptorHeapTypeSampler);
@@ -1073,6 +1109,22 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
 }
 
 void RenderTargetManager::DestroyDX12Resources() {
+    // Remember own-resource pointers so the tracker entries survive neither
+    // resize nor shutdown (game-resource entries are intentionally kept:
+    // they outlive our allocations and remain valid StateBefore sources).
+    void* ownResources[] = {
+        m_dx12Resources.quarterColor.resource,
+        m_dx12Resources.quarterDepth.resource,
+        m_dx12Resources.velocity.resource,
+        m_dx12Resources.historyColor[0].resource,
+        m_dx12Resources.historyColor[1].resource,
+        m_dx12Resources.historyDepth[0].resource,
+        m_dx12Resources.historyDepth[1].resource,
+        m_dx12Resources.outputColor.resource,
+        m_dx12Resources.outputDepth.resource,
+        m_dx12Resources.dummyFloat.resource,
+        m_dx12Resources.dummyFloat2.resource
+    };
 #if defined(_WIN32)
     ReleaseD3D12Com(m_dx12Resources.quarterColor.resource);
     ReleaseD3D12Com(m_dx12Resources.quarterDepth.resource);
@@ -1083,9 +1135,15 @@ void RenderTargetManager::DestroyDX12Resources() {
     ReleaseD3D12Com(m_dx12Resources.historyDepth[1].resource);
     ReleaseD3D12Com(m_dx12Resources.outputColor.resource);
     ReleaseD3D12Com(m_dx12Resources.outputDepth.resource);
+    ReleaseD3D12Com(m_dx12Resources.dummyFloat.resource);
+    ReleaseD3D12Com(m_dx12Resources.dummyFloat2.resource);
     ReleaseD3D12Com(m_dx12Resources.srvUavHeap);
     ReleaseD3D12Com(m_dx12Resources.samplerHeap);
+    ReleaseD3D12Com(m_dx12Resources.scratchHeap);
 #endif
+    for (void* res : ownResources) {
+        if (res) m_dx12StateTracker.Erase(res);
+    }
     m_dx12Resources = {};
     m_dx12ResourcesCreated.store(false);
     m_dx12Device = nullptr;
@@ -1103,11 +1161,14 @@ void RenderTargetManager::SetDX12ResourceState(void* d3d12Resource, uint32_t new
         &m_dx12Resources.historyDepth[0],
         &m_dx12Resources.historyDepth[1],
         &m_dx12Resources.outputColor,
-        &m_dx12Resources.outputDepth
+        &m_dx12Resources.outputDepth,
+        &m_dx12Resources.dummyFloat,
+        &m_dx12Resources.dummyFloat2
     };
     for (DX12TextureResource* tex : targets) {
         if (tex->resource == d3d12Resource) {
             tex->currentState = newState;
+            m_dx12StateTracker.RecordState(d3d12Resource, newState);
         }
     }
 }
@@ -1124,7 +1185,9 @@ uint32_t RenderTargetManager::GetDX12ResourceState(void* d3d12Resource) const {
         &m_dx12Resources.historyDepth[0],
         &m_dx12Resources.historyDepth[1],
         &m_dx12Resources.outputColor,
-        &m_dx12Resources.outputDepth
+        &m_dx12Resources.outputDepth,
+        &m_dx12Resources.dummyFloat,
+        &m_dx12Resources.dummyFloat2
     };
     for (const DX12TextureResource* tex : targets) {
         if (tex->resource == d3d12Resource) {
@@ -1132,6 +1195,86 @@ uint32_t RenderTargetManager::GetDX12ResourceState(void* d3d12Resource) const {
         }
     }
     return 0;
+}
+
+void RenderTargetManager::RecordDX12ResourceCreate(void* resource, uint32_t initialState) {
+    m_dx12StateTracker.RecordCreate(resource, initialState);
+}
+
+void RenderTargetManager::RecordDX12ResourceBarrier(void* resource, uint32_t subresource, uint32_t stateAfter, uint32_t barrierFlags) {
+    m_dx12StateTracker.RecordTransition(resource, subresource, stateAfter, barrierFlags);
+    // Keep own-resource currentState mirrors in sync for game-barrier hooks that
+    // touch our allocations (defensive; normally only game resources arrive here).
+    if (resource) {
+        std::unique_lock<std::shared_mutex> lock(m_mutex);
+        DX12TextureResource* const targets[] = {
+            &m_dx12Resources.quarterColor,
+            &m_dx12Resources.quarterDepth,
+            &m_dx12Resources.velocity,
+            &m_dx12Resources.historyColor[0],
+            &m_dx12Resources.historyColor[1],
+            &m_dx12Resources.historyDepth[0],
+            &m_dx12Resources.historyDepth[1],
+            &m_dx12Resources.outputColor,
+            &m_dx12Resources.outputDepth,
+            &m_dx12Resources.dummyFloat,
+            &m_dx12Resources.dummyFloat2
+        };
+        for (DX12TextureResource* tex : targets) {
+            if (tex->resource == resource && subresource == kDx12AllSubresources &&
+                (barrierFlags & kDx12BarrierFlagBeginOnly) == 0u) {
+                tex->currentState = stateAfter;
+            }
+        }
+    }
+}
+
+bool RenderTargetManager::HasDX12TrackedState(void* resource) const {
+    return m_dx12StateTracker.Has(resource);
+}
+
+uint32_t RenderTargetManager::GetDX12TrackedState(void* resource, uint32_t subresource) const {
+    return m_dx12StateTracker.GetState(resource, subresource);
+}
+
+void RenderTargetManager::EraseDX12TrackedState(void* resource) {
+    m_dx12StateTracker.Erase(resource);
+}
+
+void RenderTargetManager::RecordDX12ResourceMetadata(void* resource, const DX12ResourceMeta& meta) {
+    if (!resource) return;
+    std::unique_lock<std::shared_mutex> lock(m_dx12MetaMutex);
+    m_dx12ResourceMeta[resource] = meta;
+}
+
+bool RenderTargetManager::LookupDX12ResourceMetadata(void* resource, DX12ResourceMeta& outMeta) const {
+    if (!resource) return false;
+    std::shared_lock<std::shared_mutex> lock(m_dx12MetaMutex);
+    const auto it = m_dx12ResourceMeta.find(resource);
+    if (it == m_dx12ResourceMeta.end()) return false;
+    outMeta = it->second;
+    return true;
+}
+
+void RenderTargetManager::EraseDX12ResourceMetadata(void* resource) {
+    if (!resource) return;
+    std::unique_lock<std::shared_mutex> lock(m_dx12MetaMutex);
+    m_dx12ResourceMeta.erase(resource);
+}
+
+void RenderTargetManager::SetDX12CapturedAttachments(const DX12CapturedAttachments& captured) {
+    std::unique_lock<std::shared_mutex> lock(m_dx12CapturedMutex);
+    m_dx12Captured = captured;
+}
+
+void RenderTargetManager::ClearDX12CapturedAttachments() {
+    std::unique_lock<std::shared_mutex> lock(m_dx12CapturedMutex);
+    m_dx12Captured = {};
+}
+
+DX12CapturedAttachments RenderTargetManager::GetDX12CapturedAttachments() const {
+    std::shared_lock<std::shared_mutex> lock(m_dx12CapturedMutex);
+    return m_dx12Captured;
 }
 
 bool RenderTargetManager::IsTargetInterceptCandidate(uint32_t width, uint32_t height, uint32_t format) const {

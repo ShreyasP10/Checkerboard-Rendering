@@ -38,6 +38,7 @@ $$\text{Risk Score} = \text{Probability (1–5)} \times \text{Impact (1–5)}$$
 | **RSK-11** | Performance | Disk I/O flush on render thread causing micro-stutter / dropped frames. | 2 | 3 | **6** | **Medium** | **MITIGATED** (Logger `flush()` restricted to Warning & Error levels only) |
 | **RSK-12** | Security | Windows 11 CET / CFG incompatibility with x64 MinHook dynamic trampolines. | 2 | 4 | **8** | **Medium** | **MITIGATED** (`/guard:cf` enabled, `/CETCOMPAT:NO` explicitly set, trampoline RWX safe) |
 | **RSK-13** | Security | Late-loaded anti-cheat or online multiplayer modules during active session. | 2 | 5 | **10** | **High** | **MITIGATED** (Periodic present-time module check every 300 frames with auto self-disable) |
+| **RSK-14** | Technical | RAGE DX12 resource states/formats differ from Vulkan assumptions (unknown `StateBefore`, non-`R16G16B16A16_FLOAT` FSR 2 output, quarter-sized attachments), corrupting barriers or the history copy. | 3 | 4 | **12** | **High** | **MITIGATED BY DESIGN, LIVE VALIDATION PENDING** (tracked-state-only barriers fail open before any barrier is recorded; output desc + format validated pre-dispatch; capture gate arms only on matching 2× MSAA attachments — see [`DX12_IMPLEMENTATION.md`](DX12_IMPLEMENTATION.md)) |
 
 ---
 
@@ -111,3 +112,12 @@ $$\text{Risk Score} = \text{Probability (1–5)} \times \text{Impact (1–5)}$$
 - **Mitigation Strategy:**
   - `CBREngine::OnPostPresent` executes a lightweight periodic scan (`CheckAntiCheatModules()`) every 300 frames (~5 seconds at 60 FPS).
   - If any blacklisted module (`BEClient_x64.dll`, `EasyAntiCheat_x64.dll`, `EOSOVH-Win64-Shipping.dll`, etc.) or launch argument is discovered, CBR immediately unloads history buffers and invokes `SetEnabled(false)` permanently for the remainder of the process lifetime.
+
+### RSK-14: RAGE DX12 State/Format Divergence From Vulkan Assumptions
+- **Root Cause:** D3D12 requires exact `StateBefore` values and format-identical copies, unlike Vulkan layout transitions; RAGE 8 DX12 resource creation (custom pools, FSR 2 typeless formats, possible quarter-sized MSAA targets) is not yet live-verified.
+- **Impact:** Debug-layer corruption errors, a history feedback mismatch, or silent fail-open (native rendering) if validation rejects the game's actual formats/states.
+- **Mitigation Strategy:**
+  - Thread-safe state tracker (`Dx12ResourceStateTracker`) fed by creation + `ResourceBarrier` hooks; unknown states abort dispatch *before* any barrier is emitted.
+  - FSR 2 output validated through its resource desc (dims + `R16G16B16A16_FLOAT` copy compatibility); typeless depth mapped to SRV formats; missing masks bound to 1×1 dummies.
+  - Internal fence drains bounded (≤2 s) before resize teardown; per-frame descriptor/CBV/query rings are reused only after fence retirement.
+  - Headless WARP suite (`cbr_dx12_warp`) gates typeless SRVs, barrier round-trips, temporal/MSAA dispatch, and resize at 0 validation errors; remaining live checks are listed in [`DX12_IMPLEMENTATION.md`](DX12_IMPLEMENTATION.md).

@@ -18,6 +18,10 @@ struct OverlayMetrics {
     double   vramFootprintMiB{ 0.0 };
     double   vramFootprintMB{ 0.0 };
     bool     isHooked{ false };
+    // Backend telemetry (populated by GetCurrentMetrics; empty = unknown).
+    std::string apiName{};    // "Vulkan" / "D3D12"
+    std::string activeMode{}; // "2X MSAA CBR" / "FSR2 1X TEMP" / "1X TEMP"
+    bool     fp16Enabled{ false };
     float    lastReconDurationMs{ 0.0f };
     float    lastStage1DurationMs{ 0.0f };
     float    lastStage2DurationMs{ 0.0f };

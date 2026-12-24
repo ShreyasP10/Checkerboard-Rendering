@@ -1,3 +1,5 @@
+> **⚠️ Generated snapshot — stale since the DX12 backend change.** This file embeds full copies of sources as of commit `04f37c2`. The DirectX 12 backend (`include/cbr/dx12_support.h`, DX12 paths in `hooks_dx12.cpp` / `hooks_fsr2.cpp` / `reconstruction_pass.cpp` / `render_target_manager.cpp`, `CBR_FSR2_TEMPORAL` HLSL variant, `tests/test_dx12_pipeline.cpp`) is **not** reflected below. Regenerate this dump from the working tree instead of hand-editing the embedded copies; design/verification truth lives in [`docs/DX12_IMPLEMENTATION.md`](docs/DX12_IMPLEMENTATION.md).
+
 # Complete Codebase: RDR2 Checkerboard Rendering Mod (CBR)
 
 **Author & Co-Owner:** Shreyas Pawar  

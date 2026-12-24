@@ -98,7 +98,7 @@ The development roadmap is structured into 8 distinct phases designed to de-risk
   - Hardened config parser, logger string truncation, and plugin initialization gating.
 
 ### Phase 5 & Phase 2.6: Guided Present, Zero-Copy, FP16, Audit & Validation [🔄 IN PROGRESS]
-- **Status:** **Vulkan Two-Stage, Zero-Copy, FP16 & Audit Fixes CI-Verified at `438657a`; `04f37c2` P0/P1 Pass Pending CI; Live RDR2 Capture, DX12 Capture & Visual ImGui Open**
+- **Status:** **Vulkan Two-Stage, Zero-Copy, FP16 & Audit Fixes CI-Verified at `438657a`; `04f37c2` P0/P1 Pass Pending CI; DX12 Backend Implemented (capture-gated, WARP CI gate added); Live RDR2 Capture (Vulkan + DX12) & Visual ImGui Open**
 - **Objectives:**
   - [x] Standalone Stage 2 Guided Present (`cbr_guided_present[_fp16].comp`) with fast single-barrier Mode-0 composite, bounded `chromaDelta` + `addContrast`, `18×18` packed-FP16 RCAS apron, and `DebugView 0..7` (`SampleDiff`).
   - [x] Telemetry OSD (`F11`/`Insert`) with Stage 1 + Stage 2 `VkQueryPool` GPU timings (`0.000` reset on idle/menus), live `F9` `DebugView` cycler (`0..7`), and history flush on return to `Normal`.
@@ -108,7 +108,8 @@ The development roadmap is structured into 8 distinct phases designed to de-risk
   - [x] Optional FSR 2 interception (`InterceptFsr2`, default `false`), Stage-2 guide bypass (`SkipStage2Guide`), and per-sample `sampler2DMS` velocity (`u_Velocity` at `dims.msaaSamples`) with `u_JitterOffset` history compensation.
   - [x] CI Vulkan Validation Layers (`VK_LAYER_KHRONOS_validation` on Lavapipe) + Windows SDK `dxc.exe` SM 6.0 `.dxil` builds (`#48334582853`).
   - [ ] Live Story Mode capture on commit `04f37c2` verifying `zeroCopy=1`, `fp16=1`, and `-0.5f * shiftDir` visual sharpness.
-  - [ ] Interactive visual Dear ImGui swapchain draw layer + DirectX 12 live RAGE attachment capture (`kDx12AttachmentCaptureReady`).
+  - [x] DirectX 12 backend: capture/creation hooks + state tracker, FSR 2 reactive temporal path, zero-copy `Texture2DMS` 2× MSAA path, fence/timestamp rings, SM 6.0/SM 6.2 DXIL matrix, headless `cbr_dx12_warp` WARP suite (0 debug-layer errors) — see [`DX12_IMPLEMENTATION.md`](DX12_IMPLEMENTATION.md).
+  - [ ] Interactive visual Dear ImGui swapchain draw layer + live in-game DX12 validation (velocity sign, FSR 2 output format, Alt+Tab/resize).
 
 ### Phase 6: Pascal & Vega 7 Hardware Optimization [🔄 IN PROGRESS]
 - **Objectives:**
@@ -135,6 +136,6 @@ The development roadmap is structured into 8 distinct phases designed to de-risk
 | **M3: Jitter & LOD Bias (-1.0f) Verified** | **COMPLETED** | Tested via `test_core.cpp` & `check_shader_mapping.py` |
 | **M4: Compute Reconstruction Pass (Single, Quad, Stage 2, FP16)** | **COMPLETED** | Stage 1 + Stage 2 (`cbr_guided_present[_fp16].comp`), `kEnableICtCp` & `8` debug modes (`0..7`) |
 | **M4.5: GRAVITAS Audit & Validation Layer Gate** | **COMPLETED** | [`AUDIT_RESOLUTION_LOG.md`](AUDIT_RESOLUTION_LOG.md); `0` VUID errors on Lavapipe + `VK_LAYER_KHRONOS_validation` |
-| **M5: Zero-Copy Composite, Live `04f37c2` & DX12 Parity** | **IN PROGRESS** | Vulkan Zero-Copy/FP16 CI-verified at `438657a` (`#48334582853`); `04f37c2` P0/P1 pass pending CI; live capture next; DX12 & ImGui deferred |
+| **M5: Zero-Copy Composite, Live `04f37c2` & DX12 Parity** | **IN PROGRESS** | Vulkan Zero-Copy/FP16 CI-verified at `438657a` (`#48334582853`); `04f37c2` P0/P1 pass pending CI; DX12 implemented (capture-gated fail-open, WARP gate in CI) pending live in-game validation; ImGui visual layer deferred |
 | **M6: Pascal & APU Hardware Optimization** | **IN PROGRESS** | Shader split, `kEnableICtCp`, Zero-Copy & explicit FP16 done; live GPU profiling next |
 | **M7: Public Release v1.0** | Planned | Beta community testing |

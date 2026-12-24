@@ -78,6 +78,7 @@ set(CBR_SHADERS
     ${CBR_SHADER_DIR}/cbr_reconstruct_quad.comp
     ${CBR_SHADER_DIR}/cbr_guided_present.comp
     ${CBR_SHADER_DIR}/cbr_temporal_1x.comp
+    ${CBR_SHADER_DIR}/cbr_temporal_1x.hlsl
     ${CBR_SHADER_DIR}/cbr_hud_overlay.comp
     ${CBR_SHADER_DIR}/cbr_reconstruct.hlsl
     ${CBR_SHADER_DIR}/cbr_resolve_simple.comp
@@ -154,7 +155,11 @@ endif()
 
 # Optional: compile shaders when the toolchain is available (UNTESTED on Windows; verify locally)
 find_program(CBR_GLSLANG glslangValidator HINTS $ENV{VULKAN_SDK}/Bin)
-find_program(CBR_DXC dxc HINTS $ENV{VULKAN_SDK}/Bin)
+if(WIN32)
+    # Prefer the Windows SDK DXC (present on windows-latest CI runners).
+    file(GLOB _cbrDxcSdkHints "C:/Program Files (x86)/Windows Kits/10/bin/*/x64")
+endif()
+find_program(CBR_DXC dxc HINTS ${_cbrDxcSdkHints} $ENV{VULKAN_SDK}/Bin)
 set(CBR_SHADER_OUT_DIR "$<TARGET_FILE_DIR:rdr2-cbr>/shaders")
 set(CBR_COMPILED_SHADERS "")
 
@@ -248,22 +253,38 @@ else()
 endif()
 
 if(CBR_DXC)
-    add_custom_command(
-        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct.dxil
-        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
-        COMMAND ${CBR_DXC} -T cs_6_0 -E CSMain ${CBR_SHADER_DIR}/cbr_reconstruct.hlsl -Fo ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct.dxil
-        DEPENDS ${CBR_SHADER_DIR}/cbr_reconstruct.hlsl
-        COMMENT "Compiling cbr_reconstruct.hlsl to DXIL"
-        VERBATIM)
-    list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct.dxil)
-    add_custom_command(
-        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_1x.dxil
-        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
-        COMMAND ${CBR_DXC} -T cs_6_0 -E CSMain -D CBR_SINGLE_SAMPLE=1 ${CBR_SHADER_DIR}/cbr_reconstruct.hlsl -Fo ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_1x.dxil
-        DEPENDS ${CBR_SHADER_DIR}/cbr_reconstruct.hlsl
-        COMMENT "Compiling cbr_reconstruct.hlsl (1x MSAA Off) to DXIL"
-        VERBATIM)
-    list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/cbr_reconstruct_1x.dxil)
+    # DX12 shader variant matrix (Phase 2):
+    #   cbr_reconstruct[.dxil|_fp16.dxil]          MSAA Texture2DMS path (SM 6.0 / SM 6.2 FP16)
+    #   cbr_reconstruct_1x[.dxil|_fp16.dxil]       single-sample path
+    #   cbr_temporal_1x{,_nolds}{,_fp16}.dxil      FSR 2 temporal HLSL port (reactive t5/t6, variable ratio)
+    function(cbr_add_dxc_shader out_name target source extra_args)
+        set(def_args "")
+        foreach(arg ${extra_args})
+            if(arg)
+                if(arg MATCHES "^[A-Za-z_]+=")
+                    list(APPEND def_args -D ${arg})
+                else()
+                    list(APPEND def_args ${arg})
+                endif()
+            endif()
+        endforeach()
+        add_custom_command(
+            OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/${out_name}.dxil
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>
+            COMMAND ${CBR_DXC} -T ${target} -E CSMain ${def_args} ${CBR_SHADER_DIR}/${source} -Fo ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/${out_name}.dxil
+            DEPENDS ${CBR_SHADER_DIR}/${source}
+            COMMENT "Compiling ${source} (${out_name}, ${target}) to DXIL"
+            VERBATIM)
+        list(APPEND CBR_COMPILED_SHADERS ${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>/${out_name}.dxil PARENT_SCOPE)
+    endfunction()
+    cbr_add_dxc_shader(cbr_reconstruct cs_6_0 cbr_reconstruct.hlsl "")
+    cbr_add_dxc_shader(cbr_reconstruct_1x cs_6_0 cbr_reconstruct.hlsl "CBR_SINGLE_SAMPLE=1")
+    cbr_add_dxc_shader(cbr_reconstruct_fp16 cs_6_2 cbr_reconstruct.hlsl "CBR_USE_FP16=1;-enable-16bit-types")
+    cbr_add_dxc_shader(cbr_reconstruct_1x_fp16 cs_6_2 cbr_reconstruct.hlsl "CBR_SINGLE_SAMPLE=1;CBR_USE_FP16=1;-enable-16bit-types")
+    cbr_add_dxc_shader(cbr_temporal_1x cs_6_0 cbr_temporal_1x.hlsl "")
+    cbr_add_dxc_shader(cbr_temporal_1x_fp16 cs_6_2 cbr_temporal_1x.hlsl "CBR_USE_FP16=1;-enable-16bit-types")
+    cbr_add_dxc_shader(cbr_temporal_1x_nolds cs_6_0 cbr_temporal_1x.hlsl "CBR_NO_LDS=1")
+    cbr_add_dxc_shader(cbr_temporal_1x_nolds_fp16 cs_6_2 cbr_temporal_1x.hlsl "CBR_NO_LDS=1;CBR_USE_FP16=1;-enable-16bit-types")
 else()
     message(STATUS "dxc not found: DXIL shaders will not be built.")
 endif()
@@ -309,6 +330,7 @@ if(CBR_BUILD_TESTS)
     endif()
     add_test(NAME cbr_engine      COMMAND cbr_engine_tests)
     add_test(NAME cbr_engine_auto COMMAND cbr_engine_tests auto)
+    add_test(NAME cbr_engine_dx12 COMMAND cbr_engine_tests dx12)
 
     # Headless Vulkan compute reconstruction test (runs on Lavapipe in CI or any host with Vulkan ICD)
     add_executable(cbr_vulkan_headless tests/test_vulkan_headless.cpp ${CBR_TEST_CORE_SOURCES})
@@ -324,6 +346,23 @@ if(CBR_BUILD_TESTS)
         CBR_SOURCE_SHADER_SPV_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv"
     )
     add_test(NAME cbr_vulkan_headless COMMAND cbr_vulkan_headless)
+
+    # Headless DX12 WARP pipeline test (Windows only; requires the D3D12 debug
+    # layer and fails on any ERROR/CORRUPTION validation message). Runs on
+    # windows-latest CI alongside the Lavapipe Vulkan suite.
+    if(WIN32)
+        add_executable(cbr_dx12_warp tests/test_dx12_pipeline.cpp)
+        target_include_directories(cbr_dx12_warp PRIVATE ${CBR_INCLUDE_DIR})
+        target_link_libraries(cbr_dx12_warp PRIVATE d3d12.lib dxgi.lib)
+        if(CBR_COMPILED_SHADERS)
+            add_dependencies(cbr_dx12_warp cbr_shaders)
+        endif()
+        target_compile_definitions(cbr_dx12_warp PRIVATE
+            CBR_DEFAULT_SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>"
+            CBR_SOURCE_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+        )
+        add_test(NAME cbr_dx12_warp COMMAND cbr_dx12_warp)
+    endif()
 
     # Equivalence verification between C++ checkerboard mapping and compute shaders
     find_package(Python3 COMPONENTS Interpreter QUIET)

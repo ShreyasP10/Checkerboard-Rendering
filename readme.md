@@ -8,7 +8,7 @@
   <a href="https://github.com/ShreyasP10/Checkerboard-Rendering/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/ShreyasP10/Checkerboard-Rendering/build.yml?branch=main&style=flat-square&label=ci" alt="CI status"></a>
   <a href="https://github.com/ShreyasP10/Checkerboard-Rendering/releases"><img src="https://img.shields.io/github/v/release/ShreyasP10/Checkerboard-Rendering?style=flat-square&color=blue&label=release" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square" alt="Platform: Windows x64">
-  <img src="https://img.shields.io/badge/API-Vulkan%20%7C%20DX12%20(scaffold)-green?style=flat-square" alt="API: Vulkan | DX12">
+  <img src="https://img.shields.io/badge/API-Vulkan%20%7C%20DX12-green?style=flat-square" alt="API: Vulkan | DX12">
   <img src="https://img.shields.io/badge/validation-Khronos%200%20errors-brightgreen?style=flat-square" alt="Khronos Validation: 0 errors">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="License: MIT"></a>
 </p>
@@ -53,7 +53,7 @@ python scripts/video_cbr_4screen_demo.py <input.mp4> --out docs/assets/cbr_video
   - Live hotkeys (even while bypassed): `F11` / `Insert` toggles overlay, `F9` cycles `DebugView 0..7`.
 - **Stability & Diagnostics:**
   - `VkQueryPool` dual-stage GPU timing (`S1` + `S2`), ring-buffered 160-byte camera UBOs, loader-lock-safe `CrashHandler` minidumps, async `Logger`, atomic shutdown/teardown hardening, and `system.xml` TAA/MSAA mismatch warnings.
-  - **DirectX 12 (`hooks_dx12.cpp`):** VMT detour + compute PSO scaffolding with 4-slot CBV ring buffer, held in zero-VRAM fail-open mode (`kDx12AttachmentCaptureReady = false`) pending live DX12 attachment capture.
+  - **DirectX 12 Backend (`hooks_dx12.cpp`, `PreferredApi = D3D12`/`Auto`):** full VMT detour set (`Present`/`Present1`/`ResizeBuffers`/`ResizeBuffers1`, `ExecuteCommandLists`, `Close`/`ResourceBarrier`/`OMSetRenderTargets`, device creation-capture hooks, `IUnknown::Release` cleanup), thread-safe resource-state tracker, typeless-depth SRV mapping, reactive-mask FSR 2 pre-tonemap temporal path, zero-copy `Texture2DMS` 2× MSAA reconstruction, internal fence + 3-frame CBV/descriptor/timestamp rings, and SM 6.0/SM 6.2 DXIL selection — capture-gated fail-open until matching attachments are identified at runtime, WARP-validated in CI (0 debug-layer errors). Live in-game validation pending; details in [`docs/DX12_IMPLEMENTATION.md`](docs/DX12_IMPLEMENTATION.md).
 
 ---
 
@@ -80,6 +80,7 @@ Live Story Mode captures on an **AMD Radeon Vega 7** (`15.4 GB` dual-channel DDR
 4. Confirm Vulkan API, `Async Compute = Off`, `TAA = Off`, and configure `cbr.ini`:
    - **Pure 2× MSAA CBR (discrete 1440p/4K):** `InterceptFsr2 = false`, `MsaaSamples = 2`, `TargetWidth`/`TargetHeight` = display size; in-game `Resolution Scale = 1/2`, `MSAA = 2×`, `FSR 2 = Off`.
    - **Pre-Tonemap FSR 2 1× (`cbr_temporal_1x`):** `InterceptFsr2 = true`, `MsaaSamples = 1`, `Temporal1xNoLds = false`, `SharpeningStrength = 0.10`; in-game `FSR 2 = Balanced/Performance`, `MSAA = Off`.
+   - **DirectX 12:** set in-game Graphics API = DirectX 12 and `PreferredApi = D3D12` (or `Auto`) in `cbr.ini`, then use either profile above; the DX12 backend arms fail-open and activates once attachments are captured (see `docs/DX12_IMPLEMENTATION.md`).
 5. Launch **Story Mode** only. Press `F11` / `Insert` for HUD, `F9` to cycle `DebugView`:
    `0=Normal` · `1=Mask` · `2=Disocclusion` · `3=Motion` · `4=QuarterRaw` · `5=SpatialBaseline` · `6=RawStage1Hdr` · `7=SampleDiff`
 
@@ -105,9 +106,9 @@ Outputs: `build/bin/Release/rdr2-cbr.asi`, `cbr.ini`, and `shaders/*.spv` (plus 
 ## Verification & CI
 
 Every push/PR runs `.github/workflows/build.yml`:
-- **`tests-and-shaders` (Ubuntu):** compiles all GLSL/HLSL SPIR-V variants (`glslangValidator`), runs `5/5` CTest suites (`cbr_tests`, `cbr_engine`, `cbr_engine_auto`, `cbr_vulkan_headless` on Mesa Lavapipe with **`VK_LAYER_KHRONOS_validation`** = **`0` errors**, `cbr_shader_mapping` `55,296` coords), and `scripts/audit_verify.py` (`237.30 MiB` 4K VRAM accounting).
+- **`tests-and-shaders` (Ubuntu):** compiles all GLSL/HLSL SPIR-V variants (`glslangValidator`), runs `6/6` CTest suites (`cbr_tests`, `cbr_engine`, `cbr_engine_auto`, `cbr_engine_dx12`, `cbr_vulkan_headless` on Mesa Lavapipe with **`VK_LAYER_KHRONOS_validation`** = **`0` errors**, `cbr_shader_mapping` `55,296` coords), and `scripts/audit_verify.py` (`237.30 MiB` 4K VRAM accounting).
 - **`windows-syntax-check`:** MinGW-w64 C++20 `-Wall -Wextra -Wpedantic -Wshadow -Werror`.
-- **`windows-release`:** Windows SDK `dxc.exe` SM 6.0 `.dxil` compile, MSVC Release static-CRT build, ZIP packaging + SHA-256 checksums, and auto-release on `v*` tags.
+- **`windows-release`:** Windows SDK `dxc.exe` DXIL matrix (SM 6.0 / SM 6.2 FP16 / temporal variants), headless **DX12 WARP pipeline test** (`cbr_dx12_warp`, D3D12 debug layer = **`0` errors** required), MSVC Release static-CRT build, ZIP packaging + SHA-256 checksums, and auto-release on `v*` tags.
 
 ---
 
@@ -121,7 +122,7 @@ Checkerboard-Rendering/
 ├── src/           (14 .cpp)   # Vulkan/FSR2/DX12 hooks, compute dispatch, logger, crash handler
 ├── shaders/       (7 files)   # cbr_reconstruct{.comp,_quad.comp,.hlsl}, cbr_guided_present,
 │                              # cbr_temporal_1x, cbr_hud_overlay, cbr_resolve_simple
-├── tests/                     # test_core, test_engine, test_vulkan_headless, check_shader_mapping.py
+├── tests/                     # test_core, test_engine, test_vulkan_headless, test_dx12_pipeline (WARP), check_shader_mapping.py
 ├── scripts/audit_verify.py    # Coverage, format legality & VRAM arithmetic verification
 ├── vendor/minhook/            # Vendored MinHook x64 library
 ├── docs/                      # Specs, architecture, hardware guides, audit logs & showcase image
@@ -137,6 +138,7 @@ Checkerboard-Rendering/
 | Configuration & Troubleshooting | [`docs/CONFIGURATION_AND_TROUBLESHOOTING.md`](docs/CONFIGURATION_AND_TROUBLESHOOTING.md) |
 | Testing & CI Guide | [`docs/TESTING_AND_CI_GUIDE.md`](docs/TESTING_AND_CI_GUIDE.md) |
 | Audit Resolution Log | [`docs/AUDIT_RESOLUTION_LOG.md`](docs/AUDIT_RESOLUTION_LOG.md) |
+| DirectX 12 Backend Report | [`docs/DX12_IMPLEMENTATION.md`](docs/DX12_IMPLEMENTATION.md) |
 | AMD Vega 7 Tuning | [`docs/AMD_VEGA_OPTIMIZATION.md`](docs/AMD_VEGA_OPTIMIZATION.md) |
 | RAGE Engine & Vulkan Hooking | [`docs/RAGE_ENGINE_ARCHITECTURE.md`](docs/RAGE_ENGINE_ARCHITECTURE.md) · [`docs/VULKAN_HOOKING_GUIDE.md`](docs/VULKAN_HOOKING_GUIDE.md) |
 | Hardware & Report | [`HARDWARE.md`](HARDWARE.md) · [`REPORT.md`](REPORT.md) · [`CHECKERBOARD.md`](CHECKERBOARD.md) |

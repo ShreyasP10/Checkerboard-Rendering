@@ -1108,6 +1108,114 @@ static void TestCrashHandler(const fs::path& dir) {
     CHECK(!handler.IsInstalled());
 }
 
+static void TestDx12Support() {
+    // Typeless depth -> SRV format mapping (Phase 3).
+    CHECK(DxgiSrvFormatForDepth(dxgi_format::kR32G8X24Typeless) == dxgi_format::kR32FloatX8X24Typeless);
+    CHECK(DxgiSrvFormatForDepth(dxgi_format::kD32FloatS8X24Uint) == dxgi_format::kR32FloatX8X24Typeless);
+    CHECK(DxgiSrvFormatForDepth(dxgi_format::kR32Typeless) == dxgi_format::kR32Float);
+    CHECK(DxgiSrvFormatForDepth(dxgi_format::kD32Float) == dxgi_format::kR32Float);
+    CHECK(DxgiSrvFormatForDepth(dxgi_format::kR24G8Typeless) == dxgi_format::kR24UnormX8Typeless);
+    CHECK(DxgiSrvFormatForDepth(dxgi_format::kD24UnormS8Uint) == dxgi_format::kR24UnormX8Typeless);
+    CHECK(DxgiSrvFormatForDepth(dxgi_format::kR16G16B16A16Float) == 0u); // color format is not depth
+    CHECK(DxgiSrvFormatForDepth(0u) == 0u);
+    CHECK(DxgiFormatIsDepthTypeless(dxgi_format::kR32G8X24Typeless));
+    CHECK(!DxgiFormatIsDepthTypeless(dxgi_format::kR16G16Float));
+
+    // Typeless color/velocity mapping.
+    CHECK(DxgiTypedFormatForTypeless(dxgi_format::kR16G16B16A16Typeless) == dxgi_format::kR16G16B16A16Float);
+    CHECK(DxgiTypedFormatForTypeless(dxgi_format::kR16G16Typeless) == dxgi_format::kR16G16Float);
+    CHECK(DxgiTypedFormatForTypeless(dxgi_format::kR32Typeless) == dxgi_format::kR32Float);
+    CHECK(DxgiTypedFormatForTypeless(dxgi_format::kR16G16Float) == dxgi_format::kR16G16Float); // already typed
+
+    // FFX surface format mapping (DX12 FSR 2 path).
+    CHECK(DxgiFormatForFfxSurfaceFormat(3u) == dxgi_format::kR16G16B16A16Float);
+    CHECK(DxgiFormatForFfxSurfaceFormat(9u) == dxgi_format::kR11G11B10Float);
+    CHECK(DxgiFormatForFfxSurfaceFormat(10u) == dxgi_format::kR16G16Float);
+    CHECK(DxgiFormatForFfxSurfaceFormat(19u) == dxgi_format::kR32Float);
+    CHECK(DxgiFormatForFfxSurfaceFormat(999u) == 0u);
+
+    // sRGB swapchain formats cannot be UAVs.
+    CHECK(DxgiFormatIsSrgb(dxgi_format::kR8G8B8A8UnormSrgb));
+    CHECK(DxgiFormatIsSrgb(dxgi_format::kB8G8R8A8UnormSrgb));
+    CHECK(!DxgiFormatIsSrgb(dxgi_format::kR16G16B16A16Float));
+
+    // MSAA attachment candidate predicate (Phase 4 capture).
+    CHECK(IsDx12MsaaAttachmentCandidate(3840, 2160, 2, 3840, 2160));   // full-size, quarter viewport
+    CHECK(IsDx12MsaaAttachmentCandidate(1920, 1080, 2, 3840, 2160));   // quarter-size resource
+    CHECK(!IsDx12MsaaAttachmentCandidate(3840, 2160, 1, 3840, 2160));  // 1x is not MSAA capture
+    CHECK(!IsDx12MsaaAttachmentCandidate(3840, 2160, 4, 3840, 2160));  // 4x exceeds the 2x budget
+    CHECK(!IsDx12MsaaAttachmentCandidate(960, 540, 2, 3840, 2160));    // too small (below quarter)
+    CHECK(!IsDx12MsaaAttachmentCandidate(1920, 1080, 2, 0, 0));        // degenerate target
+
+    // Timestamp math.
+    CHECK(Dx12TimestampDeltaMs(0, 10000000, 10000000) == 1000.0f);
+    CHECK(Dx12TimestampDeltaMs(5000, 5000, 10000000) == 0.0f);
+    CHECK(Dx12TimestampDeltaMs(6000, 5000, 10000000) == 0.0f); // reversed -> 0
+    CHECK(Dx12TimestampDeltaMs(0, 100, 0) == 0.0f);            // zero frequency -> 0
+    CHECK(Dx12FrameSlot(0) == 0u && Dx12FrameSlot(1) == 1u && Dx12FrameSlot(2) == 2u && Dx12FrameSlot(3) == 0u);
+
+    // Resource-state tracker: create, whole-resource and subresource
+    // transitions, split barriers, erase.
+    Dx12ResourceStateTracker tracker;
+    int resA = 0, resB = 0;
+    CHECK(!tracker.Has(&resA));
+    tracker.RecordCreate(&resA, dx12_state::kCommon);
+    CHECK(tracker.Has(&resA));
+    CHECK(tracker.GetState(&resA) == dx12_state::kCommon);
+    tracker.RecordTransition(&resA, kDx12AllSubresources, dx12_state::kNonPixelSrv, kDx12BarrierFlagNone);
+    CHECK(tracker.GetState(&resA) == dx12_state::kNonPixelSrv);
+    tracker.RecordTransition(&resA, 2, dx12_state::kCopyDest, kDx12BarrierFlagNone);
+    CHECK(tracker.GetState(&resA, 2) == dx12_state::kCopyDest);
+    CHECK(tracker.GetState(&resA) == dx12_state::kNonPixelSrv); // whole-resource preserved
+    CHECK(tracker.GetState(&resA, 3) == dx12_state::kNonPixelSrv); // untracked subresource falls back to whole state
+    // Split barrier: BEGIN_ONLY records pending without changing current.
+    tracker.RecordTransition(&resA, kDx12AllSubresources, dx12_state::kUnorderedAccess, kDx12BarrierFlagBeginOnly);
+    CHECK(tracker.GetState(&resA) == dx12_state::kNonPixelSrv);
+    uint32_t pending = 0;
+    CHECK(tracker.GetPendingState(&resA, kDx12AllSubresources, pending) && pending == dx12_state::kUnorderedAccess);
+    tracker.RecordTransition(&resA, kDx12AllSubresources, dx12_state::kUnorderedAccess, kDx12BarrierFlagEndOnly);
+    CHECK(tracker.GetState(&resA) == dx12_state::kUnorderedAccess);
+    // ALL_SUBRESOURCES barrier clears per-subresource entries.
+    tracker.RecordTransition(&resA, 2, dx12_state::kCopySource, kDx12BarrierFlagNone);
+    tracker.RecordTransition(&resA, kDx12AllSubresources, dx12_state::kNonPixelSrv, kDx12BarrierFlagNone);
+    CHECK(tracker.GetState(&resA, 2) == dx12_state::kNonPixelSrv);
+    tracker.Erase(&resA);
+    CHECK(!tracker.Has(&resA));
+    CHECK(!tracker.Has(&resB));
+
+    // RenderTargetManager forwarding: tracker + metadata + captured attachments.
+    auto& rtm = RenderTargetManager::Get();
+    rtm.RecordDX12ResourceCreate(&resA, dx12_state::kRenderTarget);
+    CHECK(rtm.HasDX12TrackedState(&resA));
+    CHECK(rtm.GetDX12TrackedState(&resA) == dx12_state::kRenderTarget);
+    rtm.RecordDX12ResourceBarrier(&resA, kDx12AllSubresources, dx12_state::kNonPixelSrv, kDx12BarrierFlagNone);
+    CHECK(rtm.GetDX12TrackedState(&resA) == dx12_state::kNonPixelSrv);
+    DX12ResourceMeta meta{};
+    meta.width = 3840; meta.height = 2160; meta.format = dxgi_format::kR16G16B16A16Float; meta.samples = 2; meta.flags = 0;
+    rtm.RecordDX12ResourceMetadata(&resA, meta);
+    DX12ResourceMeta found{};
+    CHECK(rtm.LookupDX12ResourceMetadata(&resA, found));
+    CHECK(found.format == meta.format && found.samples == 2u && found.width == 3840u);
+    DX12CapturedAttachments captured{};
+    captured.color = &resA;
+    captured.colorMeta = meta;
+    captured.depth = &resB;
+    captured.depthMeta = DX12ResourceMeta{ 3840, 2160, dxgi_format::kR32G8X24Typeless, 2, 0 };
+    captured.valid = true;
+    rtm.SetDX12CapturedAttachments(captured);
+    const DX12CapturedAttachments round = rtm.GetDX12CapturedAttachments();
+    CHECK(round.valid && round.color == &resA && round.depth == &resB);
+    CHECK(IsDx12MsaaAttachmentCandidate(round.colorMeta.width, round.colorMeta.height, round.colorMeta.samples, 3840, 2160));
+    CHECK(DxgiFormatIsDepthTypeless(round.depthMeta.format));
+    rtm.ClearDX12CapturedAttachments();
+    CHECK(!rtm.GetDX12CapturedAttachments().valid);
+    rtm.EraseDX12ResourceMetadata(&resA);
+    DX12ResourceMeta missing{};
+    CHECK(!rtm.LookupDX12ResourceMetadata(&resA, missing));
+    rtm.EraseDX12TrackedState(&resA);
+    CHECK(!rtm.HasDX12TrackedState(&resA));
+}
+
 int main() {
     const fs::path dir = fs::temp_directory_path() / "cbr_tests";
     fs::create_directories(dir);
@@ -1127,6 +1235,7 @@ int main() {
     TestReconstructionPass(dir);
     TestPatternScanner();
     TestCrashHandler(dir);
+    TestDx12Support();
 
     fs::remove_all(dir);
     if (g_failures == 0) {

@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "cbr/render_target_manager.h"
+
 namespace cbr {
 
 struct ReconstructionPushConstants {
@@ -110,6 +112,28 @@ public:
                                        void* transCompImage = nullptr, uint32_t transCompFormat = 0u,
                                        uint32_t transCompLayout = 0u, uint32_t transCompUsage = 0u);
     bool DispatchDX12(void* d3d12GraphicsCommandList, uint32_t frameIndex);
+
+    // DX12 pre-tonemap FSR 2 temporal dispatch (Phase 3). Mirrors the Vulkan
+    // ExecuteFsr2PreTonemapTemporal contract: exact-2x ratios only, typeless
+    // depth mapped to a valid SRV format, missing velocity/reactive masks
+    // bound to 1x1 dummies, history ping-pong updated internally, and a
+    // CopyTextureRegion of the just-written history into the FSR 2 output
+    // (formats must match; otherwise fails open before any barrier).
+    // Returns true only when work was recorded; caller then bypasses the
+    // game's own ffxFsr2ContextDispatch (Stage 2 = 0 ms on DX12).
+    bool ExecuteFsr2Dx12PreTonemapTemporal(void* d3d12CommandList, uint32_t frameIndex,
+                                           void* colorResource, uint32_t colorDxgiFormat,
+                                           uint32_t renderWidth, uint32_t renderHeight,
+                                           void* depthResource, uint32_t depthDxgiFormat,
+                                           void* velocityResource, uint32_t velocityDxgiFormat,
+                                           void* reactiveResource, uint32_t reactiveDxgiFormat,
+                                           void* transparencyResource, uint32_t transparencyDxgiFormat,
+                                           void* outputResource, uint32_t outputDxgiFormat,
+                                           uint32_t outputWidth, uint32_t outputHeight,
+                                           float jitterOffsetX = 0.0f, float jitterOffsetY = 0.0f,
+                                           float motionVectorScaleX = 0.0f, float motionVectorScaleY = 0.0f,
+                                           float cameraNear = 0.0f, float cameraFar = 0.0f,
+                                           bool reset = false);
 
     // Updates descriptor set with active Vulkan image views and samplers
     bool UpdateVulkanDescriptors(void* quarterColorView, void* quarterDepthView,
@@ -257,6 +281,24 @@ public:
     void* GetDX12RootSignature() const { return m_d3d12RootSignature; }
     void* GetDX12PipelineState() const { return m_d3d12PipelineState; }
 
+    // DX12 Phase 1/3/5 state (fail-open gates for hooks_dx12 / hooks_fsr2).
+    [[nodiscard]] bool IsDX12TemporalReady() const {
+        return m_d3d12TemporalPipelineState.load(std::memory_order_acquire) != nullptr &&
+               RenderTargetManager::Get().AreDX12ResourcesCreated();
+    }
+    [[nodiscard]] bool IsDX12Fp16Enabled() const { return m_dx12Fp16Enabled.load(std::memory_order_acquire); }
+    [[nodiscard]] bool IsDX12Fsr2Active() const { return m_dx12Fsr2Active.load(std::memory_order_acquire); }
+    [[nodiscard]] bool IsDX12ZeroCopyActive() const { return m_dx12ZeroCopyActive.load(std::memory_order_acquire); }
+    [[nodiscard]] bool IsDX12ProfilerReady() const { return m_d3d12Fence.load(std::memory_order_acquire) != nullptr; }
+    // Called by the ExecuteCommandLists hook after a DIRECT queue submission:
+    // signals the internal fence and records per-slot completion values.
+    void NoteDX12QueueSubmission(void* d3d12CommandQueue, uint32_t frameIndex);
+    // Waits (bounded) for the internal fence to drain; used before ResizeBuffers
+    // teardown so in-flight scratch/CBV/query slots are never freed under the GPU.
+    bool WaitForDX12Idle(uint32_t timeoutMs = 2000u);
+    // Publishes the most recent retired timestamp pair (frame N-2 pattern).
+    bool PollDX12Timestamps();
+
     // Helper to load SPIR-V bytecode from disk
     static std::vector<uint32_t> LoadSpvFile(const std::filesystem::path& path);
 
@@ -284,6 +326,35 @@ private:
     bool QueryRangeAvailable(void* queryPool, uint32_t firstQuery, uint32_t count);
     bool CreateDX12Pipeline();
     void DestroyDX12Pipeline();
+    bool CreateDX12TemporalPipeline();
+    bool CreateDX12Profiler();
+    void DestroyDX12Profiler();
+    bool IsDX12SlotRetired(uint32_t frameIndex);
+    bool IsDX12SlotRetiredForFrame(uint32_t frameIndex, uint32_t slot);
+    void Dx12BeginTimestampQuery(void* cmdList, uint32_t frameIndex);
+    void Dx12EndTimestampQueryAndResolve(void* cmdList, uint32_t frameIndex);
+    [[nodiscard]] uint64_t GetDX12CameraCbvGpuVaForFrame(uint32_t frameIndex) const;
+    [[nodiscard]] void* GetDX12CameraCbvMappedForFrame(uint32_t frameIndex) const;
+    // Loads the first matching precompiled DXIL/CSO candidate; falls back to
+    // runtime D3DCompile (cs_5_1) of the HLSL source with `d3dCompileMacros`.
+    bool LoadDX12ShaderBytecode(const std::vector<std::string>& candidateNames,
+                                const char* hlslFileName,
+                                const std::vector<std::pair<std::string, std::string>>& d3dCompileMacros,
+                                std::vector<uint8_t>& outFileBytes, void*& outCompiledBlob,
+                                std::string* outUsedCandidate = nullptr);
+    // Shared zero-copy DX12 dispatch core for the MSAA capture path
+    // (temporal=false) and the FSR 2 pre-tonemap path (temporal=true).
+    bool DispatchDX12Internal(void* d3d12CommandList, uint32_t frameIndex, bool temporal,
+                              void* colorResource, uint32_t colorDxgiFormat, uint32_t colorSamples,
+                              void* depthResource, uint32_t depthDxgiFormat, uint32_t depthSamples,
+                              void* velocityResource, uint32_t velocityDxgiFormat, uint32_t velocitySamples,
+                              void* reactiveResource, uint32_t reactiveDxgiFormat,
+                              void* transparencyResource, uint32_t transparencyDxgiFormat,
+                              void* copyDstResource, uint32_t copyDstDxgiFormat, bool colorIsCopyDst,
+                              uint32_t outputWidth, uint32_t outputHeight,
+                              float jitterOffsetX, float jitterOffsetY,
+                              float motionVectorScaleX, float motionVectorScaleY, bool motionVectorScaleProvided,
+                              float cameraNear, float cameraFar, bool reset);
 
     std::atomic<bool>     m_initialized{ false };
     std::atomic<bool>     m_descriptorsBound{ false };
@@ -418,6 +489,27 @@ private:
     void*                     m_d3d12CameraCbvResource{ nullptr };
     void*                     m_d3d12CameraCbvMapped{ nullptr };
     uint64_t                  m_d3d12CameraCbvGpuVa{ 0 };
+    // Phase 2/3: FSR 2 temporal PSO (SRV range t0..t6 incl. reactive masks).
+    std::atomic<void*>        m_d3d12TemporalRootSignature{ nullptr };
+    std::atomic<void*>        m_d3d12TemporalPipelineState{ nullptr };
+    std::atomic<bool>         m_dx12Fp16Enabled{ false };
+    std::atomic<bool>         m_dx12Fsr2Active{ false };
+    std::atomic<bool>         m_dx12ZeroCopyActive{ false };
+    // Phase 1/5: internal fence + DIRECT queue + timestamp query ring.
+    // CBV upload resource is now a 3-frame ring (256-byte stride per slot).
+    std::atomic<void*>        m_d3d12Fence{ nullptr };
+    void*                     m_d3d12Queue{ nullptr };
+    std::mutex                m_dx12FenceMutex;
+    uint64_t                  m_dx12FenceNextValue{ 0 };
+    uint32_t                  m_dx12SlotFrame[kDx12FramesInFlight]{};
+    uint64_t                  m_dx12SlotFenceValue[kDx12FramesInFlight]{};
+    bool                      m_dx12SlotUsed[kDx12FramesInFlight]{};
+    void*                     m_d3d12FenceEvent{ nullptr };
+    uint32_t                  m_dx12LastFrame{ 0 };
+    void*                     m_d3d12QueryHeap{ nullptr };
+    void*                     m_d3d12TimestampBuffer{ nullptr };
+    uint64_t*                 m_d3d12TimestampMapped{ nullptr };
+    uint64_t                  m_d3d12TimestampFreq{ 0 };
 
     // Camera unprojection matrix tracking state (Section 5.4)
     mutable std::mutex        m_cameraMutex;

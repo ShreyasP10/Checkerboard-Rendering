@@ -126,6 +126,8 @@ To make software easy to verify and safe for multiple engineers to collaborate o
   When an algorithm must exist in both C++ (`checkerboard_mapping.h`) and GPU shaders (`cbr_reconstruct.comp`, `cbr_reconstruct_quad.comp`, `cbr_guided_present.comp`, `cbr_resolve_simple.comp`, `cbr_reconstruct.hlsl`), run automated Python equivalence & arithmetic proofs (`check_shader_mapping.py`, `scripts/audit_verify.py`) in CI across 55,296 coordinate combinations and viewport-transform invariants.
 * **Tier 4 — Headless GPU Pipeline Execution (`tests/test_vulkan_headless.cpp`):**
   Execute the compiled SPIR-V compute shaders (`cbr_reconstruct[_1x][_fp16].spv` and `cbr_guided_present[_fp16].spv`) against a software Vulkan ICD (Mesa Lavapipe in Linux CI) with **`VK_LAYER_KHRONOS_validation`** enforcing zero validation errors across 2× MSAA, 1× EASU, Zero-Copy direct views, skybox disocclusion, `+Inf`/`NaN` guards, and explicit FP16 execution.
+* **Tier 4b — Headless DX12 Pipeline Execution (`tests/test_dx12_pipeline.cpp`):**
+  Execute the actual compiled DXIL compute shaders (`cbr_temporal_1x.dxil`, `cbr_reconstruct.dxil`) against Microsoft WARP with the D3D12 debug layer in Windows CI; any `ID3D12InfoQueue` ERROR/CORRUPTION message fails the build. DX12 ABI/layout changes must keep this gate at 0 errors.
 
 ---
 
@@ -141,4 +143,4 @@ Use this 7-point checklist before merging any new feature or module into the pro
 | **Flexibility & Obsolescence** | What happens if an external dependency (game binary, GPU feature, config key) is missing or changes? | Degrades gracefully to a safe fallback (Strategy A, CPU timer fallback, default config) with a rate-limited log warning. |
 | **Portability** | Does the code rely on OS-specific headers or compiler-specific sizes in core logic? | Core files compile with `-Wall -Wextra -Wpedantic` on GCC/Clang/MinGW and `/W4` on MSVC. |
 | **Defensive Design** | What happens if an input is `nullptr`, `0`, negative, NaN, Inf, or oversized? | Guarded at the entry boundary; `static_assert` pins ABI layouts; no locks or heap allocations in crash handlers. |
-| **Testability** | Can this feature be tested in automated CI without manual human intervention? | Covered by a deterministic test in `ctest` (`cbr_tests`, `cbr_engine_tests`, or `cbr_vulkan_headless`). |
+| **Testability** | Can this feature be tested in automated CI without manual human intervention? | Covered by a deterministic test in `ctest` (`cbr_tests`, `cbr_engine_tests` incl. `dx12` mode, `cbr_vulkan_headless`, or Windows-only `cbr_dx12_warp` on WARP). |

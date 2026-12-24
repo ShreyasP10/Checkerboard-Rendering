@@ -204,6 +204,67 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
         return origFn(context, desc);
     }
 
+    // DirectX 12 backend path (Phase 3): same entry instrumentation/guards as
+    // Vulkan, then the DX12 temporal dispatch. Any failed validation falls
+    // through to the game's own FSR 2 dispatch (fail-open).
+    if (CBREngine::Get().GetActiveApi() == GraphicsApi::D3D12) {
+        const auto dx12Dims = RenderTargetManager::Get().GetDimensions();
+        if (dx12Dims.fullWidth != outW || dx12Dims.fullHeight != outH ||
+            !ReconstructionPass::Get().IsDX12TemporalReady()) {
+            return origFn(context, desc);
+        }
+        auto resolveDxgiFormat = [](const void* res, uint32_t ffxFmt) -> uint32_t {
+            DX12ResourceMeta meta{};
+            if (res && RenderTargetManager::Get().LookupDX12ResourceMetadata(const_cast<void*>(res), meta) && meta.format != 0u) {
+                return meta.format;
+            }
+            return DxgiFormatForFfxSurfaceFormat(ffxFmt);
+        };
+        const uint32_t dx12ColorFmt = resolveDxgiFormat(desc->color.resource, desc->color.description.format);
+        const uint32_t dx12DepthFmt = resolveDxgiFormat(desc->depth.resource, desc->depth.description.format);
+        const uint32_t dx12VelFmt = desc->motionVectors.resource
+            ? resolveDxgiFormat(desc->motionVectors.resource, desc->motionVectors.description.format) : 0u;
+        const uint32_t dx12ReactiveFmt = desc->reactive.resource
+            ? resolveDxgiFormat(desc->reactive.resource, desc->reactive.description.format) : 0u;
+        const uint32_t dx12TransFmt = desc->transparencyAndComposition.resource
+            ? resolveDxgiFormat(desc->transparencyAndComposition.resource, desc->transparencyAndComposition.description.format) : 0u;
+        const uint32_t dx12OutFmt = resolveDxgiFormat(desc->output.resource, desc->output.description.format);
+
+        bool dx12Dispatched = false;
+        {
+            std::lock_guard<std::mutex> dispatchLock(g_fsr2DispatchMutex);
+            if (CBREngine::Get().HasDispatchedThisFrame()) {
+                return origFn(context, desc);
+            }
+            dx12Dispatched = ReconstructionPass::Get().ExecuteFsr2Dx12PreTonemapTemporal(
+                    desc->commandList, CBREngine::Get().GetCurrentFrameIndex(),
+                    desc->color.resource, dx12ColorFmt, renderW, renderH,
+                    desc->depth.resource, dx12DepthFmt,
+                    desc->motionVectors.resource, dx12VelFmt,
+                    desc->reactive.resource, dx12ReactiveFmt,
+                    desc->transparencyAndComposition.resource, dx12TransFmt,
+                    desc->output.resource, dx12OutFmt, outW, outH,
+                    desc->jitterOffset.x, desc->jitterOffset.y,
+                    desc->motionVectorScale.x, desc->motionVectorScale.y,
+                    desc->cameraNear, desc->cameraFar, desc->reset);
+            if (dx12Dispatched) {
+                CBREngine::Get().TryClaimFrameDispatch();
+                CBREngine::Get().SetLastStageDurationsMs(
+                    ReconstructionPass::Get().GetLastDispatchDurationMs(), 0.0f);
+            }
+        }
+        if (dx12Dispatched) {
+            static std::atomic<bool> s_loggedDx12Fsr2{ false };
+            if (!s_loggedDx12Fsr2.exchange(true, std::memory_order_relaxed)) {
+                CBR_LOG_INFO("Pre-Tonemap FSR 2 Temporal active on DX12! %ux%u -> %ux%u (1x, zero MSAA, no Stage 2, fp16=%d)",
+                             renderW, renderH, outW, outH,
+                             ReconstructionPass::Get().IsDX12Fp16Enabled() ? 1 : 0);
+            }
+            return 0; // FFX_OK (native FSR 2 dispatch bypassed, Stage 2 = 0.00 ms)
+        }
+        return origFn(context, desc);
+    }
+
     // Only intercept when Vulkan backend is active and resources match target output dimensions
     if (CBREngine::Get().GetActiveApi() != GraphicsApi::Vulkan) {
         return origFn(context, desc);
@@ -308,9 +369,10 @@ bool InstallFsr2Hooks() {
         return true;
     }
 #if defined(_WIN32)
-    HMODULE fsr2Core = GetModuleHandleA("ffx_fsr2_api_x64.dll");
-    HMODULE fsr2Vk   = GetModuleHandleA("ffx_fsr2_api_vk_x64.dll");
-    if (!fsr2Core || !fsr2Vk) {
+    HMODULE fsr2Core  = GetModuleHandleA("ffx_fsr2_api_x64.dll");
+    HMODULE fsr2Vk    = GetModuleHandleA("ffx_fsr2_api_vk_x64.dll");
+    HMODULE fsr2Dx12  = GetModuleHandleA("ffx_fsr2_api_dx12_x64.dll");
+    if (!fsr2Core || (!fsr2Vk && !fsr2Dx12)) {
         static std::atomic<bool> s_loggedMissingFsr2{ false };
         if (!s_loggedMissingFsr2.exchange(true, std::memory_order_relaxed)) {
             CBR_LOG_INFO("InstallFsr2Hooks: FSR2 DLLs not loaded yet (core=%p vk=%p).",

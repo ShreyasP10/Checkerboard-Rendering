@@ -131,6 +131,9 @@ For checkerboard reconstruction to resolve clean geometry, alternating pixels mu
    - Hook `Present` via MinHook or VMT pointer swap.
 2. **DX12 Pipeline Execution:**
    - Record compute command list executing [shaders/cbr_reconstruct.hlsl](shaders/cbr_reconstruct.hlsl) on `ID3D12CommandQueue`.
+3. **Status (DX12 backend implemented, live validation pending):**
+   - Full detour set installed from the dummy device/swapchain: `Present[8]`, `Present1[22]`, `ResizeBuffers[13]`, `ResizeBuffers1[39]`, `ExecuteCommandLists[10]`, command-list `Close[9]`/`ResourceBarrier[26]`/`SetDescriptorHeaps[28]`/`OMSetRenderTargets[46]`, device creation capture (`CreateCommittedResource[27]`, `CreatePlacedResource[29]`, `CreateRenderTargetView[20]`, `CreateDepthStencilView[21]`), and `IUnknown::Release[2]` lifetime cleanup (all indices verified against SDK headers).
+   - Capture-gated fail-open dispatch in both modes (FSR 2 reactive temporal; zero-copy `Texture2DMS` 2× MSAA), thread-safe resource-state tracker, internal fence + 3-frame rings, bounded resize drain, SM 6.0/SM 6.2 DXIL selection, and the headless `cbr_dx12_warp` WARP suite (0 debug-layer errors) in `windows-latest` CI. Live RDR2 DX12 checks (velocity sign, FSR 2 output format, Alt+Tab/resize): see [`docs/DX12_IMPLEMENTATION.md`](docs/DX12_IMPLEMENTATION.md).
 
 ---
 
@@ -143,7 +146,7 @@ For checkerboard reconstruction to resolve clean geometry, alternating pixels mu
 | **Phase 2.3** | SPIR-V Loader & Compute Pipeline Dispatch | **COMPLETE** | Robust SPIR-V loader, `VkComputePipeline` creation, push constants (80B), and `vkCmdDispatch` |
 | **Phase 2.4** | Render Target Hooking & Resolution Redirection | **COMPLETE** | Intercept `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdEndRenderPass`, scale down to 1080p 2× MSAA |
 | **Phase 2.5** | Camera Jitter Injection / Sample Locations | **COMPLETE** | Strategy A (0.5px viewport jitter) & Strategy B (`VK_EXT_sample_locations`) + AOB camera pattern scanner |
-| **Phase 2.6–2.8** | Guided Present, GRAVITAS Audit Fixes, Zero-Copy & FP16 (`438657a`) | **VULKAN COMPLETE & CI-VERIFIED** | `F11`/`Insert` OSD (`S1`+`S2` reset cleanly when idle), `F9` `DebugView` (`0..7`), standalone `cbr_guided_present[_fp16].comp` (bounded chroma/contrast), Zero-Copy `VkImageView` binding, `-0.5f * shiftDir` Strategy A fix, `u_CameraReserved` reset bit `16u`, Reversed-Z skybox guard, `D32S8` `0x6` barriers, secondary CBs, and `VK_LAYER_KHRONOS_validation` CI complete; live `438657a` capture, visual ImGui draw layer & DX12 live attachment capture remain Phase 3 |
+| **Phase 2.6–2.8** | Guided Present, GRAVITAS Audit Fixes, Zero-Copy & FP16 (`438657a`) | **VULKAN COMPLETE & CI-VERIFIED** | `F11`/`Insert` OSD (`S1`+`S2` reset cleanly when idle), `F9` `DebugView` (`0..7`), standalone `cbr_guided_present[_fp16].comp` (bounded chroma/contrast), Zero-Copy `VkImageView` binding, `-0.5f * shiftDir` Strategy A fix, `u_CameraReserved` reset bit `16u`, Reversed-Z skybox guard, `D32S8` `0x6` barriers, secondary CBs, and `VK_LAYER_KHRONOS_validation` CI complete; live `438657a` capture & visual ImGui draw layer remain open; **DX12 backend implemented** (capture hooks, state tracker, FSR 2 temporal + zero-copy MSAA, fence rings, WARP CI gate) with live in-game validation pending — see [`docs/DX12_IMPLEMENTATION.md`](docs/DX12_IMPLEMENTATION.md) |
 
 ---
 

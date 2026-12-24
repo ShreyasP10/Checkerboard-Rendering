@@ -15,10 +15,10 @@
 | `TargetWidth` | `uint32` (`720..7680`, even-aligned) | `3840` | Full target output width (`1920` for 1080p APU, `3840` for 4K discrete). |
 | `TargetHeight` | `uint32` (`480..4320`, even-aligned) | `2160` | Full target output height (`1080` for 1080p APU, `2160` for 4K discrete). |
 | `MsaaSamples` | `1` or `2` | `2` | `2` = True 2× MSAA Checkerboard (requires in-game MSAA = 2×); `1` = 1× Spatial EASU+RCAS (`cbr_reconstruct_1x.spv`). |
-| `PreferredApi` | `Vulkan`, `D3D12`, `Auto` | `Vulkan` | Graphics backend selection (`Auto` scans loaded `vulkan-1.dll` / `d3d12.dll`; D3D12 currently fails open). |
+| `PreferredApi` | `Vulkan`, `D3D12`, `Auto` | `Vulkan` | Graphics backend selection (`Auto` scans loaded `vulkan-1.dll` / `d3d12.dll`; the D3D12 backend arms fail-open and activates its FSR 2 temporal / 2× MSAA capture paths at runtime — see [`DX12_IMPLEMENTATION.md`](DX12_IMPLEMENTATION.md)). |
 | `SamplingStrategy` | `StrategyA`, `StrategyB` | `StrategyA` | `StrategyA` shifts odd-frame geometry viewport by `-0.5f * dir`; `StrategyB` uses `VK_EXT_sample_locations` (auto-falls back to `StrategyA` when extension absent). |
 | `MipLodBias` | `float` (`-4.0..4.0`) | `-1.0` | Applied selectively in `Hooked_vkCreateSampler` to tiling (`REPEAT` / `MIRRORED_REPEAT`) mipmapped (`maxLod > 1.0`, anisotropic or trilinear) samplers; excludes shadow compare & `CLAMP_TO_EDGE` LUT/bloom/IBL samplers. |
-| `InterceptFsr2` | `bool` | `false` | Detours `ffxFsr2ContextDispatch` and routes a matching 2× FSR 2 dispatch to `ReconstructionPass::ExecuteFsr2PreTonemapTemporal`; `false` leaves RDR2's native FSR 2 path untouched (falls through on non-2× ratios or size mismatch). |
+| `InterceptFsr2` | `bool` | `false` | Detours `ffxFsr2ContextDispatch` and routes a matching 2× FSR 2 dispatch to `ReconstructionPass::ExecuteFsr2PreTonemapTemporal` (Vulkan) / `ExecuteFsr2Dx12PreTonemapTemporal` (DX12, incl. reactive/transparency masks when present); `false` leaves the game's native FSR 2 path untouched (falls through on non-2× ratios, format, or size mismatch). |
 
 ### `[Reconstruction]`
 | Key | Type & Bounds | Default | Effect |
@@ -58,7 +58,7 @@ At initialization, [`LogRageSettingsDiagnostics`](../src/cbr_engine.cpp) locates
 
 | `system.xml` Tag | Encoding & Required Value | Why It Matters |
 |---|---|---|
-| `<API>` | `kSettingAPI_Vulkan` | Active CBR implementation targets Vulkan (D3D12 is fail-open). |
+| `<API>` | `kSettingAPI_Vulkan` or `kSettingAPI_DX12` | Match `PreferredApi` in `cbr.ini` (Vulkan primary/live-verified; DX12 implemented, WARP-validated, live validation pending). |
 | `<screenWidth>` × `<screenHeight>` | Match `TargetWidth` × `TargetHeight` | Enables exact native-scale / viewportExtent matching. |
 | `<scalingMode>` | `kSettingScale_Mode1o2` | Renders RAGE G-Buffers, `D32S8` depth, lighting & volumetrics natively at half width/height (`540p` for `1080p`, `1080p` for `4K`) for two-stage composite. |
 | `<msaa value="..." />` | `1` (`2×`) for `MsaaSamples=2`; `0` (`Off`) for `MsaaSamples=1` | RAGE encodes `0 = Off, 1 = 2×, 2 = 4×, 3 = 8×`. Mismatching `msaa` vs `MsaaSamples` prevents `2×` CBR or wastes bandwidth. |

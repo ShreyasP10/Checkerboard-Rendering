@@ -170,6 +170,21 @@ OverlayMetrics UIOverlay::GetCurrentMetrics() const {
     metrics.isHooked = (api == GraphicsApi::Vulkan)
         ? HookManager::Get().IsVulkanHooked()
         : HookManager::Get().IsDX12Hooked();
+    {
+        const auto& cfg = ConfigManager::Get().GetConfig();
+        const uint32_t msaaNow = RenderTargetManager::Get().GetDimensions().msaaSamples;
+        if (api == GraphicsApi::D3D12) {
+            metrics.apiName = "DX12";
+            metrics.fp16Enabled = ReconstructionPass::Get().IsDX12Fp16Enabled();
+            metrics.zeroCopyActive = ReconstructionPass::Get().IsDX12ZeroCopyActive();
+            metrics.activeMode = cfg.interceptFsr2 ? "FSR2 1X TEMP" : (msaaNow == 1u ? "1X TEMP" : "2X MSAA CBR");
+        } else {
+            metrics.apiName = "Vulkan";
+            metrics.fp16Enabled = ReconstructionPass::Get().IsVulkanFloat16Enabled();
+            metrics.zeroCopyActive = msaaNow == 2u;
+            metrics.activeMode = cfg.interceptFsr2 ? "FSR2 1X TEMP" : (msaaNow == 1u ? "1X TEMP" : "2X MSAA CBR");
+        }
+    }
     metrics.lastReconDurationMs = CBREngine::Get().GetLastReconstructionDurationMs();
     metrics.lastStage1DurationMs = CBREngine::Get().GetLastStage1DurationMs();
     metrics.lastStage2DurationMs = CBREngine::Get().GetLastStage2DurationMs();
@@ -180,6 +195,16 @@ OverlayMetrics UIOverlay::GetCurrentMetrics() const {
     metrics.fp16Active = ReconstructionPass::Get().IsVulkanFloat16Enabled();
     metrics.zeroCopyActive = ReconstructionPass::Get().IsLastZeroCopyActive();
     metrics.fsr2Active = ReconstructionPass::Get().IsLastFsr2Active();
+    if (api == GraphicsApi::D3D12) {
+        // DX12 telemetry overrides (Vulkan trackers above are inert on DX12).
+        metrics.fp16Active = ReconstructionPass::Get().IsDX12Fp16Enabled();
+        metrics.zeroCopyActive = ReconstructionPass::Get().IsDX12ZeroCopyActive();
+        metrics.fsr2Active = ReconstructionPass::Get().IsDX12Fsr2Active();
+        if (metrics.fsr2Active) {
+            metrics.activeMode = "FSR2 1X TEMP";
+        }
+    }
+    metrics.fp16Enabled = metrics.fp16Active;
     if (metrics.fsr2Active) {
         const uint32_t fw = ReconstructionPass::Get().GetLastFsr2RenderWidth();
         const uint32_t fh = ReconstructionPass::Get().GetLastFsr2RenderHeight();
@@ -279,6 +304,7 @@ std::string UIOverlay::FormatTelemetry(const OverlayMetrics& m) const {
                   "Resolution:      %ux%u (Quarter: %ux%u)\n"
                   "VRAM Allocated:  %.2f MiB\n"
                   "API Hooked:      %s\n"
+                  "API / Mode:      %s | %s (FP16:%s ZC:%s)\n"
                   "Debug View:      %u (%s)\n"
                   "History Weight:  %.2f\n"
                   "Depth Tolerance: %.4f\n"
@@ -292,6 +318,10 @@ std::string UIOverlay::FormatTelemetry(const OverlayMetrics& m) const {
                   m.targetWidth, m.targetHeight, m.quarterWidth, m.quarterHeight,
                   m.vramFootprintMiB,
                   m.isHooked ? "YES" : "NO",
+                  m.apiName.empty() ? "Unknown" : m.apiName.c_str(),
+                  m.activeMode.empty() ? "Unknown" : m.activeMode.c_str(),
+                  m.fp16Enabled ? "ON" : "OFF",
+                  m.zeroCopyActive ? "ON" : "OFF",
                   m.debugView, modeName,
                   config.historyWeight,
                   config.depthTolerance,

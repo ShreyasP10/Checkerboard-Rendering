@@ -311,7 +311,7 @@ LogLevel = Info
 Open RDR2's in-game **Settings $\rightarrow$ Graphics** (or edit `Documents\Rockstar Games\Red Dead Redemption 2\Settings\system.xml`):
 
 * **Advanced Graphics:** Unlocked
-* **Graphics API:** **Vulkan** (*Crucial: Do not use DirectX 12; Vulkan provides better frame pacing on AMD APUs*)
+* **Graphics API:** **Vulkan** (*Recommended on AMD APUs for frame pacing; the DX12 backend is implemented and WARP-validated — see `docs/DX12_IMPLEMENTATION.md` — but Vulkan remains the preferred APU path*)
 * **Async Compute (`asyncComputeEnabled` in `system.xml`):** **False** (*Crucial: Prevents cross-queue family hazards on shared scene attachments*)
 * **Resolution:** Match `cbr.ini` `TargetWidth` × `TargetHeight` (`1920x1080` or `1280x720`)
 * **Resolution Scale:** **1/2 (`0.500×`)** when running Native-Quarter `2×` MSAA CBR (`960×540 -> 1080p`)

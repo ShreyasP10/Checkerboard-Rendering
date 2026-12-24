@@ -90,7 +90,7 @@ This mod targets Pascal-era and mid-range PC hardware—specifically the **NVIDI
 ## 7. Assumptions & Dependencies
 
 - **Engine:** Rockstar Advanced Game Engine (RAGE) running on PC version 1436.28 or newer.
-- **APIs:** Vulkan (primary, optimal for Pascal) and DirectX 12 (secondary).
+- **APIs:** Vulkan (primary, optimal for Pascal, live-verified) and DirectX 12 (implemented capture-gated backend with FSR 2 temporal + 2× MSAA paths, WARP-CI validated; live in-game validation pending — see [`DX12_IMPLEMENTATION.md`](DX12_IMPLEMENTATION.md)).
 - **Motion Vectors:** Intercepted from the game's internal TAA buffer or reconstructed via camera matrix reprojection + depth differences.
 - **Legal:** Strictly offline, educational, and open-source under the MIT license.
 
@@ -102,4 +102,4 @@ This mod targets Pascal-era and mid-range PC hardware—specifically the **NVIDI
 - **Phase 3 (Jitter Manager & Limits Centralization):** **COMPLETE**.
 - **Phase 4 (Reconstruction Compute Shaders & Variance Clipping):** **COMPLETE** (Single-pixel GLSL/HLSL and Quad-based GLSL).
 - **Phase 4.5 (Code Audit & System Hardening):** **COMPLETE** (`80382d5` & `c56621a` security, MSAA velocity resolve, and transfer gating).
-- **Phase 5 & Two-Stage Native-Quarter 2× MSAA (`dd6206b`, `1d6fff8`, `438657a`, `04f37c2`):** **VULKAN COMPLETE; `438657a` CI-VERIFIED, `04f37c2` FIX PASS PENDING CI** (`cbr_guided_present[_fp16].comp`, Stage-1 Zero-Copy `VkImageView` binding, explicit `#ifdef CBR_USE_FP16`, Strategy A `-0.5f * shiftDir` & shifted `velCoord`, per-sample `sampler2DMS` velocity, optional `InterceptFsr2`/`SkipStage2Guide`, `ScopeSampleRateShading`, `ShiftOnlyGeometryPasses`, secondary CB support, `F11`/`F9` `DebugView 0..7`, and `VK_LAYER_KHRONOS_validation` CI; visual ImGui draw backend & live DX12 attachment capture open — see [`AUDIT_RESOLUTION_LOG.md`](AUDIT_RESOLUTION_LOG.md)).
+- **Phase 5 & Two-Stage Native-Quarter 2× MSAA (`dd6206b`, `1d6fff8`, `438657a`, `04f37c2`):** **VULKAN COMPLETE; `438657a` CI-VERIFIED, `04f37c2` FIX PASS PENDING CI** (`cbr_guided_present[_fp16].comp`, Stage-1 Zero-Copy `VkImageView` binding, explicit `#ifdef CBR_USE_FP16`, Strategy A `-0.5f * shiftDir` & shifted `velCoord`, per-sample `sampler2DMS` velocity, optional `InterceptFsr2`/`SkipStage2Guide`, `ScopeSampleRateShading`, `ShiftOnlyGeometryPasses`, secondary CB support, `F11`/`F9` `DebugView 0..7`, and `VK_LAYER_KHRONOS_validation` CI; visual ImGui draw backend & live in-game validation open; DX12 backend subsequently implemented (capture hooks, tracker, FSR 2 temporal, zero-copy MSAA, WARP gate) — see [`AUDIT_RESOLUTION_LOG.md`](AUDIT_RESOLUTION_LOG.md) & [`DX12_IMPLEMENTATION.md`](DX12_IMPLEMENTATION.md)).

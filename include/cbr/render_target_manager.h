@@ -6,6 +6,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cbr/dx12_support.h"
+
 namespace cbr {
 
 struct TargetDimensions {
@@ -62,6 +64,33 @@ struct DX12TextureResource {
     uint32_t currentState{ 0 }; // D3D12_RESOURCE_STATE_COMMON = 0
 };
 
+// Creation-time metadata for a game ID3D12Resource, recorded by the
+// CreateCommittedResource / CreatePlacedResource hooks. Used to identify
+// quarter-resolution 2x MSAA color/depth/velocity attachments (Phase 4) and
+// to resolve true DXGI formats for FSR 2 DX12 resources whose FfxSurfaceFormat
+// is ambiguous (e.g. R32 texture vs D32 depth).
+struct DX12ResourceMeta {
+    uint32_t width{ 0 };
+    uint32_t height{ 0 };
+    uint32_t format{ 0 }; // DXGI_FORMAT
+    uint32_t samples{ 1 };
+    uint32_t flags{ 0 };  // D3D12_RESOURCE_FLAGS
+};
+
+// Game-owned attachments captured by the DX12 RTV/DSV creation hooks.
+// The hooks own the COM references (AddRef on capture, Release on replace);
+// this manager only copies the pointers + metadata. Pointers must not be
+// dereferenced after hooks_dx12 reports replacement via the Release hook.
+struct DX12CapturedAttachments {
+    void*            color{ nullptr };
+    DX12ResourceMeta colorMeta{};
+    void*            depth{ nullptr };
+    DX12ResourceMeta depthMeta{};
+    void*            velocity{ nullptr };
+    DX12ResourceMeta velocityMeta{};
+    bool             valid{ false }; // color && depth captured with matching dims
+};
+
 struct DX12RenderTargetSet {
     DX12TextureResource quarterColor;
     DX12TextureResource quarterDepth;
@@ -70,12 +99,31 @@ struct DX12RenderTargetSet {
     DX12TextureResource historyDepth[2];
     DX12TextureResource outputColor;
     DX12TextureResource outputDepth;
+    // 1x1 dummy textures bound when a game omits velocity/reactive masks.
+    DX12TextureResource dummyFloat;  // R32_FLOAT (reactive/transparency/depth fallback)
+    DX12TextureResource dummyFloat2; // R16G16_FLOAT (velocity fallback)
     void*               srvUavHeap{ nullptr };
     void*               samplerHeap{ nullptr };
+    // Per-frame scratch CBV/SRV/UAV heap for zero-copy game-resource views
+    // (FSR 2 temporal + MSAA capture dispatches). kDx12FramesInFlight slices
+    // of kDx12ScratchDescriptorsPerFrame descriptors each; a slice is only
+    // rewritten once its fence slot has retired (see ReconstructionPass).
+    void*               scratchHeap{ nullptr };
+    uint64_t            scratchGpuBase{ 0 };
+    uint64_t            scratchCpuBase{ 0 };
+    uint32_t            scratchDescriptorIncrement{ 0 };
     uint64_t            srvGpuHandle[2]{ 0, 0 };
     uint64_t            uavGpuHandle[2]{ 0, 0 };
     uint64_t            samplerGpuHandle{ 0 };
 };
+
+// Descriptors per scratch-heap frame slice:
+//   0 color SRV, 1 depth SRV, 2 historyColor SRV, 3 historyDepth SRV,
+//   4 velocity SRV, 5 reactive SRV (temporal), 6 transparency SRV (temporal),
+//   7 historyColor UAV, 8 historyDepth UAV, 9..15 spare.
+inline constexpr uint32_t kDx12ScratchDescriptorsPerFrame = 16;
+inline constexpr uint32_t kDx12ScratchSrvCount = 7;
+inline constexpr uint32_t kDx12ScratchUavOffset = 7;
 
 class RenderTargetManager {
 public:
@@ -110,6 +158,39 @@ public:
     [[nodiscard]] bool AreDX12ResourcesCreated() const { return m_dx12ResourcesCreated.load(); }
     void SetDX12ResourceState(void* d3d12Resource, uint32_t newState);
     [[nodiscard]] uint32_t GetDX12ResourceState(void* d3d12Resource) const;
+
+    // DX12 resource-state tracker (game + own resources; Phase 1). Own-resource
+    // writes via SetDX12ResourceState are mirrored into the tracker.
+    void RecordDX12ResourceCreate(void* resource, uint32_t initialState);
+    void RecordDX12ResourceBarrier(void* resource, uint32_t subresource, uint32_t stateAfter, uint32_t barrierFlags);
+    [[nodiscard]] bool HasDX12TrackedState(void* resource) const;
+    [[nodiscard]] uint32_t GetDX12TrackedState(void* resource, uint32_t subresource = kDx12AllSubresources) const;
+    void EraseDX12TrackedState(void* resource);
+
+    // DX12 game-resource metadata recorded by the device creation hooks.
+    void RecordDX12ResourceMetadata(void* resource, const DX12ResourceMeta& meta);
+    [[nodiscard]] bool LookupDX12ResourceMetadata(void* resource, DX12ResourceMeta& outMeta) const;
+    void EraseDX12ResourceMetadata(void* resource);
+
+    // Captured quarter-resolution MSAA attachments (hooks_dx12 owns the COM
+    // references; see DX12CapturedAttachments). Setters copy pointers/meta.
+    void SetDX12CapturedAttachments(const DX12CapturedAttachments& captured);
+    void ClearDX12CapturedAttachments();
+    [[nodiscard]] DX12CapturedAttachments GetDX12CapturedAttachments() const;
+
+    // GPU handle of descriptor `index` within scratch frame slice `frameSlot`.
+    [[nodiscard]] uint64_t GetDX12ScratchGpuHandle(uint32_t frameSlot, uint32_t index) const {
+        const uint32_t slot = Dx12FrameSlot(frameSlot);
+        return m_dx12Resources.scratchGpuBase +
+               static_cast<uint64_t>(slot * kDx12ScratchDescriptorsPerFrame + index) *
+                   m_dx12Resources.scratchDescriptorIncrement;
+    }
+    [[nodiscard]] uint64_t GetDX12ScratchCpuHandle(uint32_t frameSlot, uint32_t index) const {
+        const uint32_t slot = Dx12FrameSlot(frameSlot);
+        return m_dx12Resources.scratchCpuBase +
+               static_cast<uint64_t>(slot * kDx12ScratchDescriptorsPerFrame + index) *
+                   m_dx12Resources.scratchDescriptorIncrement;
+    }
 
     [[nodiscard]] TargetDimensions GetDimensions() const {
         std::shared_lock<std::shared_mutex> lock(m_mutex);
@@ -192,6 +273,11 @@ private:
     DX12RenderTargetSet       m_dx12Resources{};
     void*                     m_dx12Device{ nullptr };
     std::atomic<bool>         m_dx12ResourcesCreated{ false };
+    Dx12ResourceStateTracker  m_dx12StateTracker;
+    mutable std::shared_mutex m_dx12MetaMutex;
+    std::unordered_map<void*, DX12ResourceMeta> m_dx12ResourceMeta;
+    mutable std::shared_mutex m_dx12CapturedMutex;
+    DX12CapturedAttachments   m_dx12Captured{};
     std::atomic<uint32_t>     m_historyPingPong{ 0 };
     std::atomic<bool>         m_forceHistoryReset{ false };
     std::atomic<size_t>       m_totalAllocatedVramBytes{ 0 };
