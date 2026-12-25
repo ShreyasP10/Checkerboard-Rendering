@@ -6118,8 +6118,8 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     emitBarriers(postSteps, postCount);
 
     if (doCopy) {
-        MinimalD3D12TextureCopyLocation dstLoc{ copyDstResource, 1u, 0u, { 0u, {}, {}, {}, {}, {}, {}, {} } };
-        MinimalD3D12TextureCopyLocation srcLoc{ histWriteColor, 1u, 0u, { 0u, {}, {}, {}, {}, {}, {}, {} } };
+        MinimalD3D12TextureCopyLocation dstLoc{}; dstLoc.pResource = copyDstResource; dstLoc.Type = 1u; dstLoc.SubresourceIndex = 0u;
+        MinimalD3D12TextureCopyLocation srcLoc{}; srcLoc.pResource = histWriteColor; srcLoc.Type = 1u; srcLoc.SubresourceIndex = 0u;
         MinimalD3D12Box box{ 0u, 0u, 0u, outputWidth, outputHeight, 1u };
         pfnCopyTexture(d3d12CommandList, &dstLoc, 0, 0, 0, &srcLoc, &box);
         BarrierStep restoreSteps[2]{};
