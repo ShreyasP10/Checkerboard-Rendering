@@ -159,7 +159,7 @@ void JitterManager::ApplyJitterToProjection(float* projMatrix4x4, bool isVulkan)
             (std::fabs(cur9 - m_expectedJitteredProj.second) <= 1e-6f);
 
         // For symmetric camera frustums (where base proj[8] and proj[9] are near 0.0), overwrite
-        // with the exact CBR subpixel offset rather than adding to RDR2's internal Halton TAA jitter.
+        // with the exact CBR subpixel offset rather than adding to the host engine's internal Halton TAA jitter.
         // Adding CBR jitter onto unknown Halton offsets causes double-jittering and shifts samples
         // off the exact (0.25, 0.25) and (0.75, 0.75) pixel centers required by MapPixelToSample.
         float baseX = (std::fabs(cur8) < 0.015f) ? 0.0f : cur8;

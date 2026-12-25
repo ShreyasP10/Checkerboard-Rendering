@@ -395,7 +395,7 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
         return false;
     }
 
-    file << "; RDR2 Checkerboard Rendering Mod Configuration\n";
+    file << "; Checkerboard Rendering (CBR) Configuration\n";
     file << "[General]\n";
     file << "Enabled = " << (snapshot.enabled ? "true" : "false") << "\n";
     file << "TargetWidth = " << snapshot.targetWidth << "\n";

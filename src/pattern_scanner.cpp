@@ -435,7 +435,7 @@ bool PatternScanner::InitializeCameraScanner() {
         return g_cachedCameraMatrix.load(std::memory_order_acquire) != nullptr;
     }
 
-    // Known candidate camera signatures for RDR2 PC (1.0.1491.50+):
+    // Known candidate camera signatures for the reference adapter (1.0.1491.50+):
     // 1. mov rax, cs:g_cameraManager (48 8B 05 ? ? ? ?)
     // 2. mov rcx, cs:g_cameraManager (48 8B 0D ? ? ? ?)
     static const char* kCameraPatterns[] = {
@@ -481,7 +481,7 @@ bool PatternScanner::InitializeCameraScanner() {
                                 cotX >= 0.2f && cotX <= 5.0f && cotY >= 0.2f && cotY <= 5.0f &&
                                 hasPerspectiveW && hasSmallJitterBase) {
                                 g_cachedCameraMatrix.store(matrixPtr, std::memory_order_release);
-                                CBR_LOG_INFO("RDR2 camera projection matrix acquired at 0x%p (cotX=%.4f, cotY=%.4f)", matrixPtr, cotX, cotY);
+                                CBR_LOG_INFO("Host camera projection matrix acquired at 0x%p (cotX=%.4f, cotY=%.4f)", matrixPtr, cotX, cotY);
                                 return true;
                             } else {
                                 CBR_LOG_WARN("Camera matrix candidate at 0x%p rejected: failed validation (cotX=%.4f, cotY=%.4f, perspW=%d, base=%d)",
@@ -494,7 +494,7 @@ bool PatternScanner::InitializeCameraScanner() {
         }
     }
 
-    CBR_LOG_INFO("RAGE camera manager signature not matched in current process; utilizing Viewport Redirection (Strategy A).");
+    CBR_LOG_INFO("Host camera manager signature not matched in current process; utilizing Viewport Redirection (Strategy A).");
     return false;
 }
 

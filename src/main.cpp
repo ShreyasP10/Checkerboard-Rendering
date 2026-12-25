@@ -24,7 +24,7 @@ DWORD WINAPI CBRInitThread(LPVOID /*lpParam*/) {
 
     // Retry the hook installation itself (not just the trigger): the runtime for the configured
     // API may load well after this plugin. Poll aggressively at 15 ms for the first ~5 s to catch
-    // vulkan-1.dll before RAGE populates its sampler cache, then fall back to 250 ms up to ~60 s.
+    // vulkan-1.dll before the host populates its sampler cache, then fall back to 250 ms up to ~60 s.
     constexpr DWORD kFastIntervalMs = 15;
     constexpr DWORD kFastAttempts = 334;   // 334 * 15 ms ~= 5.0 seconds
     constexpr DWORD kSlowIntervalMs = 250;

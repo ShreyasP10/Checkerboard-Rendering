@@ -1162,7 +1162,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         }
         dstPaths.push_back(std::string("shaders/") + filename);
         dstPaths.push_back(std::string("shaders/spv/") + filename);
-        dstPaths.push_back(std::string("package/rdr2-cbr/shaders/") + filename);
+        dstPaths.push_back(std::string("package/cbr/shaders/") + filename);
     };
 
     auto tryBuildPipeline = [&](const std::vector<std::filesystem::path>& candidates,
@@ -5507,7 +5507,7 @@ void ReconstructionPass::ComputeHudPanelRect(uint32_t targetWidth, uint32_t targ
     if (targetWidth <= 128u || targetHeight <= 64u) {
         outY = 0u;
     } else {
-        // Place below RDR2's top-right clock/bounty icon at 720p/1080p/1440p/4K
+        // Place below the host top-right clock/bounty icon at 720p/1080p/1440p/4K
         const uint32_t topOffset = (std::max)(100u, targetHeight / 10u);
         outY = (topOffset + panelH <= targetHeight) ? topOffset : (targetHeight - panelH);
     }

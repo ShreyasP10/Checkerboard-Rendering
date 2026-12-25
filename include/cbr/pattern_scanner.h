@@ -27,11 +27,11 @@ public:
     static const uint8_t* ResolveRipRelative(const uint8_t* instructionAddress, size_t instructionLength, size_t displacementOffset = 3);
 
 #if defined(_WIN32)
-    // Scans an entire loaded module (e.g. "RDR2.exe" or nullptr for current process executable)
+    // Scans an entire loaded module (e.g. the host executable name or nullptr for current process executable)
     static const uint8_t* ScanModule(const char* moduleName, const char* signature, const char* mask);
     static const uint8_t* ScanModuleIda(const char* moduleName, std::string_view idaPattern);
 
-    // Attempts to locate and cache the RAGE camera projection matrix pointer in RDR2
+    // Attempts to locate and cache the host camera projection matrix pointer
     static bool InitializeCameraScanner();
     static float* GetCameraProjectionMatrix();
     // Idempotent per frame: applies current frame's projection jitter without duplicate accumulation.

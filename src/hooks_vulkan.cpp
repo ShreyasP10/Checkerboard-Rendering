@@ -1492,7 +1492,7 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
             if (w < 2 || h < 2 || w > 16384 || h > 16384) { w = 0; h = 0; }
 
             // Ensure TRANSFER_SRC | TRANSFER_DST on swapchain images when surface caps permit so
-            // RAGE 8 Guided Tonemap Present can read/composite cleanly without altering present format.
+            // Host guided tonemap present can read/composite cleanly without altering present format.
 #if defined(_WIN32)
             void* physDev = g_activePhysicalDevice.load(std::memory_order_acquire);
             if (physDev && modInfo.surface != 0) {
@@ -3049,7 +3049,7 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
             if (dims.msaaSamples == 2u && colorMeta.samples == 1u) {
                 static std::atomic<bool> s_warnedNative1xWith2xConfig{ false };
                 if (!s_warnedNative1xWith2xConfig.exchange(true)) {
-                    CBR_LOG_WARN("MsaaSamples=2 configured, but RDR2 rendered 960x540 at 1x MSAA. Enable 2x MSAA in RDR2 settings for true 2x diagonal checkerboard, or set MsaaSamples=1.");
+                    CBR_LOG_WARN("MsaaSamples=2 configured, but Host rendered 960x540 at 1x MSAA. Enable 2x MSAA in host settings for true 2x diagonal checkerboard, or set MsaaSamples=1.");
                 }
             }
             return;

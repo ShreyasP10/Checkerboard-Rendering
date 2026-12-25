@@ -116,26 +116,26 @@ void LogRageSettingsDiagnostics(const CBRConfig& cfg) {
 
     const std::string taa = extractTagText("taa");
     if (!taa.empty() && taa != "kSettingLevel_Off") {
-        CBR_LOG_WARN("RDR2 system.xml has TAA enabled (%s): RAGE TAA blurs sub-pixel detail before CBR runs. Set TAA = Off in-game for sharpest reconstruction.",
+        CBR_LOG_WARN("Host system.xml has TAA enabled (%s): engine TAA blurs sub-pixel detail before CBR runs. Set TAA = Off in-game for sharpest reconstruction.",
                      taa.c_str());
     }
 
-    // RDR2 system.xml <msaa value="N"/> mapping: 0=Off, 1=2x MSAA, 2=4x MSAA, 3=8x MSAA
+    // Host system.xml <msaa value="N"/> mapping (reference adapter): 0=Off, 1=2x MSAA, 2=4x MSAA, 3=8x MSAA
     const std::string msaaStr = extractAttrVal("msaa");
     if (!msaaStr.empty()) {
         if (msaaStr == "0" && cfg.msaaSamples == 2u) {
-            CBR_LOG_WARN("Config mismatch: cbr.ini has MsaaSamples=2, but RDR2 system.xml has msaa=0 (Off). Enable 2x MSAA in-game or set MsaaSamples=1.");
+            CBR_LOG_WARN("Config mismatch: cbr.ini has MsaaSamples=2, but host system.xml has msaa=0 (Off). Enable 2x MSAA in-game or set MsaaSamples=1.");
         } else if (msaaStr == "1" && cfg.msaaSamples == 1u) {
-            CBR_LOG_WARN("Config mismatch: cbr.ini has MsaaSamples=1, but RDR2 system.xml has msaa=1 (2x MSAA). Set MsaaSamples=2 in cbr.ini for true Sony 2x CBR.");
+            CBR_LOG_WARN("Config mismatch: cbr.ini has MsaaSamples=1, but host system.xml has msaa=1 (2x MSAA). Set MsaaSamples=2 in cbr.ini for true Sony 2x CBR.");
         } else if (msaaStr != "0" && msaaStr != "1") {
-            CBR_LOG_WARN("RDR2 system.xml has msaa=%s (4x/8x MSAA), which exceeds CBR's 2x sample budget and bypasses quarter capture.",
+            CBR_LOG_WARN("Host system.xml has msaa=%s (4x/8x MSAA), which exceeds CBR's 2x sample budget and bypasses quarter capture.",
                          msaaStr.c_str());
         }
     }
 
     const std::string hdrStr = extractAttrVal("hdr");
     if (hdrStr == "true") {
-        CBR_LOG_INFO("RDR2 system.xml has HDR enabled (<hdr value=\"true\"/>); ensure Windows HDR is on or turn RDR2 HDR Off to avoid SDR fade/tonemap mismatches.");
+        CBR_LOG_INFO("Host system.xml has HDR enabled (<hdr value=\"true\"/>); ensure Windows HDR is on or turn host HDR Off to avoid SDR fade/tonemap mismatches.");
     }
 }
 #endif
@@ -163,7 +163,7 @@ bool CBREngine::Initialize() {
             Logger::Get().Disable();
         }
 
-        CBR_LOG_INFO("Initializing CBREngine for Red Dead Redemption 2...");
+        CBR_LOG_INFO("Initializing CBREngine...");
 
         // 2a. Anti-Cheat & Online Safety Verification: refuse execution if anti-cheat or online DLLs are detected
         const bool blocked = CheckAntiCheatModules();

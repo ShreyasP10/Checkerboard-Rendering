@@ -1,7 +1,7 @@
-# RDR2 Checkerboard Rendering Mod (CBR)
+# Checkerboard Rendering (CBR)
 
 <p align="center">
-  <strong>PS4 Pro-style 2× MSAA temporal checkerboard reconstruction &amp; pre-tonemap FSR 2 1× temporal upscaler for <em>Red Dead Redemption 2</em> (PC)</strong>
+  <strong>PS4 Pro-style 2× MSAA temporal checkerboard reconstruction &amp; pre-tonemap FSR 2 1× temporal upscaler for Vulkan/DirectX 12 titles — current reference implementation: <em>Red Dead Redemption 2</em> (PC)</strong>
 </p>
 
 <p align="center">
@@ -14,11 +14,11 @@
   <a href="https://github.com/ShreyasP10/Checkerboard-Rendering"><img src="https://komarev.com/ghpvc/?username=ShreyasP10&repo=Checkerboard-Rendering&label=Repo%20Views&color=blue&style=flat-square" alt="Repo Views"></a>
 </p>
 
-Native C++20 ASI graphics plugin (`rdr2-cbr.asi`) built with **MinHook**, mixed-precision **FP16/FP32 SPIR-V** compute shaders, and **zero external runtime dependencies** (static CRT, no VC++ Redistributable, zero network calls). Offline single-player Story Mode only — `CheckAntiCheatModules()` refuses execution if online/anti-cheat modules or multiplayer launch flags are detected.
+Game-agnostic C++20 CBR pipeline (`cbr.asi`; reference build `rdr2-cbr.asi`) built with **MinHook**, mixed-precision **FP16/FP32 SPIR-V** compute shaders, and **zero external runtime dependencies** (static CRT, no VC++ Redistributable, zero network calls). The core pipeline is title-independent; per-game engine adapters (capture/qualification) plug in underneath. Current adapter: RDR2/RAGE (Vulkan). Offline single-player only — `CheckAntiCheatModules()` refuses execution if online/anti-cheat modules or multiplayer launch flags are detected.
 
 <p align="center">
   <a href="docs/assets/cbr_pipeline_showcase.png">
-    <img src="docs/assets/cbr_pipeline_showcase.png" alt="RDR2 CBR Pipeline Architecture Showcase" width="100%">
+    <img src="docs/assets/cbr_pipeline_showcase.png" alt="CBR Pipeline Architecture Showcase" width="100%">
   </a>
 </p>
 
@@ -36,7 +36,7 @@ Native C++20 ASI graphics plugin (`rdr2-cbr.asi`) built with **MinHook**, mixed-
   - Detours `ffxFsr2ContextDispatch` (`src/hooks_fsr2.cpp`) for variable-ratio 1× temporal reconstruction (`960×540`, `1129×635`, `1280×720` → `1080p`) with zero MSAA and **no Stage 2** (`S2 = 0.000 ms`).
   - `cbr_temporal_1x[_fp16].comp`: dynamic `18×18` 2D LDS tile (`Temporal1xNoLds = false` default) + optional `NO_LDS_DIRECT` (`rgba16f` zero-blit) A/B variant, render-res `prevDepth` copy, **10-binding** FSR 2 layout forwarding `reactive` & `transparencyAndComposition` masks (1×1 zero `R8_UNORM` dummy fallback), **5-tap bilinear-hardware Catmull-Rom** history filter, and **Karis reversible perceptual-space** clipping/blending.
 - **Right-Side In-Game Vulkan HUD (`cbr_hud_overlay.comp`):**
-  - Top-right anchored card (clears MSI Afterburner on the left and RDR2 clock/bounty icon on the right) with `SrgbToLinear()` handling for `*_SRGB` swapchains.
+  - Top-right anchored card (clears MSI Afterburner and host-game icons) with `SrgbToLinear()` handling for `*_SRGB` swapchains.
   - Live hotkeys (even while bypassed): `F11` / `Insert` toggles overlay, `F9` cycles `DebugView 0..7`.
 - **Stability & Diagnostics:**
   - `VkQueryPool` dual-stage GPU timing (`S1` + `S2`), ring-buffered 160-byte camera UBOs, loader-lock-safe `CrashHandler` minidumps, async `Logger`, atomic shutdown/teardown hardening, and `system.xml` TAA/MSAA mismatch warnings.
@@ -44,34 +44,34 @@ Native C++20 ASI graphics plugin (`rdr2-cbr.asi`) built with **MinHook**, mixed-
 
 ---
 
-## Hardware Reality & Live Vega 7 Postmortem
+## Hardware Reality & Live Vega 7 Postmortem (Reference Title: RDR2)
 
-Live Story Mode captures on an **AMD Radeon Vega 7** (`15.4 GB` dual-channel DDR4-3200, `~51.2 GB/s` shared bus, `~24 W` sustained laptop cap) established where each path belongs:
+Live offline captures on an **AMD Radeon Vega 7** (`15.4 GB` dual-channel DDR4-3200, `~51.2 GB/s` shared bus, `~24 W` sustained laptop cap) established where each path belongs:
 
 | Path (1920×1080 output) | Base Res | Measured GPU Cost (`S1` / `S2`) | Live Story Mode FPS | Notes |
 |---|---|---|---|---|
 | **2× MSAA CBR** (`e9b54bc`, pre-sign-fix) | `960×540` 2× | `3.7–6.1 ms` / `2.4–2.6 ms` | `~16–18 FPS` | Shared DDR4 saturated by 2× MSAA G-Buffer + Stage 2 |
 | **FSR 2 1× `NO_LDS_DIRECT`** (`1bd93d0`) | `960×540` 1× | `2.60–5.22 ms` (avg `3.50 ms`) / `0.00 ms` | `21.3–35.9 FPS` (med `27.8`) | 22 uncached fetches/px + dual writes hurt DDR4 |
 | **FSR 2 1× LDS** (`1bd93d0`, `dilation=false`) | `960×540` 1× | **`1.85–4.01 ms`** (avg `3.22 ms`) / `0.00 ms` | `24.4–29.7 FPS` (med `26.2`) | Constant `57.28 MiB` VRAM, `0 [WARN]`/`[ERROR]`, `crash.log = 0 B` |
-| **Native RDR2 FSR 2.2** (no CBR) | `1129×635` / `960×540` | Built-in | **Locked `30 FPS`** (RTSS) | Best choice for daily play on 24 W DDR4 iGPUs |
+| **Native title FSR 2.2** (no CBR) | `1129×635` / `960×540` | Built-in | **Locked `30 FPS`** (RTSS) | Best choice for daily play on 24 W DDR4 iGPUs |
 
 **Key takeaway:** Classic 2× MSAA CBR trades memory bandwidth and compute for ALU savings—ideal on **discrete GDDR5/6/7 GPUs** (e.g. GTX 1070 Ti, RX 590, RTX 5050) pushing **1440p/4K**, or older Vulkan titles lacking FSR 2/DLSS. On a 24 W shared-DDR4 iGPU at 1080p, native in-game FSR 2.2 with a `30 FPS` RTSS cap outperforms any external hook.
 
 ---
 
-## Quick Start
+## Quick Start (Reference Adapter: RDR2)
 
 1. Download **`rdr2-cbr-release.zip`** from [Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) (verify with `SHA256SUMS.txt`).
-2. Install `dinput8.dll` from the official [Script Hook RDR2](https://www.dev-c.com/rdr2/scripthookrdr2/) release next to `RDR2.exe`.
+2. Install `dinput8.dll` from the official [Script Hook RDR2](https://www.dev-c.com/rdr2/scripthookrdr2/) release next to `RDR2.exe` (RDR2 adapter only; future titles use their own loader).
 3. Extract `rdr2-cbr.asi`, `cbr.ini`, and the full `shaders/` folder next to `RDR2.exe`.
 4. Confirm Vulkan API, `Async Compute = Off`, `TAA = Off`, and configure `cbr.ini`:
    - **Pure 2× MSAA CBR (discrete 1440p/4K):** `InterceptFsr2 = false`, `MsaaSamples = 2`, `TargetWidth`/`TargetHeight` = display size; in-game `Resolution Scale = 1/2`, `MSAA = 2×`, `FSR 2 = Off`.
    - **Pre-Tonemap FSR 2 1× (`cbr_temporal_1x`):** `InterceptFsr2 = true`, `MsaaSamples = 1`, `Temporal1xNoLds = false`, `SharpeningStrength = 0.10`; in-game `FSR 2 = Balanced/Performance`, `MSAA = Off`.
    - **DirectX 12:** set in-game Graphics API = DirectX 12 and `PreferredApi = D3D12` (or `Auto`) in `cbr.ini`, then use either profile above; the DX12 backend arms fail-open and activates once attachments are captured (see `docs/DX12_IMPLEMENTATION.md`).
-5. Launch **Story Mode** only. Press `F11` / `Insert` for HUD, `F9` to cycle `DebugView`:
+5. Launch **offline single-player** only. Press `F11` / `Insert` for HUD, `F9` to cycle `DebugView`:
    `0=Normal` · `1=Mask` · `2=Disocclusion` · `3=Motion` · `4=QuarterRaw` · `5=SpatialBaseline` · `6=RawStage1Hdr` · `7=SampleDiff`
 
-> **Single-Player Only:** Remove `dinput8.dll` and `rdr2-cbr.asi` before launching Red Dead Online.
+> **Single-Player Only:** Remove `dinput8.dll` and `rdr2-cbr.asi` before launching online modes.
 
 ---
 
@@ -86,7 +86,7 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ```
 
-Outputs: `build/bin/Release/rdr2-cbr.asi`, `cbr.ini`, and `shaders/*.spv` (plus `.dxil` when `dxc` is available).
+Outputs: `build/bin/Release/rdr2-cbr.asi` (generic module name `cbr.asi` planned; adapter builds append the title prefix), `cbr.ini`, and `shaders/*.spv` (plus `.dxil` when `dxc` is available).
 
 ---
 
