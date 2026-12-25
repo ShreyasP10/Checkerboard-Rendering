@@ -11,6 +11,7 @@
   <img src="https://img.shields.io/badge/API-Vulkan%20%7C%20DX12%20(scaffold)-green?style=flat-square" alt="API: Vulkan | DX12">
   <img src="https://img.shields.io/badge/validation-Khronos%200%20errors-brightgreen?style=flat-square" alt="Khronos Validation: 0 errors">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="License: MIT"></a>
+  <a href="https://github.com/ShreyasP10/Checkerboard-Rendering"><img src="https://komarev.com/ghpvc/?username=ShreyasP10&repo=Checkerboard-Rendering&label=Repo%20Views&color=blue&style=flat-square" alt="Repo Views"></a>
 </p>
 
 Native C++20 ASI graphics plugin (`rdr2-cbr.asi`) built with **MinHook**, mixed-precision **FP16/FP32 SPIR-V** compute shaders, and **zero external runtime dependencies** (static CRT, no VC++ Redistributable, zero network calls). Offline single-player Story Mode only — `CheckAntiCheatModules()` refuses execution if online/anti-cheat modules or multiplayer launch flags are detected.
