@@ -40,6 +40,10 @@ imgui.ini
 SYSTEM_AND_GAME_STATS.md
 
 # Python (demo scripts, tests, tooling)
+# CI-required .py files stay tracked (audit_verify, check_shader_mapping);
+# local demo/output tooling below is ignored but kept on disk.
+scripts/video_cbr_4screen_demo.py
+scripts/checkerboard_pixel_demo.py
 __pycache__/
 *.py[cod]
 *$py.class
@@ -63,4 +67,9 @@ temp/
 tmp/
 CODEBASE_CORE.md
 *.mp4
+*.webm
+*.mov
+*.mkv
+docs/assets/cbr_video_demo*
+docs/assets/checkerboard_pixel_demo*
 vendor/minhook/build/
