@@ -777,7 +777,7 @@ void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int 
                             { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
                         void* liveDev = nullptr;
                         typedef HRESULT (__stdcall *PFN_GetDevice)(void*, const GUID&, void**);
-                        if (SUCCEEDED(CallVmt<PFN_GetDevice>(commandQueue, D3D12Vmt::CommandQueue::GetDevice, &kIID_ID3D12Device, &liveDev)) && liveDev) {
+                        if (SUCCEEDED(CallVmt<PFN_GetDevice>(commandQueue, D3D12Vmt::CommandQueue::GetDevice, kIID_ID3D12Device, &liveDev)) && liveDev) {
                             void* prevDev = g_liveD3D12Device.load(std::memory_order_acquire);
                             if (prevDev != liveDev || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
                                 if (prevDev != liveDev) {
@@ -1210,7 +1210,7 @@ bool HookManager::InstallDX12Hooks() {
             if (deviceVmt[D3D12Vmt::Device::CreateCommittedResource] &&
                 SUCCEEDED(CallVmt<PFN_CreateCommitted>(d3d12Device, D3D12Vmt::Device::CreateCommittedResource,
                                                        &heapProps, 0u, &resDesc, 0x40u /* NON_PIXEL_SR */, nullptr,
-                                                       &kIID_ID3D12ResourceDummy, &dummyResource)) && dummyResource) {
+                                                       kIID_ID3D12ResourceDummy, &dummyResource)) && dummyResource) {
                 void** resourceVmt = *reinterpret_cast<void***>(dummyResource);
                 if (resourceVmt && resourceVmt[2]) {
                     installVmtHook(resourceVmt[2], reinterpret_cast<LPVOID>(&Hooked_IUnknownRelease), reinterpret_cast<LPVOID*>(&g_Original_IUnknownRelease), "IUnknown::Release[2] (DX12 resource lifetime)");
