@@ -643,7 +643,7 @@ void TestTemporalDispatch(Fixture& fx) {
             reactiveFloats[static_cast<size_t>(y) * renderW + x] = 1.0f; // left half reactive
         }
     }
-    fx.UploadPixels(depth.Get(), DXGI_FORMAT_R32_TYPELESS, renderW, renderH, depthFloats.data(), 4);
+    fx.UploadPixels(depth.Get(), DXGI_FORMAT_R32_FLOAT, renderW, renderH, depthFloats.data(), 4);
     fx.UploadPixels(velocity.Get(), DXGI_FORMAT_R16G16_FLOAT, renderW, renderH, velHalves.data(), 4);
     fx.UploadPixels(reactive.Get(), DXGI_FORMAT_R32_FLOAT, renderW, renderH, reactiveFloats.data(), 4);
     fx.ExecuteAndWait();
