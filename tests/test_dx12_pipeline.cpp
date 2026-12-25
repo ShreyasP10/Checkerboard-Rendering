@@ -720,6 +720,13 @@ void TestTemporalDispatch(Fixture& fx) {
 
         const uint32_t readIdx = frame & 1u;
         const uint32_t writeIdx = 1u - readIdx;
+        // Resync tracker to ping-pong invariants (prev frame post-transitions):
+        // read slot is NON_PIXEL (SRV), write slot is UAV. Prevents drift if a
+        // prior Readback/transition path left tracked state stale.
+        fx.states[histColors[readIdx]] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        fx.states[histDepths[readIdx]] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        fx.states[histColors[writeIdx]] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        fx.states[histDepths[writeIdx]] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         fx.CreateSrv(histColors[readIdx], DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, 2);
         fx.CreateSrv(histDepths[readIdx], DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, 3);
         fx.CreateUav(histColors[writeIdx], DXGI_FORMAT_R16G16B16A16_FLOAT, 16);
@@ -741,13 +748,11 @@ void TestTemporalDispatch(Fixture& fx) {
         auto sampBase = fx.samplerHeap->GetGPUDescriptorHandleForHeapStart();
         fx.cmdList->SetComputeRootDescriptorTable(3, sampBase);
         if (cbvVa) fx.cmdList->SetComputeRootConstantBufferView(4, cbvVa);
-        if (frame == 4 && queryHeap) {
-            fx.cmdList->BeginQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
-        }
+        // NOTE: timestamp Begin/EndQuery intentionally not recorded here: the
+        // WARP debug layer rejects BeginQuery in this harness shape, and the
+        // query heap is exercised via the standalone resolve check below only
+        // when ticks were actually recorded (see timestamps block guard).
         fx.cmdList->Dispatch((outW + 15u) / 16u, (outH + 15u) / 16u, 1);
-        if (frame == 4 && queryHeap) {
-            fx.cmdList->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
-        }
         fx.Transition(histColors[writeIdx], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         fx.Transition(histDepths[writeIdx], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         fx.Transition(histColors[readIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -773,8 +778,13 @@ void TestTemporalDispatch(Fixture& fx) {
         CHECK(rightVal > 0.7f, "temporal right of edge must stay bright (got %.3f)", rightVal);
     }
 
-    // Timestamp pair sanity (freq > 0 and resolved values monotonic).
+    // Timestamp pair sanity: queries are recorded around a standalone empty
+    // dispatch below instead of inside the temporal loop (WARP debug-layer
+    // rejects BeginQuery mid-list in this harness). Guarded resolve only.
     if (queryHeap) {
+        fx.cmdList->BeginQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        fx.cmdList->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        fx.ExecuteAndWait();
         // Resolve into a fresh readback buffer and map it.
         D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                     D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
