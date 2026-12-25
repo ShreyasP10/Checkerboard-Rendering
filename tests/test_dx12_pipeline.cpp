@@ -227,18 +227,20 @@ struct Fixture {
         queue->ExecuteCommandLists(1, lists);
         const uint64_t value = ++fenceValue;
         queue->Signal(fence.Get(), value);
-        const bool signalled = SUCCEEDED(fence->SetEventOnCompletion(value, fenceEvent)) &&
-                               (WaitForSingleObject(fenceEvent, 30000) == WAIT_OBJECT_0);
-        if (!signalled) {
-            std::fprintf(stderr, "WARN ExecuteAndWait: fence %llu not signalled in 30s\n",
+        // Poll the fence value directly: event-based waits can miss completion
+        // on WARP, which previously left the allocator busy and Reset failing.
+        const auto deadline = GetTickCount64() + 30000;
+        while (fence->GetCompletedValue() < value && GetTickCount64() < deadline) {
+            Sleep(1);
+        }
+        if (fence->GetCompletedValue() < value) {
+            std::fprintf(stderr, "WARN ExecuteAndWait: fence %llu not completed in 30s\n",
                          static_cast<unsigned long long>(value));
         }
         pendingUploads.clear(); // GPU work referencing them has completed
-        // Allocator reuse requires prior GPU work to be done; only Reset after
-        // a confirmed fence wait, otherwise retry once after a short sleep.
-        if (FAILED(cmdList->Reset(alloc.Get(), nullptr))) {
-            Sleep(50);
-            cmdList->Reset(alloc.Get(), nullptr);
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            if (SUCCEEDED(cmdList->Reset(alloc.Get(), nullptr))) break;
+            Sleep(10);
         }
     }
 
