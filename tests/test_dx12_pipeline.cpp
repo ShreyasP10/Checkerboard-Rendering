@@ -588,7 +588,7 @@ void TestTemporalDispatch(Fixture& fx) {
 
     auto color = fx.CreateTex(renderW, renderH, DXGI_FORMAT_R16G16B16A16_FLOAT, 1,
                               D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    auto depth = fx.CreateTex(renderW, renderH, DXGI_FORMAT_R32_TYPELESS, 1,
+    auto depth = fx.CreateTex(renderW, renderH, DXGI_FORMAT_R32_FLOAT, 1,
                               D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     auto velocity = fx.CreateTex(renderW, renderH, DXGI_FORMAT_R16G16_FLOAT, 1,
                                  D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
