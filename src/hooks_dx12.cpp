@@ -1189,7 +1189,7 @@ bool HookManager::InstallDX12Hooks() {
 
             // IUnknown::Release observation (slot 2) via a 1x1 dummy resource:
             // cleans tracker/metadata/capture entries when a resource dies.
-            typedef HRESULT (__stdcall *PFN_CreateCommitted)(void*, const void*, unsigned int, const MinimalDx12ResourceDesc*, unsigned int, const void*, REFIID, void**);
+            typedef HRESULT (__stdcall *PFN_CreateCommitted)(void*, const void*, unsigned int, const MinimalDx12ResourceDesc*, unsigned int, const void*, const GUID&, void**);
             struct MinimalHeapProps { uint32_t Type; uint32_t CPUPageProperty; uint32_t MemoryPoolPreference; uint32_t CreationNodeMask; uint32_t VisibleNodeMask; };
             MinimalHeapProps heapProps{};
             heapProps.Type = 1; // DEFAULT
