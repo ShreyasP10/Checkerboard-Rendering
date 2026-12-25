@@ -17,8 +17,8 @@
 Game-agnostic C++20 CBR pipeline (`cbr.asi`; reference build `rdr2-cbr.asi`) built with **MinHook**, mixed-precision **FP16/FP32 SPIR-V** compute shaders, and **zero external runtime dependencies** (static CRT, no VC++ Redistributable, zero network calls). The core pipeline is title-independent; per-game engine adapters (capture/qualification) plug in underneath. Current adapter: RDR2/RAGE (Vulkan). Offline single-player only — `CheckAntiCheatModules()` refuses execution if online/anti-cheat modules or multiplayer launch flags are detected.
 
 <p align="center">
-  <a href="docs/assets/cbr_pipeline_showcase.png">
-    <img src="docs/assets/cbr_pipeline_showcase.png" alt="CBR Pipeline Architecture Showcase" width="100%">
+  <a href="docs/assets/CBR.gif">
+    <img src="docs/assets/CBR.gif" alt="CBR Pipeline Architecture Showcase Video" width="100%">
   </a>
 </p>
 
