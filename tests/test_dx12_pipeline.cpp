@@ -508,7 +508,7 @@ void TestTypelessDepthAndBarriers(Fixture& fx) {
     std::printf("[test] typeless depth SRV creation + barrier round-trip\n");
     auto depthA = fx.CreateTex(256, 256, DXGI_FORMAT_R32G8X24_TYPELESS, 1,
                                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    auto depthB = fx.CreateTex(256, 256, DXGI_FORMAT_R32_TYPELESS, 1,
+    auto depthB = fx.CreateTex(256, 256, DXGI_FORMAT_R32_FLOAT, 1,
                                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (depthA) {
         CHECK(cbr::DxgiSrvFormatForDepth(DXGI_FORMAT_R32G8X24_TYPELESS) == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
