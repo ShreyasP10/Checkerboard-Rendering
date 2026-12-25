@@ -776,7 +776,7 @@ void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int 
                         static const GUID kIID_ID3D12Device =
                             { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
                         void* liveDev = nullptr;
-                        typedef HRESULT (__stdcall *PFN_GetDevice)(void*, const GUID*, void**);
+                        typedef HRESULT (__stdcall *PFN_GetDevice)(void*, const GUID&, void**);
                         if (SUCCEEDED(CallVmt<PFN_GetDevice>(commandQueue, D3D12Vmt::CommandQueue::GetDevice, &kIID_ID3D12Device, &liveDev)) && liveDev) {
                             void* prevDev = g_liveD3D12Device.load(std::memory_order_acquire);
                             if (prevDev != liveDev || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
@@ -1077,15 +1077,15 @@ bool HookManager::InstallDX12Hooks() {
     }
 
     // VMT index 8 on ID3D12Device: CreateCommandQueue
-    typedef HRESULT (__stdcall *PFN_CreateCommandQueue)(void*, const MinimalD3D12CommandQueueDesc*, REFIID, void**);
+    typedef HRESULT (__stdcall *PFN_CreateCommandQueue)(void*, const MinimalD3D12CommandQueueDesc*, const GUID&, void**);
     MinimalD3D12CommandQueueDesc queueDesc{};
     queueDesc.Type = 0; // D3D12_COMMAND_LIST_TYPE_DIRECT
     void* cmdQueue = nullptr;
     hr = CallVmt<PFN_CreateCommandQueue>(d3d12Device, D3D12Vmt::Device::CreateCommandQueue, &queueDesc, kIID_ID3D12CommandQueue, &cmdQueue);
 
     // Create temporary allocator & graphics command list for VMT hooking (Item H-02)
-    typedef HRESULT (__stdcall *PFN_CreateCommandAllocator)(void*, unsigned int, REFIID, void**);
-    typedef HRESULT (__stdcall *PFN_CreateCommandList)(void*, unsigned int, unsigned int, void*, void*, REFIID, void**);
+    typedef HRESULT (__stdcall *PFN_CreateCommandAllocator)(void*, unsigned int, const GUID&, void**);
+    typedef HRESULT (__stdcall *PFN_CreateCommandList)(void*, unsigned int, unsigned int, void*, void*, const GUID&, void**);
     void* cmdAllocator = nullptr;
     void* cmdList = nullptr;
     if (SUCCEEDED(CallVmt<PFN_CreateCommandAllocator>(d3d12Device, D3D12Vmt::Device::CreateCommandAllocator, 0u, kIID_ID3D12CommandAllocator, &cmdAllocator)) && cmdAllocator) {
