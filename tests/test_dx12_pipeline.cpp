@@ -108,6 +108,7 @@ struct Fixture {
     uint32_t srvIncrement = 0;
     uint32_t samplerIncrement = 0;
     std::unordered_map<void*, D3D12_RESOURCE_STATES> states;
+    std::vector<ComPtr<ID3D12Resource>> pendingUploads; // alive until ExecuteAndWait
 
     bool Init() {
         // Debug layer BEFORE device creation.
@@ -224,6 +225,7 @@ struct Fixture {
         if (SUCCEEDED(fence->SetEventOnCompletion(value, fenceEvent))) {
             WaitForSingleObject(fenceEvent, 30000);
         }
+        pendingUploads.clear(); // GPU work referencing them has completed
         cmdList->Reset(alloc.Get(), nullptr);
     }
 
@@ -272,6 +274,10 @@ struct Fixture {
             CHECK(false, "upload buffer allocation failed");
             return;
         }
+        // Keep the upload alive until the recorded copy has executed; destroying
+        // it while the command list still references it trips validation
+        // ("resource deleted prior to closing/executing") and removes the device.
+        pendingUploads.push_back(upload);
         void* mapped = nullptr;
         if (SUCCEEDED(upload->Map(0, nullptr, &mapped)) && mapped) {
             const auto* src = static_cast<const uint8_t*>(srcPixels);
@@ -313,7 +319,7 @@ struct Fixture {
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         ComPtr<ID3D12Resource> readback;
         std::vector<uint8_t> out;
-        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
                                                    nullptr, IID_PPV_ARGS(&readback)))) {
             CHECK(false, "readback allocation failed");
             return out;
@@ -753,7 +759,7 @@ void TestTemporalDispatch(Fixture& fx) {
         desc.SampleDesc.Count = 1;
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         ComPtr<ID3D12Resource> tsBuffer;
-        if (SUCCEEDED(fx.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+        if (SUCCEEDED(fx.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
                                                          nullptr, IID_PPV_ARGS(&tsBuffer)))) {
             fx.cmdList->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, tsBuffer.Get(), 0);
             fx.ExecuteAndWait();
