@@ -217,7 +217,12 @@ struct Fixture {
     }
 
     void ExecuteAndWait() {
-        if (FAILED(cmdList->Close())) return;
+        if (FAILED(cmdList->Close())) {
+            // Never leave the list closed: subsequent recording would fail with
+            // "cannot be called on a closed command list" and outputs stay zero.
+            cmdList->Reset(alloc.Get(), nullptr);
+            return;
+        }
         ID3D12CommandList* lists[] = { cmdList.Get() };
         queue->ExecuteCommandLists(1, lists);
         const uint64_t value = ++fenceValue;
