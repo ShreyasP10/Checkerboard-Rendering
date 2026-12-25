@@ -5,13 +5,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ShreyasP10/Checkerboard-Rendering/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/ShreyasP10/Checkerboard-Rendering/build.yml?branch=main&style=flat-square&label=ci" alt="CI status"></a>
-  <a href="https://github.com/ShreyasP10/Checkerboard-Rendering/releases"><img src="https://img.shields.io/github/v/release/ShreyasP10/Checkerboard-Rendering?style=flat-square&color=blue&label=release" alt="Latest Release"></a>
+  <a href="https://github.com/mahajanatharva1042/Checkerboard-Rendering/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/mahajanatharva1042/Checkerboard-Rendering/build.yml?branch=main&style=flat-square&label=ci" alt="CI status"></a>
+  <a href="https://github.com/mahajanatharva1042/Checkerboard-Rendering/releases"><img src="https://img.shields.io/github/v/release/mahajanatharva1042/Checkerboard-Rendering?style=flat-square&color=blue&label=release" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square" alt="Platform: Windows x64">
   <img src="https://img.shields.io/badge/API-Vulkan%20%7C%20DX12-green?style=flat-square" alt="API: Vulkan | DX12">
   <img src="https://img.shields.io/badge/validation-Khronos%200%20errors-brightgreen?style=flat-square" alt="Khronos Validation: 0 errors">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="License: MIT"></a>
-  <a href="https://github.com/ShreyasP10/Checkerboard-Rendering"><img src="https://komarev.com/ghpvc/?username=ShreyasP10&repo=Checkerboard-Rendering&label=Repo%20Views&color=blue&style=flat-square" alt="Repo Views"></a>
+  <a href="https://github.com/mahajanatharva1042/Checkerboard-Rendering"><img src="https://komarev.com/ghpvc/?username=mahajanatharva1042&repo=Checkerboard-Rendering&label=Repo%20Views&color=blue&style=flat-square" alt="Repo Views"></a>
 </p>
 
 Game-agnostic C++20 CBR pipeline (`cbr.asi`; reference build `rdr2-cbr.asi`) built with **MinHook**, mixed-precision **FP16/FP32 SPIR-V** compute shaders, and **zero external runtime dependencies** (static CRT, no VC++ Redistributable, zero network calls). The core pipeline is title-independent; per-game engine adapters (capture/qualification) plug in underneath. Current adapter: RDR2/RAGE (Vulkan). Offline single-player only — `CheckAntiCheatModules()` refuses execution if online/anti-cheat modules or multiplayer launch flags are detected.
@@ -61,7 +61,7 @@ Live offline captures on an **AMD Radeon Vega 7** (`15.4 GB` dual-channel DDR4-3
 
 ## Quick Start (Reference Adapter: RDR2)
 
-1. Download **`rdr2-cbr-release.zip`** from [Releases](https://github.com/ShreyasP10/Checkerboard-Rendering/releases) (verify with `SHA256SUMS.txt`).
+1. Download **`rdr2-cbr-release.zip`** from [Releases](https://github.com/mahajanatharva1042/Checkerboard-Rendering/releases) (verify with `SHA256SUMS.txt`).
 2. Install `dinput8.dll` from the official [Script Hook RDR2](https://www.dev-c.com/rdr2/scripthookrdr2/) release next to `RDR2.exe` (RDR2 adapter only; future titles use their own loader).
 3. Extract `rdr2-cbr.asi`, `cbr.ini`, and the full `shaders/` folder next to `RDR2.exe`.
 4. Confirm Vulkan API, `Async Compute = Off`, `TAA = Off`, and configure `cbr.ini`:
@@ -71,8 +71,6 @@ Live offline captures on an **AMD Radeon Vega 7** (`15.4 GB` dual-channel DDR4-3
 5. Launch **offline single-player** only. Press `F11` / `Insert` for HUD, `F9` to cycle `DebugView`:
    `0=Normal` · `1=Mask` · `2=Disocclusion` · `3=Motion` · `4=QuarterRaw` · `5=SpatialBaseline` · `6=RawStage1Hdr` · `7=SampleDiff`
 
-> **Single-Player Only:** Remove `dinput8.dll` and `rdr2-cbr.asi` before launching online modes.
-
 ---
 
 ## Build from Source
@@ -80,7 +78,7 @@ Live offline captures on an **AMD Radeon Vega 7** (`15.4 GB` dual-channel DDR4-3
 **Requirements:** Visual Studio 2022 (C++20), CMake ≥ 3.20, optional Vulkan SDK (`glslangValidator` + `dxc` for shader compilation).
 
 ```powershell
-git clone https://github.com/ShreyasP10/Checkerboard-Rendering.git
+git clone https://github.com/mahajanatharva1042/Checkerboard-Rendering.git
 cd Checkerboard-Rendering
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
