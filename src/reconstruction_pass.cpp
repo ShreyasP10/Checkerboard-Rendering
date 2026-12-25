@@ -1162,7 +1162,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
         }
         dstPaths.push_back(std::string("shaders/") + filename);
         dstPaths.push_back(std::string("shaders/spv/") + filename);
-        dstPaths.push_back(std::string("package/rdr2-cbr/shaders/") + filename);
+        dstPaths.push_back(std::string("package/cbr/shaders/") + filename);
     };
 
     auto tryBuildPipeline = [&](const std::vector<std::filesystem::path>& candidates,
@@ -5507,7 +5507,7 @@ void ReconstructionPass::ComputeHudPanelRect(uint32_t targetWidth, uint32_t targ
     if (targetWidth <= 128u || targetHeight <= 64u) {
         outY = 0u;
     } else {
-        // Place below RDR2's top-right clock/bounty icon at 720p/1080p/1440p/4K
+        // Place below the host top-right clock/bounty icon at 720p/1080p/1440p/4K
         const uint32_t topOffset = (std::max)(100u, targetHeight / 10u);
         outY = (topOffset + panelH <= targetHeight) ? topOffset : (targetHeight - panelH);
     }
@@ -6118,8 +6118,8 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     emitBarriers(postSteps, postCount);
 
     if (doCopy) {
-        MinimalD3D12TextureCopyLocation dstLoc{ copyDstResource, 1u, 0u };
-        MinimalD3D12TextureCopyLocation srcLoc{ histWriteColor, 1u, 0u };
+        MinimalD3D12TextureCopyLocation dstLoc{}; dstLoc.pResource = copyDstResource; dstLoc.Type = 1u; dstLoc.SubresourceIndex = 0u;
+        MinimalD3D12TextureCopyLocation srcLoc{}; srcLoc.pResource = histWriteColor; srcLoc.Type = 1u; srcLoc.SubresourceIndex = 0u;
         MinimalD3D12Box box{ 0u, 0u, 0u, outputWidth, outputHeight, 1u };
         pfnCopyTexture(d3d12CommandList, &dstLoc, 0, 0, 0, &srcLoc, &box);
         BarrierStep restoreSteps[2]{};

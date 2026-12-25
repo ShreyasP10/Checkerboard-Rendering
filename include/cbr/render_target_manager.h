@@ -281,7 +281,7 @@ private:
     std::atomic<uint32_t>     m_historyPingPong{ 0 };
     std::atomic<bool>         m_forceHistoryReset{ false };
     std::atomic<size_t>       m_totalAllocatedVramBytes{ 0 };
-    std::atomic<uint32_t>     m_preferredVulkanDepthFormat{ 130u }; // Default 130 = D32_SFLOAT_S8_UINT (RDR2); 126 = D32_SFLOAT (F-01)
+    std::atomic<uint32_t>     m_preferredVulkanDepthFormat{ 130u }; // Default 130 = D32_SFLOAT_S8_UINT (reference adapter); 126 = D32_SFLOAT (F-01)
     std::atomic<RawVkDeviceProcFn> m_rawVkDeviceProcFn{ nullptr };
     std::atomic<bool>         m_initialized{ false };
 };

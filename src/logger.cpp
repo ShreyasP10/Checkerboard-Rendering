@@ -44,7 +44,7 @@ void Logger::Initialize(const std::filesystem::path& logFilePath) {
 
     if (m_initialized) {
         m_logFile << "=================================================================\n";
-        m_logFile << " RDR2 Checkerboard Rendering Mod (CBR) Log Initialized           \n";
+        m_logFile << " Checkerboard Rendering (CBR) Log Initialized           \n";
         m_logFile << " Maintainer: Shreyas Pawar                                       \n";
         m_logFile << " Target: NVIDIA GeForce GTX 1070 Ti & Vulkan / DX12              \n";
         m_logFile << "=================================================================\n";

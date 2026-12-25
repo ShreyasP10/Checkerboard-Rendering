@@ -776,8 +776,8 @@ void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int 
                         static const GUID kIID_ID3D12Device =
                             { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
                         void* liveDev = nullptr;
-                        typedef HRESULT (__stdcall *PFN_GetDevice)(void*, const GUID*, void**);
-                        if (SUCCEEDED(CallVmt<PFN_GetDevice>(commandQueue, D3D12Vmt::CommandQueue::GetDevice, &kIID_ID3D12Device, &liveDev)) && liveDev) {
+                        typedef HRESULT (__stdcall *PFN_GetDevice)(void*, const GUID&, void**);
+                        if (SUCCEEDED(CallVmt<PFN_GetDevice>(commandQueue, D3D12Vmt::CommandQueue::GetDevice, kIID_ID3D12Device, &liveDev)) && liveDev) {
                             void* prevDev = g_liveD3D12Device.load(std::memory_order_acquire);
                             if (prevDev != liveDev || !RenderTargetManager::Get().AreDX12ResourcesCreated()) {
                                 if (prevDev != liveDev) {
@@ -1077,15 +1077,15 @@ bool HookManager::InstallDX12Hooks() {
     }
 
     // VMT index 8 on ID3D12Device: CreateCommandQueue
-    typedef HRESULT (__stdcall *PFN_CreateCommandQueue)(void*, const MinimalD3D12CommandQueueDesc*, REFIID, void**);
+    typedef HRESULT (__stdcall *PFN_CreateCommandQueue)(void*, const MinimalD3D12CommandQueueDesc*, const GUID&, void**);
     MinimalD3D12CommandQueueDesc queueDesc{};
     queueDesc.Type = 0; // D3D12_COMMAND_LIST_TYPE_DIRECT
     void* cmdQueue = nullptr;
     hr = CallVmt<PFN_CreateCommandQueue>(d3d12Device, D3D12Vmt::Device::CreateCommandQueue, &queueDesc, kIID_ID3D12CommandQueue, &cmdQueue);
 
     // Create temporary allocator & graphics command list for VMT hooking (Item H-02)
-    typedef HRESULT (__stdcall *PFN_CreateCommandAllocator)(void*, unsigned int, REFIID, void**);
-    typedef HRESULT (__stdcall *PFN_CreateCommandList)(void*, unsigned int, unsigned int, void*, void*, REFIID, void**);
+    typedef HRESULT (__stdcall *PFN_CreateCommandAllocator)(void*, unsigned int, const GUID&, void**);
+    typedef HRESULT (__stdcall *PFN_CreateCommandList)(void*, unsigned int, unsigned int, void*, void*, const GUID&, void**);
     void* cmdAllocator = nullptr;
     void* cmdList = nullptr;
     if (SUCCEEDED(CallVmt<PFN_CreateCommandAllocator>(d3d12Device, D3D12Vmt::Device::CreateCommandAllocator, 0u, kIID_ID3D12CommandAllocator, &cmdAllocator)) && cmdAllocator) {
@@ -1189,7 +1189,7 @@ bool HookManager::InstallDX12Hooks() {
 
             // IUnknown::Release observation (slot 2) via a 1x1 dummy resource:
             // cleans tracker/metadata/capture entries when a resource dies.
-            typedef HRESULT (__stdcall *PFN_CreateCommitted)(void*, const void*, unsigned int, const MinimalDx12ResourceDesc*, unsigned int, const void*, REFIID, void**);
+            typedef HRESULT (__stdcall *PFN_CreateCommitted)(void*, const void*, unsigned int, const MinimalDx12ResourceDesc*, unsigned int, const void*, const GUID&, void**);
             struct MinimalHeapProps { uint32_t Type; uint32_t CPUPageProperty; uint32_t MemoryPoolPreference; uint32_t CreationNodeMask; uint32_t VisibleNodeMask; };
             MinimalHeapProps heapProps{};
             heapProps.Type = 1; // DEFAULT
@@ -1210,7 +1210,7 @@ bool HookManager::InstallDX12Hooks() {
             if (deviceVmt[D3D12Vmt::Device::CreateCommittedResource] &&
                 SUCCEEDED(CallVmt<PFN_CreateCommitted>(d3d12Device, D3D12Vmt::Device::CreateCommittedResource,
                                                        &heapProps, 0u, &resDesc, 0x40u /* NON_PIXEL_SR */, nullptr,
-                                                       &kIID_ID3D12ResourceDummy, &dummyResource)) && dummyResource) {
+                                                       kIID_ID3D12ResourceDummy, &dummyResource)) && dummyResource) {
                 void** resourceVmt = *reinterpret_cast<void***>(dummyResource);
                 if (resourceVmt && resourceVmt[2]) {
                     installVmtHook(resourceVmt[2], reinterpret_cast<LPVOID>(&Hooked_IUnknownRelease), reinterpret_cast<LPVOID*>(&g_Original_IUnknownRelease), "IUnknown::Release[2] (DX12 resource lifetime)");

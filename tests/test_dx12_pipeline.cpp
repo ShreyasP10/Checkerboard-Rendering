@@ -242,7 +242,7 @@ struct Fixture {
         desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         desc.Flags = flags;
         ComPtr<ID3D12Resource> res;
-        const HRESULT hr = device->CreateCommittedResource(&heap, 0, &desc, initial, nullptr, IID_PPV_ARGS(&res));
+        const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initial, nullptr, IID_PPV_ARGS(&res));
         if (FAILED(hr) || !res) {
             CHECK(false, "CreateCommittedResource %ux%u fmt %u samples %u failed 0x%08lX", w, h, fmt, samples, static_cast<unsigned long>(hr));
             return res;
@@ -264,10 +264,10 @@ struct Fixture {
         desc.Height = 1;
         desc.DepthOrArraySize = 1;
         desc.MipLevels = 1;
-        desc.SampleCount = 1;
+        desc.SampleDesc.Count = 1;
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         ComPtr<ID3D12Resource> upload;
-        if (FAILED(device->CreateCommittedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                                                    nullptr, IID_PPV_ARGS(&upload)))) {
             CHECK(false, "upload buffer allocation failed");
             return;
@@ -309,11 +309,11 @@ struct Fixture {
         desc.Height = 1;
         desc.DepthOrArraySize = 1;
         desc.MipLevels = 1;
-        desc.SampleCount = 1;
+        desc.SampleDesc.Count = 1;
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         ComPtr<ID3D12Resource> readback;
         std::vector<uint8_t> out;
-        if (FAILED(device->CreateCommittedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                                                    nullptr, IID_PPV_ARGS(&readback)))) {
             CHECK(false, "readback allocation failed");
             return out;
@@ -329,7 +329,7 @@ struct Fixture {
         dstLoc.PlacedFootprint.Footprint.Depth = 1;
         dstLoc.PlacedFootprint.Footprint.RowPitch = rowPitch;
         D3D12_TEXTURE_COPY_LOCATION srcLoc{ src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, 0 };
-        cmdList->CopyTextureRegion(&dstLoc, 0, 0, &srcLoc, nullptr);
+        cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
         Transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         ExecuteAndWait();
         void* mapped = nullptr;
@@ -430,10 +430,10 @@ struct Fixture {
         desc.Height = 1;
         desc.DepthOrArraySize = 1;
         desc.MipLevels = 1;
-        desc.SampleCount = 1;
+        desc.SampleDesc.Count = 1;
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         ComPtr<ID3D12Resource> res;
-        if (FAILED(device->CreateCommittedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                                                    nullptr, IID_PPV_ARGS(&res)))) {
             CHECK(false, "camera CBV allocation failed");
             return res;
@@ -750,10 +750,10 @@ void TestTemporalDispatch(Fixture& fx) {
         desc.Height = 1;
         desc.DepthOrArraySize = 1;
         desc.MipLevels = 1;
-        desc.SampleCount = 1;
+        desc.SampleDesc.Count = 1;
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         ComPtr<ID3D12Resource> tsBuffer;
-        if (SUCCEEDED(fx.device->CreateCommittedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+        if (SUCCEEDED(fx.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
                                                          nullptr, IID_PPV_ARGS(&tsBuffer)))) {
             fx.cmdList->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, tsBuffer.Get(), 0);
             fx.ExecuteAndWait();
@@ -978,8 +978,12 @@ void TestSwapchainResize(Fixture& fx) {
     if (swapChain3) {
         DXGI_COLOR_SPACE_TYPE colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
         D3D12_RESOURCE_FLAGS creationFlags = D3D12_RESOURCE_FLAG_NONE;
+        (void)colorSpace;
+        (void)creationFlags;
+        const HRESULT hrSetCs = swapChain3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        CHECK(SUCCEEDED(hrSetCs), "SetColorSpace1 failed 0x%08lX", static_cast<unsigned long>(hrSetCs));
         const HRESULT hrResize1 = swapChain3->ResizeBuffers1(0, 512, 288, DXGI_FORMAT_R8G8B8A8_UNORM, 0,
-                                                             &colorSpace, &creationFlags);
+                                                             nullptr, nullptr);
         CHECK(SUCCEEDED(hrResize1), "ResizeBuffers1 failed 0x%08lX", static_cast<unsigned long>(hrResize1));
     } else {
         std::printf("  NOTE: IDXGISwapChain3 unavailable; ResizeBuffers1 sub-check skipped\n");

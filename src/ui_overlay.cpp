@@ -297,7 +297,7 @@ std::string UIOverlay::FormatTelemetry(const OverlayMetrics& m) const {
     const char* modeName = (m.debugView < 8u) ? kModeNames[m.debugView] : "Unknown";
     char buf[640];
     std::snprintf(buf, sizeof(buf),
-                  "=== RDR2 CBR Telemetry Overlay ===\n"
+                  "=== CBR Telemetry Overlay ===\n"
                   "Status:          %s\n"
                   "Frame:           %u (Jitter Phase: %u)\n"
                   "Recon Duration:  %.3f ms (Stage1: %.3f ms, Stage2: %.3f ms)\n"

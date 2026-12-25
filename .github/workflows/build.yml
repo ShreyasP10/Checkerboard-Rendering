@@ -141,45 +141,45 @@ jobs:
         shell: pwsh
         run: |
           $releaseDir = "build/bin/Release"
-          New-Item -ItemType Directory -Force -Path "package/rdr2-cbr"
-          Copy-Item "$releaseDir/rdr2-cbr.asi" -Destination "package/rdr2-cbr/"
-          Copy-Item "cbr.ini" -Destination "package/rdr2-cbr/"
-          Copy-Item -Recurse "shaders" -Destination "package/rdr2-cbr/"
+          New-Item -ItemType Directory -Force -Path "package/cbr"
+          Copy-Item "$releaseDir/cbr.asi" -Destination "package/cbr/"
+          Copy-Item "cbr.ini" -Destination "package/cbr/"
+          Copy-Item -Recurse "shaders" -Destination "package/cbr/"
           $installText = @(
             "================================================================================",
-            "RDR2 Checkerboard Rendering Mod (CBR)",
+            "Checkerboard Rendering (CBR)",
             "Maintainer: Shreyas Pawar",
             "================================================================================",
             "",
             "INSTALLATION:",
             "1. Ensure you have an ASI Loader installed:",
             "   Place 'dinput8.dll' (from ScriptHookRDR2 or an ASI Loader) into your",
-            "   main Red Dead Redemption 2 folder (where RDR2.exe is located).",
-            "2. Copy 'rdr2-cbr.asi', 'cbr.ini', and the 'shaders/' folder into the main RDR2 folder:",
-            "   Red Dead Redemption 2/",
-            "   ├── RDR2.exe",
+            "   main game folder (where the game executable is located).",
+            "2. Copy 'cbr.asi', 'cbr.ini', and the 'shaders/' folder into the main game folder:",
+                       "   <Game Folder>/",
+            "   ├── <Game>.exe",
             "   ├── dinput8.dll",
-            "   ├── rdr2-cbr.asi",
+                       "   ├── cbr.asi",
             "   ├── cbr.ini",
             "   └── shaders/",
             "3. (Optional) Adjust display resolution in cbr.ini (default 3840x2160 for 4K).",
-            "4. Launch Red Dead Redemption 2 in Story Mode (Single Player).",
+            "4. Launch the game in offline single-player mode.",
             "   Check 'cbr.log' in the game folder to verify mod initialization.",
             "   In-game hotkeys: F11 / Insert toggles Telemetry OSD, F9 cycles DebugView (0..7).",
             "",
-            "NOTE: Do NOT launch Red Dead Online with modified game files or ASI loaders.",
+            "NOTE: Do NOT launch online modes with modified game files or ASI loaders.",
             "================================================================================"
           )
-          $installText | Out-File -Encoding utf8 "package/rdr2-cbr/README_INSTALL.txt"
-          Compress-Archive -Path "package/rdr2-cbr/*" -DestinationPath "$releaseDir/rdr2-cbr-release.zip" -Force
-          Get-FileHash "$releaseDir/rdr2-cbr-release.zip", "$releaseDir/rdr2-cbr.asi" -Algorithm SHA256 |
+          $installText | Out-File -Encoding utf8 "package/cbr/README_INSTALL.txt"
+          Compress-Archive -Path "package/cbr/*" -DestinationPath "$releaseDir/cbr-release.zip" -Force
+          Get-FileHash "$releaseDir/cbr-release.zip", "$releaseDir/cbr.asi" -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash)  $($_.Path | Split-Path -Leaf)" } | Tee-Object "$releaseDir/SHA256SUMS.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: rdr2-cbr-release
+          name: cbr-release
           path: |
-            build/bin/Release/rdr2-cbr-release.zip
-            build/bin/Release/rdr2-cbr.asi
+            build/bin/Release/cbr-release.zip
+            build/bin/Release/cbr.asi
             build/bin/Release/cbr.ini
             build/bin/Release/SHA256SUMS.txt
       
@@ -188,8 +188,8 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
-            build/bin/Release/rdr2-cbr-release.zip
-            build/bin/Release/rdr2-cbr.asi
+            build/bin/Release/cbr-release.zip
+            build/bin/Release/cbr.asi
             build/bin/Release/cbr.ini
             build/bin/Release/SHA256SUMS.txt
         env:

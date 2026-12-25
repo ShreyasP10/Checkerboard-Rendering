@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(RDR2_Checkerboard_Rendering VERSION 1.0.0 LANGUAGES C CXX)
+project(Checkerboard_Rendering VERSION 1.0.0 LANGUAGES C CXX)
 
 # Required for MSVC_RUNTIME_LIBRARY target property (static CRT below)
 cmake_policy(SET CMP0091 NEW)
@@ -10,7 +10,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Ensure 64-bit build
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(FATAL_ERROR "RDR2 Checkerboard Rendering Mod requires a 64-bit target.")
+    message(FATAL_ERROR "Checkerboard Rendering (CBR) requires a 64-bit target.")
 endif()
 
 # Output directories
@@ -88,27 +88,27 @@ set(CBR_SHADERS
 set_source_files_properties(${CBR_SHADERS} PROPERTIES HEADER_FILE_ONLY TRUE)
 
 # Define shared library (ASI plugin is a renamed DLL)
-add_library(rdr2-cbr SHARED ${CBR_HEADERS} ${CBR_SOURCES} ${CBR_SHADERS} ${MINHOOK_SOURCES})
+add_library(cbr SHARED ${CBR_HEADERS} ${CBR_SOURCES} ${CBR_SHADERS} ${MINHOOK_SOURCES})
 
 # Configure output extension as .asi for game loaders
-set_target_properties(rdr2-cbr PROPERTIES
+set_target_properties(cbr PROPERTIES
     PREFIX ""
     SUFFIX ".asi"
-    OUTPUT_NAME "rdr2-cbr"
+    OUTPUT_NAME "cbr"
 )
 
 # Windows specific definitions
 # (WIN32_LEAN_AND_MEAN / NOMINMAX are defined, guarded, in the sources that include windows.h)
-target_compile_definitions(rdr2-cbr PRIVATE
+target_compile_definitions(cbr PRIVATE
     CBR_EXPORTS
 )
 
 # Static CRT: the plugin must not depend on a redistributable that the game may not ship
-set_property(TARGET rdr2-cbr PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+set_property(TARGET cbr PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # MSVC optimization and hardening flags
 if(MSVC)
-    target_compile_options(rdr2-cbr PRIVATE
+    target_compile_options(cbr PRIVATE
         /W4
         /MP
         /Oi
@@ -119,7 +119,7 @@ if(MSVC)
     )
     # Note: /CETCOMPAT:NO is explicitly set because MinHook dynamically allocates trampolines
     # in runtime-allocated memory pages which do not contain Intel/AMD CET shadow-stack landing pads.
-    target_link_options(rdr2-cbr PRIVATE
+    target_link_options(cbr PRIVATE
         /guard:cf
         /DYNAMICBASE
         /NXCOMPAT
@@ -134,23 +134,23 @@ if(Vulkan_FOUND)
     message(STATUS "Vulkan SDK headers found.")
     # Prefer the imported target over the deprecated Vulkan_INCLUDE_DIRS variable.
     if(TARGET Vulkan::Headers)
-        target_link_libraries(rdr2-cbr PRIVATE Vulkan::Headers)
+        target_link_libraries(cbr PRIVATE Vulkan::Headers)
     elseif(DEFINED Vulkan_INCLUDE_DIRS)
-        target_include_directories(rdr2-cbr PRIVATE ${Vulkan_INCLUDE_DIRS})
+        target_include_directories(cbr PRIVATE ${Vulkan_INCLUDE_DIRS})
     endif()
 else()
     message(STATUS "Vulkan SDK not found, using dynamic runtime function pointers only.")
 endif()
 # Vulkan support does not need the SDK at build time (functions are resolved at runtime)
-target_compile_definitions(rdr2-cbr PRIVATE CBR_VULKAN_SUPPORT=1)
+target_compile_definitions(cbr PRIVATE CBR_VULKAN_SUPPORT=1)
 
 # DirectX 12 linking on Windows
 if(WIN32)
-    target_link_libraries(rdr2-cbr PRIVATE
+    target_link_libraries(cbr PRIVATE
         d3d12.lib
         dxgi.lib
     )
-    target_compile_definitions(rdr2-cbr PRIVATE CBR_DX12_SUPPORT=1)
+    target_compile_definitions(cbr PRIVATE CBR_DX12_SUPPORT=1)
 endif()
 
 # Optional: compile shaders when the toolchain is available (UNTESTED on Windows; verify locally)
@@ -160,7 +160,7 @@ if(WIN32)
     file(GLOB _cbrDxcSdkHints "C:/Program Files (x86)/Windows Kits/10/bin/*/x64")
 endif()
 find_program(CBR_DXC dxc HINTS ${_cbrDxcSdkHints} $ENV{VULKAN_SDK}/Bin)
-set(CBR_SHADER_OUT_DIR "$<TARGET_FILE_DIR:rdr2-cbr>/shaders")
+set(CBR_SHADER_OUT_DIR "$<TARGET_FILE_DIR:cbr>/shaders")
 set(CBR_COMPILED_SHADERS "")
 
 if(CBR_GLSLANG)
@@ -291,7 +291,7 @@ endif()
 
 if(CBR_COMPILED_SHADERS)
     add_custom_target(cbr_shaders ALL DEPENDS ${CBR_COMPILED_SHADERS})
-    add_dependencies(rdr2-cbr cbr_shaders)
+    add_dependencies(cbr cbr_shaders)
 endif()
 
 # Host-side unit tests (portable code only; no Windows APIs or GPU required)
@@ -372,17 +372,17 @@ if(CBR_BUILD_TESTS)
 endif()
 
 # Copy sample configuration to output directory post-build
-add_custom_command(TARGET rdr2-cbr POST_BUILD
+add_custom_command(TARGET cbr POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_CURRENT_SOURCE_DIR}/cbr.ini"
-    "$<TARGET_FILE_DIR:rdr2-cbr>/cbr.ini"
+    "$<TARGET_FILE_DIR:cbr>/cbr.ini"
     COMMENT "Copying cbr.ini to target build directory"
 )
 
 if(CBR_COMPILED_SHADERS)
-    add_custom_command(TARGET rdr2-cbr POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:rdr2-cbr>/shaders"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CBR_COMPILED_SHADERS} "$<TARGET_FILE_DIR:rdr2-cbr>/shaders/"
+    add_custom_command(TARGET cbr POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:cbr>/shaders"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CBR_COMPILED_SHADERS} "$<TARGET_FILE_DIR:cbr>/shaders/"
         COMMENT "Copying compiled shaders to target build directory"
     )
 endif()
