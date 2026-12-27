@@ -30,6 +30,20 @@
 #include <vector>
 
 #include "cbr/dx12_support.h"
+#include "cbr/config.h"
+#include "cbr/hooks.h"
+#include "cbr/reconstruction_pass.h"
+#include "cbr/render_target_manager.h"
+
+// P1-02: fake hook installers (production hook TUs are not linked; the
+// production dispatch paths under test are ReconstructionPass/RTM-driven).
+namespace cbr {
+bool HookManager::InstallVulkanHooks() { return false; }
+bool HookManager::InstallDX12Hooks() { return false; }
+void HookManager::UninstallVulkanHooks() {}
+void HookManager::UninstallDX12Hooks() {}
+bool LookupTrackedVulkanImageMetadata(const void*, uint32_t&, uint32_t&, uint32_t&) { return false; }
+} // namespace cbr
 
 using Microsoft::WRL::ComPtr;
 
@@ -1084,6 +1098,185 @@ void TestMsaaReconstruct(Fixture& fx) {
     }
 }
 
+
+void TestProductionDx12Dispatch(Fixture& fx) {
+    // P1-02: drive the PRODUCTION ReconstructionPass DX12 paths (MSAA capture
+    // dispatch + graphics blit copy-back + FSR 2 temporal) on WARP, instead
+    // of the hand-replicated dispatch used by the standalone subtests above.
+    std::printf("[test] production DX12 dispatch paths (ReconstructionPass)\n");
+    const uint32_t outW = 512, outH = 288, renderW = 256, renderH = 144;
+    auto& rtm = cbr::RenderTargetManager::Get();
+    auto& pass = cbr::ReconstructionPass::Get();
+    cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) {
+        c.targetWidth = 512;
+        c.targetHeight = 288;
+        c.msaaSamples = 2;
+        c.interceptFsr2 = true;
+        c.debugView = 1; // checkerboard mask for exact-pattern assertions
+        c.enabled = true;
+    });
+    rtm.Initialize(outW, outH);
+    CHECK(rtm.CreateDX12Resources(fx.device.Get()), "production RTM DX12 resources on WARP");
+    pass.SetShaderDirectory(CBR_DEFAULT_SHADER_DIR);
+    CHECK(pass.InitializeDX12(fx.device.Get()), "production DX12 pipelines on WARP");
+    CHECK(pass.IsDX12TemporalReady(), "production DX12 temporal pipeline ready on WARP");
+    if (!rtm.AreDX12ResourcesCreated()) return;
+
+    auto floatToHalfProd = [](float v) -> uint16_t {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        const uint32_t sign = (bits >> 16) & 0x8000u;
+        int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 112;
+        uint32_t mant = bits & 0x7FFFFFu;
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        if (exp <= 0) return static_cast<uint16_t>(sign);
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+    };
+
+    // Full-size 2x MSAA captured attachments (production capture contract).
+    auto colorMsaa = fx.CreateTex(outW, outH, DXGI_FORMAT_R16G16B16A16_FLOAT, 2,
+                                  D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    auto depthMsaa = fx.CreateTex(outW, outH, DXGI_FORMAT_R32G8X24_TYPELESS, 2,
+                                  D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    auto vel = fx.CreateTex(renderW, renderH, DXGI_FORMAT_R16G16_FLOAT, 1,
+                            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto color1x = fx.CreateTex(outW, outH, DXGI_FORMAT_R16G16B16A16_FLOAT, 1,
+                                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto depth1x = fx.CreateTex(outW, outH, DXGI_FORMAT_R32_FLOAT, 1,
+                                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (!colorMsaa || !depthMsaa || !vel || !color1x || !depth1x) return;
+
+    std::vector<uint16_t> gray(static_cast<size_t>(outW) * outH * 4);
+    for (size_t i = 0; i < static_cast<size_t>(outW) * outH; ++i) {
+        gray[i * 4 + 0] = 0x3800; gray[i * 4 + 1] = 0x3800; gray[i * 4 + 2] = 0x3800; gray[i * 4 + 3] = 0x3C00;
+    }
+    std::vector<float> depthHalf(static_cast<size_t>(outW) * outH, 0.5f);
+    std::vector<uint16_t> velZero(static_cast<size_t>(renderW) * renderH * 2, 0);
+    fx.UploadPixels(color1x.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, outW, outH, gray.data(), 8);
+    fx.UploadPixels(depth1x.Get(), DXGI_FORMAT_R32_FLOAT, outW, outH, depthHalf.data(), 4);
+    fx.UploadPixels(vel.Get(), DXGI_FORMAT_R16G16_FLOAT, renderW, renderH, velZero.data(), 4);
+    fx.Transition(color1x.Get(), D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+    fx.Transition(depth1x.Get(), D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+    fx.Transition(colorMsaa.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST);
+    fx.Transition(depthMsaa.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST);
+    fx.cmdList->ResolveSubresource(colorMsaa.Get(), 0, color1x.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    fx.cmdList->ResolveSubresource(depthMsaa.Get(), 0, depth1x.Get(), 0, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
+    fx.Transition(colorMsaa.Get(), D3D12_RESOURCE_STATE_COMMON);
+    fx.Transition(depthMsaa.Get(), D3D12_RESOURCE_STATE_COMMON);
+    fx.Transition(color1x.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    fx.Transition(depth1x.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    fx.ExecuteAndWait();
+
+    rtm.RecordDX12ResourceMetadata(colorMsaa.Get(), cbr::DX12ResourceMeta{ outW, outH, 10, 2, 0 });
+    rtm.RecordDX12ResourceMetadata(depthMsaa.Get(), cbr::DX12ResourceMeta{ outW, outH, 19, 2, 0 });
+    rtm.RecordDX12ResourceMetadata(vel.Get(), cbr::DX12ResourceMeta{ renderW, renderH, 34, 1, 0 });
+    rtm.RecordDX12ResourceCreate(colorMsaa.Get(), D3D12_RESOURCE_STATE_COMMON);
+    rtm.RecordDX12ResourceCreate(depthMsaa.Get(), D3D12_RESOURCE_STATE_COMMON);
+    rtm.RecordDX12ResourceCreate(vel.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    cbr::DX12CapturedAttachments cap{};
+    cap.color = colorMsaa.Get();
+    cap.colorMeta = cbr::DX12ResourceMeta{ outW, outH, 10, 2, 0 };
+    cap.depth = depthMsaa.Get();
+    cap.depthMeta = cbr::DX12ResourceMeta{ outW, outH, 19, 2, 0 };
+    cap.velocity = vel.Get();
+    cap.velocityMeta = cbr::DX12ResourceMeta{ renderW, renderH, 34, 1, 0 };
+    cap.valid = true;
+    rtm.SetDX12CapturedAttachments(cap);
+
+    auto resolveAndReadMask = [&](const char* stage, float expect00, float expect10) {
+        auto dst1x = fx.CreateTex(outW, outH, DXGI_FORMAT_R16G16B16A16_FLOAT, 1,
+                                  D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        fx.Transition(colorMsaa.Get(), D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        fx.cmdList->ResolveSubresource(dst1x.Get(), 0, colorMsaa.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        fx.Transition(colorMsaa.Get(), D3D12_RESOURCE_STATE_COMMON);
+        fx.ExecuteAndWait();
+        std::vector<uint8_t> bytes = fx.Readback(dst1x.Get(), outW, outH, DXGI_FORMAT_R16G16B16A16_FLOAT, 8);
+        if (!bytes.empty()) {
+            const float m00 = ReadHalf(bytes, 0, 0);
+            const float m10 = ReadHalf(bytes, 1, 0);
+            std::printf("  production %s mask: (0,0)=%.3f (1,0)=%.3f\n", stage, m00, m10);
+            CHECK(std::fabs(m00 - expect00) < 0.05f, "production %s mask (0,0) expected %.2f got %.3f", stage, expect00, m00);
+            CHECK(std::fabs(m10 - expect10) < 0.05f, "production %s mask (1,0) expected %.2f got %.3f", stage, expect10, m10);
+        }
+        rtm.RecordDX12ResourceCreate(colorMsaa.Get(), D3D12_RESOURCE_STATE_COMMON);
+        fx.CountValidationErrors(stage);
+    };
+
+    // Frame 0 (parity 0): production dispatch + graphics blit into MSAA target.
+    CHECK(pass.DispatchDX12(fx.cmdList.Get(), 0), "production DispatchDX12 frame0 must record");
+    fx.ExecuteAndWait();
+    pass.NoteDX12QueueSubmission(fx.queue.Get(), 0);
+    rtm.SwapHistoryBuffers();
+    resolveAndReadMask("production-msaa-f0", 1.0f, 0.05f);
+
+    // Frame 1 (parity 1, inverted mask).
+    CHECK(pass.DispatchDX12(fx.cmdList.Get(), 1), "production DispatchDX12 frame1 must record");
+    fx.ExecuteAndWait();
+    pass.NoteDX12QueueSubmission(fx.queue.Get(), 1);
+    rtm.SwapHistoryBuffers();
+    resolveAndReadMask("production-msaa-f1", 0.05f, 1.0f);
+
+    // Production FSR 2 temporal (variable ratio 384x216 -> 512x288, copy-back).
+    cbr::ConfigManager::Get().Modify([](cbr::CBRConfig& c) { c.debugView = 0; });
+    const uint32_t tRenderW = 384, tRenderH = 216;
+    auto tColor = fx.CreateTex(tRenderW, tRenderH, DXGI_FORMAT_R16G16B16A16_FLOAT, 1,
+                               D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto tDepth = fx.CreateTex(tRenderW, tRenderH, DXGI_FORMAT_R32_TYPELESS, 1,
+                               D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto tVel = fx.CreateTex(tRenderW, tRenderH, DXGI_FORMAT_R16G16_FLOAT, 1,
+                             D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto tOut = fx.CreateTex(outW, outH, DXGI_FORMAT_R16G16B16A16_FLOAT, 1,
+                             D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    if (tColor && tDepth && tVel && tOut) {
+        std::vector<uint16_t> tImg(static_cast<size_t>(tRenderW) * tRenderH * 4);
+        for (uint32_t y = 0; y < tRenderH; ++y) {
+            for (uint32_t x = 0; x < tRenderW; ++x) {
+                const uint16_t v = floatToHalfProd(x < 150u ? 0.0f : 1.0f);
+                const size_t idx = (static_cast<size_t>(y) * tRenderW + x) * 4;
+                tImg[idx + 0] = v; tImg[idx + 1] = v; tImg[idx + 2] = v; tImg[idx + 3] = floatToHalfProd(1.0f);
+            }
+        }
+        std::vector<float> tDepthPx(static_cast<size_t>(tRenderW) * tRenderH, 0.5f);
+        std::vector<uint16_t> tVelPx(static_cast<size_t>(tRenderW) * tRenderH * 2);
+        const uint16_t velU = floatToHalfProd(-8.0f / 512.0f);
+        for (size_t i = 0; i < static_cast<size_t>(tRenderW) * tRenderH; ++i) {
+            tVelPx[i * 2 + 0] = velU;
+            tVelPx[i * 2 + 1] = 0;
+        }
+        fx.UploadPixels(tColor.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, tRenderW, tRenderH, tImg.data(), 8);
+        fx.UploadPixels(tDepth.Get(), DXGI_FORMAT_R32_TYPELESS, tRenderW, tRenderH, tDepthPx.data(), 4);
+        fx.UploadPixels(tVel.Get(), DXGI_FORMAT_R16G16_FLOAT, tRenderW, tRenderH, tVelPx.data(), 4);
+        fx.ExecuteAndWait();
+        rtm.RecordDX12ResourceMetadata(tColor.Get(), cbr::DX12ResourceMeta{ tRenderW, tRenderH, 10, 1, 0 });
+        rtm.RecordDX12ResourceMetadata(tDepth.Get(), cbr::DX12ResourceMeta{ tRenderW, tRenderH, 39, 1, 0 });
+        rtm.RecordDX12ResourceMetadata(tVel.Get(), cbr::DX12ResourceMeta{ tRenderW, tRenderH, 34, 1, 0 });
+        rtm.RecordDX12ResourceMetadata(tOut.Get(), cbr::DX12ResourceMeta{ outW, outH, 10, 1, 0 });
+        rtm.RecordDX12ResourceCreate(tColor.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        rtm.RecordDX12ResourceCreate(tDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        rtm.RecordDX12ResourceCreate(tVel.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        rtm.RecordDX12ResourceCreate(tOut.Get(), D3D12_RESOURCE_STATE_COMMON);
+        CHECK(pass.ExecuteFsr2Dx12PreTonemapTemporal(
+                  fx.cmdList.Get(), 2, tColor.Get(), 10, tRenderW, tRenderH,
+                  tDepth.Get(), 39, tVel.Get(), 34, nullptr, 0, nullptr, 0,
+                  tOut.Get(), 10, outW, outH, 0.0f, 0.0f, 1.0f, 1.0f, 0.1f, 0.0f, true),
+              "production ExecuteFsr2Dx12PreTonemapTemporal must record");
+        fx.ExecuteAndWait();
+        pass.NoteDX12QueueSubmission(fx.queue.Get(), 2);
+        fx.CountValidationErrors("production-fsr2");
+        std::vector<uint8_t> outBytes = fx.Readback(tOut.Get(), outW, outH, DXGI_FORMAT_R16G16B16A16_FLOAT, 8);
+        if (!outBytes.empty()) {
+            const float leftVal = ReadHalf(outBytes, (outH / 2) * outW + 20, 0);
+            const float rightVal = ReadHalf(outBytes, (outH / 2) * outW + (outW - 20), 0);
+            std::printf("  production FSR2 temporal mid-row: left=%.3f right=%.3f\n", leftVal, rightVal);
+            CHECK(AllFiniteHalfPixels(outBytes, outW, outH), "production FSR2 output must be finite");
+            CHECK(leftVal < 0.3f, "production FSR2 left of edge must stay dark (got %.3f)", leftVal);
+            CHECK(rightVal > 0.7f, "production FSR2 right of edge must stay bright (got %.3f)", rightVal);
+        }
+        fx.CountValidationErrors("production-fsr2-readback");
+    }
+    rtm.ClearDX12CapturedAttachments();
+}
+
 void TestSwapchainResize(Fixture& fx) {
     // ResizeBuffers / ResizeBuffers1 resource teardown round-trip on a hidden
     // window swapchain. Environment-dependent (window creation); skips with a
@@ -1174,6 +1367,7 @@ int main() {
     TestTypelessDepthAndBarriers(fx);
     TestTemporalDispatch(fx);
     TestMsaaReconstruct(fx);
+    TestProductionDx12Dispatch(fx);
     TestSwapchainResize(fx);
 
     fx.CountValidationErrors("final");

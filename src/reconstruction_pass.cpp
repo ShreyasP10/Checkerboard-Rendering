@@ -2885,13 +2885,20 @@ void* ReconstructionPass::GetOrCreateDX12BlitPso(uint32_t rtvFormat, uint32_t sa
         CBR_LOG_WARN("GetOrCreateDX12BlitPso: CreateGraphicsPipelineState failed (0x%08lX) fmt=%u samples=%u.", static_cast<unsigned long>(hrPso), rtvFormat, samples);
         return nullptr;
     }
-    // Cache (evict slot 0 round-robin style when full).
+    // Cache. P1-01: NEVER evict/release a cached PSO — a previously recorded
+    // command list may still reference it on the GPU. The cache holds every
+    // legal (linear-HDR format x sample count) combination (2 fmt x 4 counts
+    // = 8); if it ever fills, fail open instead of evicting a live PSO.
     Dx12BlitPsoEntry* slot = nullptr;
     for (auto& entry : m_dx12BlitPsos) {
         if (!entry.pso) { slot = &entry; break; }
     }
-    if (!slot) slot = &m_dx12BlitPsos[0];
-    if (slot->pso) ReleaseBlobOrCom(slot->pso);
+    if (!slot) {
+        // Intentional small leak of the just-created PSO rather than freeing
+        // a potentially in-flight one; dispatch proceeds with the new PSO.
+        CBR_LOG_WARN("DX12 blit PSO cache full (fmt=%u samples=%u); using uncached PSO (intentional leak over in-flight release).", rtvFormat, samples);
+        return pso;
+    }
     slot->format = rtvFormat;
     slot->samples = samples;
     slot->pso = pso;
@@ -3057,10 +3064,16 @@ void ReconstructionPass::NoteDX12QueueSubmission(void* d3d12CommandQueue, uint32
     }
     const uint64_t value = ++m_dx12FenceNextValue;
     const uint32_t slot = Dx12FrameSlot(frameIndex);
-    m_dx12SlotFrame[slot] = frameIndex;
-    m_dx12SlotFenceValue[slot] = value;
-    m_dx12SlotUsed[slot] = true;
-    m_dx12LastFrame = frameIndex;
+    // P1-11: never regress a slot to an older frame (stalled-present submits
+    // must not make retirement optimistic or break frame-2 polling).
+    if (!m_dx12SlotUsed[slot] || frameIndex >= m_dx12SlotFrame[slot]) {
+        m_dx12SlotFrame[slot] = frameIndex;
+        m_dx12SlotFenceValue[slot] = value;
+        m_dx12SlotUsed[slot] = true;
+    }
+    if (frameIndex > m_dx12LastFrame) {
+        m_dx12LastFrame = frameIndex;
+    }
     typedef long (__stdcall *PFN_Signal)(void*, void*, uint64_t);
     reinterpret_cast<PFN_Signal>(queueVmt[14])(d3d12CommandQueue, fence, value);
 #endif
@@ -3170,8 +3183,11 @@ void ReconstructionPass::Dx12EndTimestampQueryAndResolve(void* cmdList, uint32_t
     typedef void (__stdcall *PFN_EndQuery)(void*, void*, uint32_t, uint32_t);
     typedef void (__stdcall *PFN_ResolveQueryData)(void*, void*, uint32_t, uint32_t, uint32_t, void*, uint64_t);
     reinterpret_cast<PFN_EndQuery>(vmt[53])(cmdList, m_d3d12QueryHeap, kD3D12QueryTypeTimestamp, Dx12FrameSlot(frameIndex) * 2u + 1u);
+    // P1-04: resolve ONLY this slot's pair (resolving not-yet-ended queries of
+    // other slots yields undefined data and needless readback traffic).
     reinterpret_cast<PFN_ResolveQueryData>(vmt[54])(cmdList, m_d3d12QueryHeap, kD3D12QueryTypeTimestamp,
-                                                   0, 2u * kDx12FramesInFlight, m_d3d12TimestampBuffer, 0);
+                                                   Dx12FrameSlot(frameIndex) * 2u, 2u, m_d3d12TimestampBuffer,
+                                                   Dx12FrameSlot(frameIndex) * 2u * sizeof(uint64_t));
 #endif
 }
 

@@ -1050,7 +1050,8 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
             return false;
         }
         MinimalD3D12CpuDescriptorHandle rtvCpuStart{};
-        reinterpret_cast<PFN_GetCpuStart>(rtvHeapVmt[9])(m_dx12Resources.rtvHeap, &rtvCpuStart);
+        typedef MinimalD3D12CpuDescriptorHandle* (__stdcall *PFN_GetCpuStartRtv)(void*, MinimalD3D12CpuDescriptorHandle*);
+        reinterpret_cast<PFN_GetCpuStartRtv>(rtvHeapVmt[9])(m_dx12Resources.rtvHeap, &rtvCpuStart);
         m_dx12Resources.rtvCpuBase = rtvCpuStart.ptr;
         m_dx12Resources.rtvDescriptorIncrement = pfnGetIncSize(d3d12Device, 1u);
     }

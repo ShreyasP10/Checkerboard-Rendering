@@ -389,8 +389,19 @@ if(CBR_BUILD_TESTS)
     # layer and fails on any ERROR/CORRUPTION validation message). Runs on
     # windows-latest CI alongside the Lavapipe Vulkan suite.
     if(WIN32)
-        add_executable(cbr_dx12_warp tests/test_dx12_pipeline.cpp)
-        target_include_directories(cbr_dx12_warp PRIVATE ${CBR_INCLUDE_DIR})
+        # P1-02: link the production TUs so the WARP suite drives the real
+        # ReconstructionPass/RenderTargetManager DX12 paths (not replicas).
+        # Hook installers are faked in the test TU (same pattern as
+        # cbr_engine_tests); MinHook sources satisfy hooks.cpp on Windows.
+        add_executable(cbr_dx12_warp
+            tests/test_dx12_pipeline.cpp
+            ${CBR_TEST_CORE_SOURCES}
+            ${CBR_SOURCE_DIR}/hooks.cpp
+            ${CBR_SOURCE_DIR}/cbr_engine.cpp
+            ${CBR_SOURCE_DIR}/ui_overlay.cpp
+        )
+        target_sources(cbr_dx12_warp PRIVATE ${MINHOOK_SOURCES})
+        target_include_directories(cbr_dx12_warp PRIVATE ${CBR_INCLUDE_DIR} ${MINHOOK_DIR}/include)
         target_link_libraries(cbr_dx12_warp PRIVATE d3d12.lib dxgi.lib)
         if(CBR_COMPILED_SHADERS)
             add_dependencies(cbr_dx12_warp cbr_shaders)

@@ -248,6 +248,9 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
                     desc->motionVectorScale.x, desc->motionVectorScale.y,
                     desc->cameraNear, desc->cameraFar, desc->reset);
             if (dx12Dispatched) {
+                // P1-03: restore the game's tracked heaps/root state the same
+                // way the OMSet/Close interception paths do after dispatch.
+                HookManager::Get().RestoreDX12CmdListState(desc->commandList);
                 CBREngine::Get().TryClaimFrameDispatch();
                 CBREngine::Get().SetLastStageDurationsMs(
                     ReconstructionPass::Get().GetLastDispatchDurationMs(), 0.0f);

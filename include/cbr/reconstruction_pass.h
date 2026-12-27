@@ -502,7 +502,7 @@ private:
     // P0-4 blit pipeline (1x history -> MSAA target via graphics PSO).
     void*                     m_d3d12BlitRootSignature{ nullptr };
     struct Dx12BlitPsoEntry { uint32_t format{ 0 }; uint32_t samples{ 0 }; void* pso{ nullptr }; };
-    Dx12BlitPsoEntry          m_dx12BlitPsos[4]{};
+    Dx12BlitPsoEntry          m_dx12BlitPsos[8]{}; // P1-01: never evicted/released (in-flight cmdlists may reference them)
     std::mutex                m_dx12BlitMutex;
     std::atomic<bool>         m_dx12ZeroCopyActive{ false };
     // Phase 1/5: internal fence + DIRECT queue + timestamp query ring.

@@ -1367,6 +1367,18 @@ bool HookManager::InstallDX12Hooks() {
 #endif
 }
 
+void HookManager::RestoreDX12CmdListState(void* commandList) {
+#if defined(_WIN32)
+    if (!commandList) return;
+    DX12CmdListSlot* slot = FindDX12Slot(commandList);
+    if (slot) {
+        RestoreDX12GameState(slot, commandList);
+    }
+#else
+    (void)commandList;
+#endif
+}
+
 void HookManager::UninstallDX12Hooks() {
     // P0-6: disable first, drain in-flight detours, only then remove
     // trampolines and null originals. On timeout, leave disabled

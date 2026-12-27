@@ -148,7 +148,13 @@ jobs:
         run: |
           cmake -S . -B build-dxtest -A x64 -DCBR_BUILD_TESTS=ON -DCBR_REQUIRE_SHADERS=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build-dxtest --config Release --target cbr_dx12_warp
+          cmake --build build-dxtest --config Release --target cbr_tests cbr_engine_tests cbr_dx12_warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "build-dxtest/bin/Release/cbr_tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "build-dxtest/bin/Release/cbr_engine_tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "build-dxtest/bin/Release/cbr_engine_tests.exe" dx12
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "build-dxtest/bin/Release/cbr_dx12_warp.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -24,6 +24,11 @@ public:
     void UninstallVulkanHooks();
     void UninstallDX12Hooks();
 
+    // P1-03: restores the game's slot-tracked descriptor heaps/root
+    // signatures/PSO on a DX12 command list after an interception dispatch
+    // (no-op when the list is untracked). Used by the FSR 2 DX12 path.
+    void RestoreDX12CmdListState(void* commandList);
+
     bool IsVulkanHooked() const { return m_vulkanHooked.load(); }
     bool IsDX12Hooked() const { return m_dx12Hooked.load(); }
 
