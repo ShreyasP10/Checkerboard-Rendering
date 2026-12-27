@@ -1,5 +1,6 @@
 #include "cbr/pattern_scanner.h"
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -192,13 +193,18 @@ const uint8_t* FindPatternSSE2(const uint8_t* base, size_t size, const char* sig
 } // namespace
 
 const uint8_t* PatternScanner::FindPattern(const uint8_t* base, size_t size, const char* signature, const char* mask) {
+    if (!signature) return nullptr;
+    return FindPattern(base, size, signature, mask, std::strlen(signature));
+}
+
+const uint8_t* PatternScanner::FindPattern(const uint8_t* base, size_t size, const char* signature, const char* mask, size_t signatureLength) {
     if (!base || size == 0 || !signature || !mask) {
         return nullptr;
     }
 
     const size_t maskLen = std::strlen(mask);
-    if (maskLen == 0 || size < maskLen) {
-        return nullptr;
+    if (maskLen == 0 || size < maskLen || signatureLength < maskLen) {
+        return nullptr; // Defect #44: never read signature[j] for j >= signatureLength
     }
 
     const bool firstByteFixed = (mask[0] == 'x');
@@ -286,11 +292,13 @@ const uint8_t* PatternScanner::FindIdaPattern(const uint8_t* base, size_t size, 
     if (!ParseIdaPattern(idaPattern, bytes, mask)) {
         return nullptr;
     }
-    return FindPattern(base, size, reinterpret_cast<const char*>(bytes.data()), mask.c_str());
+    return FindPattern(base, size, reinterpret_cast<const char*>(bytes.data()), mask.c_str(), bytes.size());
 }
 
 const uint8_t* PatternScanner::ResolveRipRelative(const uint8_t* instructionAddress, size_t instructionLength, size_t displacementOffset) {
-    if (!instructionAddress || instructionLength < displacementOffset + sizeof(int32_t)) {
+    // Defect #45: overflow-safe bounds (displacementOffset + 4 could wrap).
+    if (!instructionAddress || displacementOffset > instructionLength ||
+        instructionLength - displacementOffset < sizeof(int32_t)) {
         return nullptr;
     }
 
@@ -307,6 +315,15 @@ const uint8_t* PatternScanner::ResolveRipRelative(const uint8_t* instructionAddr
     if (!VirtualQuery(instructionAddress, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
         (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
         return nullptr;
+    }
+    // Defect #45: the whole instruction must lie inside the queried region
+    // (an instruction ending at a page edge must not memcpy into the next page).
+    {
+        const uintptr_t instrAddr = reinterpret_cast<uintptr_t>(instructionAddress);
+        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regionEnd < instrAddr || (regionEnd - instrAddr) < instructionLength) {
+            return nullptr;
+        }
     }
 #endif
 
@@ -336,7 +353,6 @@ const uint8_t* PatternScanner::ResolveRipRelative(const uint8_t* instructionAddr
 #if defined(_WIN32)
 namespace {
     std::atomic<float*> g_cachedCameraMatrix{ nullptr };
-    std::atomic<bool>   g_cameraScannerAttempted{ false };
 }
 
 const uint8_t* PatternScanner::ScanModule(const char* moduleName, const char* signature, const char* mask) {
@@ -358,26 +374,54 @@ const uint8_t* PatternScanner::ScanModule(const char* moduleName, const char* si
         auto dosHeader = reinterpret_cast<const IMAGE_DOS_HEADER*>(hMod);
         if (dosHeader->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
 
+        // Defect #46: bound e_lfanew before forming the NT-header pointer
+        // (negative/huge values must never wrap the address computation).
+        if (dosHeader->e_lfanew < 0 || dosHeader->e_lfanew >= (1 << 24)) return nullptr;
         const auto* ntHeaderAddr = reinterpret_cast<const uint8_t*>(hMod) + dosHeader->e_lfanew;
         MEMORY_BASIC_INFORMATION ntMbi{};
         if (!VirtualQuery(ntHeaderAddr, &ntMbi, sizeof(ntMbi)) || ntMbi.State != MEM_COMMIT ||
             (ntMbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
             return nullptr;
         }
+        const uintptr_t ntAddr = reinterpret_cast<uintptr_t>(ntHeaderAddr);
+        const uintptr_t ntRegionEnd = reinterpret_cast<uintptr_t>(ntMbi.BaseAddress) + ntMbi.RegionSize;
+        if (ntRegionEnd < ntAddr || (ntRegionEnd - ntAddr) < sizeof(IMAGE_NT_HEADERS)) {
+            return nullptr;
+        }
 
         auto ntHeaders = reinterpret_cast<const IMAGE_NT_HEADERS*>(ntHeaderAddr);
         if (ntHeaders->Signature != IMAGE_NT_SIGNATURE) return nullptr;
+        // Defect #46: the whole section table must lie inside the NT region.
+        {
+            const WORD numSectionsCheck = ntHeaders->FileHeader.NumberOfSections;
+            const size_t sectionTableBytes = sizeof(IMAGE_NT_HEADERS) +
+                static_cast<size_t>(numSectionsCheck) * sizeof(IMAGE_SECTION_HEADER);
+            if (numSectionsCheck > 96 || (ntRegionEnd - ntAddr) < sectionTableBytes) {
+                return nullptr;
+            }
+        }
 
         const auto sectionHeader = IMAGE_FIRST_SECTION(ntHeaders);
         const WORD numSections = ntHeaders->FileHeader.NumberOfSections;
+        // P0-8: hard module bound from SizeOfImage (in addition to the
+        // VirtualQuery region checks above, which also protect MinGW builds
+        // that lack MSVC SEH). Sections are clamped to [base, base+SizeOfImage).
+        const size_t moduleSize = static_cast<size_t>(ntHeaders->OptionalHeader.SizeOfImage);
+        const auto* const moduleBase = reinterpret_cast<const uint8_t*>(hMod);
+        const auto* const moduleEnd = moduleBase + moduleSize;
 
         for (WORD s = 0; s < numSections; ++s) {
             const auto& sec = sectionHeader[s];
             // Scan executable code sections (e.g. .text)
             if (sec.Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE)) {
-                const auto* secBase = reinterpret_cast<const uint8_t*>(hMod) + sec.VirtualAddress;
-                const size_t secSize = sec.Misc.VirtualSize > 0 ? sec.Misc.VirtualSize : sec.SizeOfRawData;
+                if (moduleSize == 0 || sec.VirtualAddress >= moduleSize) {
+                    continue; // section entirely outside the mapped image
+                }
+                const auto* secBase = moduleBase + sec.VirtualAddress;
+                const size_t secSizeRaw = sec.Misc.VirtualSize > 0 ? sec.Misc.VirtualSize : sec.SizeOfRawData;
+                const size_t secSize = std::min(secSizeRaw, moduleSize - sec.VirtualAddress);
                 const auto* const secEnd = secBase + secSize;
+                (void)moduleEnd;
                 const uint8_t* cursor = secBase;
                 constexpr DWORD kReadableProtectMask =
                     PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
@@ -430,9 +474,24 @@ const uint8_t* PatternScanner::ScanModuleIda(const char* moduleName, std::string
 }
 
 bool PatternScanner::InitializeCameraScanner() {
-    bool expected = false;
-    if (!g_cameraScannerAttempted.compare_exchange_strong(expected, true)) {
-        return g_cachedCameraMatrix.load(std::memory_order_acquire) != nullptr;
+    // Defect #47: no permanent one-shot latch. A valid cache short-circuits;
+    // a missing/stale cache rescans, throttled to 1/s so hot callers
+    // (UpdateCameraJitter per frame) cannot spin the module scan.
+    if (GetCameraProjectionMatrix() != nullptr) {
+        return true;
+    }
+    static std::atomic<int64_t> s_lastAttemptMs{ 0 };
+    const int64_t nowMs = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    int64_t lastAttempt = s_lastAttemptMs.load(std::memory_order_acquire);
+    if (lastAttempt != 0 && (nowMs - lastAttempt) < 1000) {
+        return false;
+    }
+    if (!s_lastAttemptMs.compare_exchange_strong(lastAttempt, nowMs,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_acquire)) {
+        return GetCameraProjectionMatrix() != nullptr;
     }
 
     // Known candidate camera signatures for the reference adapter (1.0.1491.50+):
@@ -507,11 +566,20 @@ float* PatternScanner::GetCameraProjectionMatrix() {
         mbi.State != MEM_COMMIT ||
         (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 ||
         (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) == 0) {
+        // Defect #48: evict unmapped/stale cache entries so rescans can run.
+        float* expectedMat = mat;
+        g_cachedCameraMatrix.compare_exchange_strong(expectedMat, nullptr,
+                                                     std::memory_order_acq_rel,
+                                                     std::memory_order_acquire);
         return nullptr;
     }
     const uintptr_t matrixAddr = reinterpret_cast<uintptr_t>(mat);
     const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
     if (regionEnd < matrixAddr || (regionEnd - matrixAddr) < (16 * sizeof(float))) {
+        float* expectedMat = mat;
+        g_cachedCameraMatrix.compare_exchange_strong(expectedMat, nullptr,
+                                                     std::memory_order_acq_rel,
+                                                     std::memory_order_acquire);
         return nullptr;
     }
 #endif
@@ -519,6 +587,12 @@ float* PatternScanner::GetCameraProjectionMatrix() {
     const float cotY = mat[5];
     if (std::isnan(cotX) || std::isnan(cotY) || std::isinf(cotX) || std::isinf(cotY) ||
         cotX < 0.2f || cotX > 5.0f || cotY < 0.2f || cotY > 5.0f) {
+        // Defect #48: evict the stale cache so the next Initialize rescans
+        // instead of reporting success on a dead matrix forever.
+        float* expectedMat = mat;
+        g_cachedCameraMatrix.compare_exchange_strong(expectedMat, nullptr,
+                                                     std::memory_order_acq_rel,
+                                                     std::memory_order_acquire);
         return nullptr;
     }
     return mat;

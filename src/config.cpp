@@ -2,6 +2,7 @@
 #include "cbr/depth_convention.h"
 #include "cbr/logger.h"
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <algorithm>
 #include <cmath>
@@ -223,7 +224,20 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
     std::string currentSection;
     size_t lineCount = 0;
 
-    while (std::getline(file, line)) {
+    // Defect #49: bounded line reader (never allocates more than the cap,
+    // even for a newline-less oversized line; file-size pre-check is TOCTOU).
+    auto readBoundedLine = [&]() -> bool {
+        line.clear();
+        char ch = '\0';
+        bool any = false;
+        while (file.get(ch)) {
+            any = true;
+            if (ch == '\n') break;
+            if (line.size() <= kMaxConfigLineChars) line.push_back(ch);
+        }
+        return any;
+    };
+    while (readBoundedLine()) {
         if (++lineCount > kMaxConfigLines) {
             warnings.emplace_back("cbr.ini truncated: too many lines");
             break;
@@ -278,8 +292,11 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
                     parsed.colorSpace = ColorSpace::RGB;
                 } else if (cs == "ICTCP" || cs == "HDR" || cs == "BT2020") {
                     parsed.colorSpace = ColorSpace::ICtCp;
-                } else {
+                } else if (cs == "YCOCG") {
                     parsed.colorSpace = ColorSpace::YCoCg;
+                } else {
+                    // Defect #50: warn + keep previous (was a silent YCoCg reset on typos).
+                    warnings.emplace_back("Unknown ColorSpace '" + val + "'; keeping previous.");
                 }
             } else if (key == "HistoryWeight") {
                 parsed.historyWeight = parseClampedFloat(key, val, parsed.historyWeight, 0.0f, 1.0f);
@@ -313,6 +330,9 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
             } else if (key == "JitterPattern") {
                 if (ToUpper(val) == "HALTON") {
                     warnings.emplace_back("JitterPattern=Halton is not implemented yet; using Checkerboard.");
+                } else if (ToUpper(val) != "CHECKERBOARD") {
+                    // Defect #50: unknown patterns warn instead of silently mapping.
+                    warnings.emplace_back("Unknown JitterPattern '" + val + "'; using Checkerboard.");
                 }
                 parsed.jitterPattern = JitterPattern::Checkerboard;
             } else if (key == "JitterScale") {
@@ -389,11 +409,16 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
 
 bool ConfigManager::Save(const std::filesystem::path& configPath) {
     const CBRConfig snapshot = GetConfig(); // copy under lock; do I/O outside
-    std::ofstream file(configPath);
+    // Defect #51: write to a temp file and rename, so a crash mid-save can
+    // never truncate/corrupt the live config.
+    std::filesystem::path tmpPath = configPath;
+    tmpPath += ".tmp";
+    std::ofstream file(tmpPath);
     if (!file.is_open()) {
-        CBR_LOG_ERROR("Failed to open %s for saving configuration.", configPath.filename().string().c_str());
+        CBR_LOG_ERROR("Failed to open %s for saving configuration.", tmpPath.filename().string().c_str());
         return false;
     }
+    file << std::setprecision(9); // Defect #51: float round-trip precision
 
     file << "; Checkerboard Rendering (CBR) Configuration\n";
     file << "[General]\n";
@@ -449,9 +474,30 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
 
     file.flush();
     if (!file.good()) {
-        CBR_LOG_ERROR("Failed to write %s (disk full or I/O error); config may be truncated.",
-            configPath.filename().string().c_str());
+        CBR_LOG_ERROR("Failed to write %s (disk full or I/O error); live config left untouched.",
+            tmpPath.filename().string().c_str());
+        file.close();
+        std::error_code ec;
+        std::filesystem::remove(tmpPath, ec);
         return false;
+    }
+    file.close();
+    {
+        std::error_code ec;
+        std::filesystem::rename(tmpPath, configPath, ec);
+        if (ec) {
+            // Windows rename cannot overwrite: remove destination and retry once.
+            std::filesystem::remove(configPath, ec);
+            ec.clear();
+            std::filesystem::rename(tmpPath, configPath, ec);
+            if (ec) {
+                CBR_LOG_ERROR("Failed to replace %s with saved config (%s).",
+                    configPath.filename().string().c_str(), ec.message().c_str());
+                std::error_code ec2;
+                std::filesystem::remove(tmpPath, ec2);
+                return false;
+            }
+        }
     }
     return true;
 }

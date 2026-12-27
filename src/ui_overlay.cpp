@@ -1,5 +1,6 @@
 #include "cbr/ui_overlay.h"
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include "cbr/config.h"
@@ -99,8 +100,13 @@ void UIOverlay::SetVisible(bool visible) {
 }
 
 void UIOverlay::ToggleVisibility() {
-    const bool newVis = !m_visible.load(std::memory_order_acquire);
-    SetVisible(newVis);
+    // Defect #53: CAS loop so concurrent toggles cannot lose an update or
+    // leave the atomic and persisted config in opposite states.
+    bool cur = m_visible.load(std::memory_order_acquire);
+    while (!m_visible.compare_exchange_weak(cur, !cur, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        // cur refreshed by failed CAS; retry with the new value.
+    }
+    SetVisible(!cur);
 }
 
 void UIOverlay::CheckHotkeys() {
@@ -221,6 +227,7 @@ OverlayMetrics UIOverlay::GetCurrentMetrics() const {
 }
 
 void UIOverlay::SetHistoryWeight(float weight) {
+    if (!std::isfinite(weight)) return; // Defect #52: std::clamp(NaN) propagates NaN
     const float clamped = std::clamp(weight, 0.0f, 1.0f);
     ConfigManager::Get().Modify([clamped](CBRConfig& c) {
         c.historyWeight = clamped;
@@ -228,6 +235,7 @@ void UIOverlay::SetHistoryWeight(float weight) {
 }
 
 void UIOverlay::SetDepthTolerance(float tolerance) {
+    if (!std::isfinite(tolerance)) return; // Defect #52
     const float clamped = std::clamp(tolerance, 1e-5f, 1.0f);
     ConfigManager::Get().Modify([clamped](CBRConfig& c) {
         c.depthTolerance = clamped;
@@ -235,6 +243,7 @@ void UIOverlay::SetDepthTolerance(float tolerance) {
 }
 
 void UIOverlay::SetMipLodBias(float bias) {
+    if (!std::isfinite(bias)) return; // Defect #52
     const float clamped = std::clamp(bias, -4.0f, 4.0f);
     ConfigManager::Get().Modify([clamped](CBRConfig& c) {
         c.mipLodBias = clamped;
@@ -242,9 +251,13 @@ void UIOverlay::SetMipLodBias(float bias) {
 }
 
 void UIOverlay::SetDebugView(DebugViewMode mode) {
-    ConfigManager::Get().Modify([mode](CBRConfig& c) {
-        c.debugView = static_cast<uint32_t>(mode);
+    // Defect #52: clamp arbitrary casts into the valid 0..7 debug range.
+    const uint32_t clampedMode = (static_cast<uint32_t>(mode) > 7u) ? 7u : static_cast<uint32_t>(mode);
+    const DebugViewMode safeMode = static_cast<DebugViewMode>(clampedMode);
+    ConfigManager::Get().Modify([clampedMode](CBRConfig& c) {
+        c.debugView = clampedMode;
     });
+    mode = safeMode;
     if (mode == DebugViewMode::Normal) {
         RenderTargetManager::Get().ResetHistory();
     }

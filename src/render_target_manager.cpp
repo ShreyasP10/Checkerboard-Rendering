@@ -394,6 +394,12 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
     if (!vkDevice) {
         return false;
     }
+    if (!m_initialized.load(std::memory_order_acquire)) {
+        // Defect #72: never create targets from stale/default dimensions
+        // before Initialize() has established the active extent.
+        CBR_LOG_ERROR("CreateVulkanResources called before RenderTargetManager::Initialize; refusing (fail-open).");
+        return false;
+    }
 
     DestroyVulkanResources();
     m_vkDevice = vkDevice;
@@ -459,10 +465,12 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
                 }
             }
         }
+        // Defect #70: no property-matching type -> sentinel (caller fails
+        // creation) instead of silently returning bit 0 / a wrong heap.
         for (uint32_t i = 0; i < 32; ++i) {
-            if (typeBits & (1u << i)) return i;
+            if ((typeBits & (1u << i)) && properties == 0u) return i;
         }
-        return 0;
+        return 0xFFFFFFFFu;
     };
 
     const TargetDimensions dims = GetDimensions();
@@ -587,8 +595,18 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
                 const uint32_t sharedSamples = qColorFmtProps.sampleCounts & qDepthFmtProps.sampleCounts;
                 if ((sharedSamples & kVkSampleCount2Bit) == 0u &&
                     (sharedSamples & kVkSampleCount4Bit) != 0u) {
-                    CBR_LOG_WARN("Physical device lacks VK_SAMPLE_COUNT_2_BIT for quarter targets; falling back to 4x MSAA (VUID-VkImageCreateInfo-samples-02258).");
+                    // Defect #64: falling back to 4x while dims.msaaSamples
+                    // stayed 2 desynced every copy/resolve sample count.
+                    // Keep the fallback but SYNC the stored dimensions so
+                    // CanCopy*/ValidateImageTransfer see the real count.
+                    CBR_LOG_WARN("Physical device lacks VK_SAMPLE_COUNT_2_BIT for quarter targets; falling back to 4x MSAA with synced dimensions.");
                     quarterSampleBit = kVkSampleCount4Bit;
+                    std::unique_lock<std::shared_mutex> lock(m_mutex);
+                    m_dims.msaaSamples = 4u;
+                } else if ((sharedSamples & kVkSampleCount2Bit) == 0u) {
+                    CBR_LOG_ERROR("Physical device lacks 2x/4x MSAA for quarter targets; cannot create CBR targets (fail-open).");
+                    DestroyVulkanResources();
+                    return false;
                 }
             }
         }
@@ -696,6 +714,9 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
 
 void RenderTargetManager::DestroyVulkanResources() {
     if (!m_vkDevice) {
+        // Defect #69: never leave AreCreated()==true over dead handles.
+        m_vkResources = {};
+        m_vkResourcesCreated.store(false, std::memory_order_release);
         return;
     }
 
@@ -736,17 +757,19 @@ void RenderTargetManager::DestroyVulkanResources() {
     auto pfnDestroySampler = reinterpret_cast<PFN_vkDestroySampler>(resolveDeviceFunc("vkDestroySampler"));
 
     auto destroyTexture = [&](VulkanTextureResource& tex) {
+        // Defect #69: view -> image -> memory (freeing memory of a live
+        // image is a validation error / use-after-free).
         if (pfnDestroyImageView && tex.view) {
             pfnDestroyImageView(m_vkDevice, tex.view, nullptr);
             tex.view = nullptr;
         }
-        if (pfnFreeMemory && tex.memory) {
-            pfnFreeMemory(m_vkDevice, tex.memory, nullptr);
-            tex.memory = nullptr;
-        }
         if (pfnDestroyImage && tex.image) {
             pfnDestroyImage(m_vkDevice, tex.image, nullptr);
             tex.image = nullptr;
+        }
+        if (pfnFreeMemory && tex.memory) {
+            pfnFreeMemory(m_vkDevice, tex.memory, nullptr);
+            tex.memory = nullptr;
         }
     };
 
@@ -1009,6 +1032,29 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
         return false;
     }
 
+    // RTV heap for the P0-4 MSAA blit target (one per frame slot).
+    MinimalD3D12DescriptorHeapDesc rtvHeapDesc{};
+    rtvHeapDesc.Type = 1; // D3D12_DESCRIPTOR_HEAP_TYPE_RTV
+    rtvHeapDesc.NumDescriptors = kDx12FramesInFlight;
+    rtvHeapDesc.Flags = 0;
+    if (pfnCreateHeap(d3d12Device, &rtvHeapDesc, &kIID_ID3D12DescriptorHeap, &m_dx12Resources.rtvHeap) < 0 ||
+        !m_dx12Resources.rtvHeap) {
+        CBR_LOG_ERROR("CreateDX12Resources: failed to create RTV descriptor heap.");
+        DestroyDX12Resources();
+        return false;
+    }
+    {
+        void** rtvHeapVmt = *reinterpret_cast<void***>(m_dx12Resources.rtvHeap);
+        if (!rtvHeapVmt || !rtvHeapVmt[9]) {
+            DestroyDX12Resources();
+            return false;
+        }
+        MinimalD3D12CpuDescriptorHandle rtvCpuStart{};
+        reinterpret_cast<PFN_GetCpuStart>(rtvHeapVmt[9])(m_dx12Resources.rtvHeap, &rtvCpuStart);
+        m_dx12Resources.rtvCpuBase = rtvCpuStart.ptr;
+        m_dx12Resources.rtvDescriptorIncrement = pfnGetIncSize(d3d12Device, 1u);
+    }
+
     // Per-frame scratch CBV/SRV/UAV heap for zero-copy game-resource views
     // (FSR 2 temporal inputs/output history and MSAA captured attachments).
     // Slices are rewritten only after their fence slot retires; see
@@ -1140,6 +1186,7 @@ void RenderTargetManager::DestroyDX12Resources() {
     ReleaseD3D12Com(m_dx12Resources.srvUavHeap);
     ReleaseD3D12Com(m_dx12Resources.samplerHeap);
     ReleaseD3D12Com(m_dx12Resources.scratchHeap);
+    ReleaseD3D12Com(m_dx12Resources.rtvHeap);
 #endif
     for (void* res : ownResources) {
         if (res) m_dx12StateTracker.Erase(res);
@@ -1319,6 +1366,15 @@ bool RenderTargetManager::IsColorCopyFormatCompatible(uint32_t srcFormat, uint32
 bool RenderTargetManager::ValidateImageTransfer(const VulkanImageMetadata& srcMeta,
                                                 const VulkanImageMetadata& dstMeta,
                                                 bool isBlit) {
+    // Defect #63: on the COPY path, unknown-format metadata (untracked/
+    // pre-hook images) must fail closed — format==0 previously skipped every
+    // class/sample check and the copy proceeded illegally. The BLIT path
+    // keeps its documented tolerance for unknown dst metadata (hardware
+    // format conversion; ShouldBlit... relies on it for untracked scene
+    // targets), with known-value checks still applied below.
+    if (!isBlit && (srcMeta.format == 0u || dstMeta.format == 0u)) {
+        return false;
+    }
     // 1. Usage flags (Item H-07): verify TRANSFER_SRC_BIT and TRANSFER_DST_BIT when usage is known
     if (srcMeta.usage != 0u && (srcMeta.usage & kVkImageUsageTransferSrcBit) == 0u) {
         return false;

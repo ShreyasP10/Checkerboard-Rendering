@@ -55,14 +55,17 @@ jobs:
             dxc -T cs_6_0 -E CSMain shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x.dxil
             dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_fp16.dxil
             dxc -T cs_6_0 -E CSMain -DCBR_NO_LDS=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_nolds.dxil
+            dxc -T vs_6_0 -E VSMain shaders/cbr_blit.hlsl -Fo shaders/spv/cbr_blit_vs.dxil
+            dxc -T ps_6_0 -E PSMain shaders/cbr_blit.hlsl -Fo shaders/spv/cbr_blit_ps.dxil
           else
             echo "::warning::dxc not installed on this runner; HLSL verified with the glslang front-end only"
           fi
       - name: Unit tests & headless Vulkan Lavapipe compute test
         env:
           VK_LOADER_DEBUG: error
+          CBR_STRICT_HEADLESS: "1"
         run: |
-          cmake -S . -B build-tests -DCBR_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build-tests -DCBR_BUILD_TESTS=ON -DCBR_REQUIRE_SHADERS=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build build-tests --target cbr_tests cbr_engine_tests cbr_vulkan_headless
           ctest --test-dir build-tests --output-on-failure -V
       - name: Upload compiled SPIR-V shaders
@@ -89,6 +92,14 @@ jobs:
             echo "Checking src/$f.cpp..."
             x86_64-w64-mingw32-g++ -std=c++20 -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -Werror -Wno-error=cast-function-type -Iinclude -Ivendor/minhook/include src/$f.cpp
           done
+          # Defect #7: also syntax-check the test translation units (incl. the
+          # Windows-only WARP test headers) so Windows branches compile in CI.
+          for f in test_core test_engine test_vulkan_headless; do
+            echo "Checking tests/$f.cpp..."
+            x86_64-w64-mingw32-g++ -std=c++20 -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -Werror -Wno-error=cast-function-type -Iinclude -Ivendor/minhook/include tests/$f.cpp
+          done
+          echo "Checking tests/test_dx12_pipeline.cpp..."
+          x86_64-w64-mingw32-g++ -std=c++20 -fsyntax-only -Wall -Wextra -Wpedantic -Wshadow -Werror -Wno-error=cast-function-type -DCBR_DEFAULT_SHADER_DIR='"shaders"' -DCBR_SOURCE_SHADER_DIR='"shaders"' -Iinclude tests/test_dx12_pipeline.cpp
 
   windows-release:
     needs: [tests-and-shaders, windows-syntax-check]
@@ -124,14 +135,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $dxc -T cs_6_0 -E CSMain -D CBR_NO_LDS=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/cbr_temporal_1x_nolds.dxil
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $dxc -T vs_6_0 -E VSMain shaders/cbr_blit.hlsl -Fo shaders/cbr_blit_vs.dxil
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $dxc -T ps_6_0 -E PSMain shaders/cbr_blit.hlsl -Fo shaders/cbr_blit_ps.dxil
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Configure
-        run: cmake -S . -B build -A x64
+        run: cmake -S . -B build -A x64 -DCBR_REQUIRE_SHADERS=ON
       - name: Build (Release, MSVC hardening flags)
         run: cmake --build build --config Release
       - name: Build & run DX12 WARP pipeline test (0 validation errors required)
         shell: pwsh
         run: |
-          cmake -S . -B build-dxtest -A x64 -DCBR_BUILD_TESTS=ON
+          cmake -S . -B build-dxtest -A x64 -DCBR_BUILD_TESTS=ON -DCBR_REQUIRE_SHADERS=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-dxtest --config Release --target cbr_dx12_warp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

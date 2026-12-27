@@ -167,6 +167,10 @@ static void TestConfigClampWarnings(const fs::path& dir) {
     CHECK(logText.find("Clamped DepthTolerance") != std::string::npos);
     CHECK(logText.find("Clamped HistoryWeight") != std::string::npos);
     ConfigManager::Get().Modify([](CBRConfig& cfg) { cfg = CBRConfig{}; });
+    // Defect #15: restore the singleton logger (level + file) so later tests
+    // do not inherit Warning-level/shut-down state from this test.
+    Logger::Get().SetMinLevel(LogLevel::Info);
+    Logger::Get().Initialize(dir / "cbr.log");
 }
 
 static void TestConfigMissingFileAndRoundTrip(const fs::path& dir) {
@@ -352,6 +356,14 @@ static void TestJitter() {
     j.Update(2);
     j.ApplyJitterToProjection(persistent, true);
     CHECK(std::fabs(persistent[8] - orig[8]) < 1e-7f);
+
+    // P0-5: Strategy-B sentinel shiftDir==0 must yield no viewport shift.
+    CHECK(cbr::GetQuarterViewportShiftX(1u, 0) == 0.0f);
+    CHECK(cbr::GetQuarterViewportShiftX(0u, 0) == 0.0f);
+    CHECK(cbr::GetQuarterViewportShiftX(1u, 1) == -0.5f);
+    CHECK(cbr::GetQuarterViewportShiftX(1u, -1) == 0.5f);
+    CHECK(cbr::GetQuarterViewportShiftX(0u, 1) == 0.0f);
+    CHECK(cbr::GetQuarterViewportShiftX(2u, -1) == 0.0f);
 
     // M-NEW-08: JitterManager::GetQuarterViewportShiftX must match checkerboard_mapping.h::GetQuarterViewportShiftX
     for (int dir : { 1, -1 }) {
@@ -934,7 +946,9 @@ static void TestReconstructionPass(const fs::path& dir) {
     }
     const auto loaded = pass.LoadSpvFile(validSpv);
     CHECK(loaded.size() == 4);
-    CHECK(loaded[0] == 0x07230203);
+    if (loaded.size() == 4) { // Defect #14: never index past a failed load
+        CHECK(loaded[0] == 0x07230203);
+    }
 
     // 3. Deferred Vulkan initialization with null device (mock test environment)
     pass.Shutdown();
@@ -1216,8 +1230,31 @@ static void TestDx12Support() {
     CHECK(!rtm.HasDX12TrackedState(&resA));
 }
 
+static void TestShippedConfig() {
+    // Defect #20: the shipped cbr.ini must load cleanly through the real
+    // parser (drift between shipped config and defaults is otherwise
+    // structurally undetectable). Requires CBR_SOURCE_DIR from CMake.
+#ifdef CBR_SOURCE_DIR
+    const fs::path shipped = fs::path(CBR_SOURCE_DIR) / "cbr.ini";
+    CHECK(fs::exists(shipped));
+    if (fs::exists(shipped)) {
+        CHECK(ConfigManager::Get().Load(shipped));
+        const auto cfg = ConfigManager::Get().GetConfig();
+        CHECK(cfg.targetWidth == 3840u);
+        CHECK(cfg.targetHeight == 2160u);
+        CHECK(cfg.msaaSamples == 2u);
+        CHECK(cfg.depthConvention == DepthConvention::Reversed);
+        // Restore defaults for later tests that assume them.
+        ConfigManager::Get().Modify([](CBRConfig& c) { c = CBRConfig{}; });
+    }
+#endif
+}
+
 int main() {
-    const fs::path dir = fs::temp_directory_path() / "cbr_tests";
+    // Defect #16: unique temp dir per run (no collisions/stale fixtures).
+    const auto runSuffix = std::to_string(static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    const fs::path dir = fs::temp_directory_path() / ("cbr_tests_" + runSuffix);
     fs::create_directories(dir);
 
     TestConfigHardening(dir);
@@ -1236,6 +1273,7 @@ int main() {
     TestPatternScanner();
     TestCrashHandler(dir);
     TestDx12Support();
+    TestShippedConfig();
 
     fs::remove_all(dir);
     if (g_failures == 0) {

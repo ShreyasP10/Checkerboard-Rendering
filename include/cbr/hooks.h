@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include "cbr/config.h"
 
 namespace cbr {
@@ -30,6 +31,9 @@ private:
     HookManager() = default;
     ~HookManager() = default;
 
+    // P0-6/#54: serializes MinHook lifecycle (Initialize/Install/Uninstall/
+    // Shutdown) so MH_Uninitialize can never race MH_CreateHook/EnableHook.
+    mutable std::mutex m_lifecycleMutex;
     std::atomic<bool> m_ownsMinHook{ false };
     std::atomic<bool> m_vulkanHooked{ false };
     std::atomic<bool> m_dx12Hooked{ false };

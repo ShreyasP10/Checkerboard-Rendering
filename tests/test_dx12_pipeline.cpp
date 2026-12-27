@@ -990,6 +990,98 @@ void TestMsaaReconstruct(Fixture& fx) {
         std::printf("  debug7 center R=%.3f (identical samples => ~0)\n", center);
         CHECK(center < 0.2f, "debug7 identical samples must be near zero (got %.3f)", center);
     }
+
+    // P0-4: graphics blit of the 1x history into the 2x MSAA target
+    // (CopyTextureRegion across sample counts is illegal), then resolve and
+    // verify the parity-1 mask landed in the MSAA resource.
+    {
+        std::printf("[test] P0-4 MSAA blit copy-back\n");
+        const std::vector<uint8_t> blitVs = LoadShaderDxil("cbr_blit_vs.dxil");
+        const std::vector<uint8_t> blitPs = LoadShaderDxil("cbr_blit_ps.dxil");
+        CHECK(!blitVs.empty() && !blitPs.empty(), "cbr_blit VS/PS DXIL must exist (DXC build required)");
+        if (!blitVs.empty() && !blitPs.empty()) {
+            // Root signature: single SRV table (t0).
+            D3D12_DESCRIPTOR_RANGE blitSrvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
+            D3D12_ROOT_PARAMETER blitParams[1]{};
+            blitParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            blitParams[0].DescriptorTable = { 1, &blitSrvRange };
+            D3D12_ROOT_SIGNATURE_DESC blitRsDesc{};
+            blitRsDesc.NumParameters = 1;
+            blitRsDesc.pParameters = blitParams;
+            ComPtr<ID3DBlob> blitRsBlob;
+            ComPtr<ID3DBlob> blitRsErr;
+            CHECK(SUCCEEDED(D3D12SerializeRootSignature(&blitRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blitRsBlob, &blitRsErr)),
+                  "blit root signature serialization");
+            ComPtr<ID3D12RootSignature> blitRootSig;
+            CHECK(SUCCEEDED(fx.device->CreateRootSignature(0, blitRsBlob->GetBufferPointer(), blitRsBlob->GetBufferSize(), IID_PPV_ARGS(&blitRootSig))),
+                  "blit root signature creation");
+
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC gpso{};
+            gpso.pRootSignature = blitRootSig.Get();
+            gpso.VS = { blitVs.data(), blitVs.size() };
+            gpso.PS = { blitPs.data(), blitPs.size() };
+            gpso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            gpso.SampleMask = 0xFFFFFFFFu;
+            gpso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            gpso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            gpso.RasterizerState.DepthClipEnable = TRUE;
+            gpso.RasterizerState.MultisampleEnable = TRUE;
+            gpso.DepthStencilState.DepthEnable = FALSE;
+            gpso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            gpso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            gpso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            gpso.NumRenderTargets = 1;
+            gpso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            gpso.SampleDesc.Count = 2;
+            ComPtr<ID3D12PipelineState> blitPso;
+            CHECK(SUCCEEDED(fx.device->CreateGraphicsPipelineState(&gpso, IID_PPV_ARGS(&blitPso))),
+                  "blit graphics PSO creation (2x MSAA RTV)");
+
+            // RTV heap + RTV for the MSAA color target.
+            D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+            rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+            rtvHeapDesc.NumDescriptors = 1;
+            ComPtr<ID3D12DescriptorHeap> rtvHeap;
+            CHECK(SUCCEEDED(fx.device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap))), "blit RTV heap creation");
+            auto rtvCpu = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+            fx.device->CreateRenderTargetView(colorMsaa.Get(), nullptr, rtvCpu);
+
+            // Source SRV for the parity-1 history write (histColors[0]).
+            fx.Transition(histColors[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            fx.CreateSrv(histColors[0], DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, 20);
+            fx.Transition(colorMsaa.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+            ID3D12DescriptorHeap* blitHeaps[] = { fx.srvHeap.Get(), fx.samplerHeap.Get() };
+            fx.cmdList->SetDescriptorHeaps(2, blitHeaps);
+            fx.cmdList->SetGraphicsRootSignature(blitRootSig.Get());
+            fx.cmdList->SetPipelineState(blitPso.Get());
+            fx.cmdList->SetGraphicsRootDescriptorTable(0, fx.SrvGpuAt(20));
+            D3D12_VIEWPORT blitVp{ 0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH), 0.0f, 1.0f };
+            fx.cmdList->RSSetViewports(1, &blitVp);
+            D3D12_RECT blitRect{ 0, 0, static_cast<LONG>(outW), static_cast<LONG>(outH) };
+            fx.cmdList->RSSetScissorRects(1, &blitRect);
+            fx.cmdList->OMSetRenderTargets(1, &rtvCpu, FALSE, nullptr);
+            fx.cmdList->DrawInstanced(3, 1, 0, 0);
+            fx.Transition(colorMsaa.Get(), D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+
+            auto resolveDst = fx.CreateTex(outW, outH, DXGI_FORMAT_R16G16B16A16_FLOAT, 1,
+                                           D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+            fx.cmdList->ResolveSubresource(resolveDst.Get(), 0, colorMsaa.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            fx.ExecuteAndWait();
+            fx.CountValidationErrors("msaa-blit");
+
+            std::vector<uint8_t> blitted = fx.Readback(resolveDst.Get(), outW, outH, DXGI_FORMAT_R16G16B16A16_FLOAT, 8);
+            if (!blitted.empty()) {
+                const float b00 = ReadHalf(blitted, 0, 0);
+                const float b10 = ReadHalf(blitted, 1, 0);
+                std::printf("  blit parity1 mask in MSAA: (0,0)=%.3f (1,0)=%.3f\n", b00, b10);
+                CHECK(std::fabs(b00 - 0.05f) < 0.05f, "blitted mask (0,0) must be inactive parity1 (got %.3f)", b00);
+                CHECK(std::fabs(b10 - 1.0f) < 0.05f, "blitted mask (1,0) must be active parity1 (got %.3f)", b10);
+                CHECK(AllFiniteHalfPixels(blitted, outW, outH), "blitted MSAA content must be finite");
+            }
+            fx.CountValidationErrors("msaa-blit-readback");
+        }
+    }
 }
 
 void TestSwapchainResize(Fixture& fx) {

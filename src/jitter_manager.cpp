@@ -118,6 +118,13 @@ void JitterManager::Update(uint32_t frameIndex) {
 
 float JitterManager::GetQuarterViewportShiftX(uint32_t frameIndex) const {
     const auto config = ConfigManager::Get().GetConfig();
+    // Defect #39: Strategy B uses a stationary viewport (hardware sample
+    // locations); mirroring Update(), never shift on top of it (A+B combined
+    // double-covers 50% and uncovers 50% of pixels).
+    if (config.samplingStrategy == SamplingStrategy::StrategyB &&
+        !ReconstructionPass::Get().IsForcingStrategyA()) {
+        return 0.0f;
+    }
     const float dir = (config.jitterDirection < 0) ? -1.0f : 1.0f;
     if (!(frameIndex & 1u)) return 0.0f;
     // Odd frame shifts viewport by -0.5 * dir quarter-res px so samples land at u_target = 2*(qx + sx) + dir
@@ -141,14 +148,17 @@ void JitterManager::ApplyJitterToProjection(float* projMatrix4x4, bool isVulkan)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
 
-        // Detect rapid FOV changes (e.g. scoping / sniper zoom > 5 degrees per frame)
-        if (m_lastProj0 > 0.0f && cur0 > 0.0f) {
+        // Detect rapid FOV changes (e.g. scoping / sniper zoom > 5 degrees per frame).
+        // Defect #41: only compare against the baseline of the SAME matrix;
+        // alternating cameras must not trip the >8% test against each other.
+        if (m_lastProj0Matrix == projMatrix4x4 && m_lastProj0 > 0.0f && cur0 > 0.0f) {
             const float fovDeltaRatio = std::abs(cur0 - m_lastProj0) / m_lastProj0;
             if (fovDeltaRatio > 0.08f) {
                 resetHistory = true;
             }
         }
         m_lastProj0 = cur0;
+        m_lastProj0Matrix = projMatrix4x4;
 
         const uint32_t phase = (m_currentJitter.x != 0.0f) ? 1u : 0u;
         const auto offset = isVulkan ? m_cachedProjectionOffsetVk[phase] : m_cachedProjectionOffsetDx[phase];
@@ -222,9 +232,10 @@ void JitterManager::RemoveJitterFromProjection(float* projMatrix4x4, bool /*isVu
         return;
     }
 
-    projMatrix4x4[8] -= m_lastAppliedOffset.first;
-    projMatrix4x4[9] -= m_lastAppliedOffset.second;
-    m_lastAppliedOffset = { 0.0f, 0.0f };
+    // Defect #40: this matrix was never tracked/applied — subtracting the
+    // tracked matrix's offset would corrupt an uninvolved camera matrix and
+    // desync tracked state. Leave it (and the applied-state) untouched.
+    (void)projMatrix4x4;
 }
 
 bool JitterManager::IsProjectionJitterApplied(const float* projMatrix4x4, uint32_t frameIndex, bool isVulkan) const {
@@ -250,17 +261,19 @@ bool JitterManager::IsProjectionJitterApplied(const float* projMatrix4x4, uint32
 void JitterManager::SetProjectionJitter(float* outMatrix4x4, const float* inUnjitteredMatrix4x4, bool isVulkan) const {
     if (!outMatrix4x4 || !inUnjitteredMatrix4x4) return;
 
+    // Defect #43: hold m_mutex across offset selection + copy + modify so a
+    // concurrent ApplyJitterToProjection cannot interleave on the same
+    // buffer and double-apply. (This helper stays stateless by design: it
+    // does not mark applied-state; callers must not feed its output back
+    // into ApplyJitterToProjection as a fresh base.)
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const uint32_t phase = (m_currentJitter.x != 0.0f) ? 1u : 0u;
+    const auto offset = isVulkan ? m_cachedProjectionOffsetVk[phase] : m_cachedProjectionOffsetDx[phase];
+
     if (outMatrix4x4 != inUnjitteredMatrix4x4) {
         for (int i = 0; i < 16; ++i) {
             outMatrix4x4[i] = inUnjitteredMatrix4x4[i];
         }
-    }
-
-    std::pair<float, float> offset;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        const uint32_t phase = (m_currentJitter.x != 0.0f) ? 1u : 0u;
-        offset = isVulkan ? m_cachedProjectionOffsetVk[phase] : m_cachedProjectionOffsetDx[phase];
     }
 
     const float baseIn8 = (std::fabs(inUnjitteredMatrix4x4[8]) < 0.015f) ? 0.0f : inUnjitteredMatrix4x4[8];

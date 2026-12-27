@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iomanip>
 #include <mutex>
+#include <thread>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -29,8 +30,12 @@ namespace cbr {
 namespace {
 
 std::atomic<LPTOP_LEVEL_EXCEPTION_FILTER> g_previousFilter{ nullptr };
+// P0-6: changed while a crash report is being written; Uninstall drains it
+// before releasing pfn/handle state. Manual incr/decr (MSVC __try forbids
+// RAII destructors inside the guarded region).
+std::atomic<uint32_t> g_filterInFlight{ 0 };
 std::filesystem::path        g_crashLogDirectory;
-HANDLE                       g_hCrashLogFile = INVALID_HANDLE_VALUE;
+std::atomic<HANDLE>          g_hCrashLogFile{ INVALID_HANDLE_VALUE };
 HANDLE                       g_hMainLogFile  = INVALID_HANDLE_VALUE;
 constexpr size_t             kMaxCrashDumpPathLength = 1024;
 wchar_t                      g_dumpPathW[kMaxCrashDumpPathLength] = { 0 };
@@ -212,8 +217,10 @@ void AppendToReport(char* buf, size_t bufSize, size_t& offset, const char* forma
 }
 
 LONG WINAPI CBRUnhandledExceptionFilter(EXCEPTION_POINTERS* pEx) {
+    g_filterInFlight.fetch_add(1, std::memory_order_acq_rel);
     if (!pEx || !pEx->ExceptionRecord) {
         LPTOP_LEVEL_EXCEPTION_FILTER prevFilter = g_previousFilter.load(std::memory_order_acquire);
+        g_filterInFlight.fetch_sub(1, std::memory_order_acq_rel);
         return prevFilter ? prevFilter(pEx) : EXCEPTION_CONTINUE_SEARCH;
     }
 
@@ -305,10 +312,14 @@ LONG WINAPI CBRUnhandledExceptionFilter(EXCEPTION_POINTERS* pEx) {
         "=================================================================\n");
 
     // 1. Output to dedicated cbr_crash.log via pre-opened handle (or fallback direct handle)
-    if (g_hCrashLogFile != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(g_hCrashLogFile, reportBuf, static_cast<DWORD>(offset), &written, nullptr);
-        FlushFileBuffers(g_hCrashLogFile);
+    {
+        // Defect #36: load atomically; uninstall detaches (INVALID) before closing.
+        HANDLE crashLog = g_hCrashLogFile.load(std::memory_order_acquire);
+        if (crashLog != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(crashLog, reportBuf, static_cast<DWORD>(offset), &written, nullptr);
+            FlushFileBuffers(crashLog);
+        }
     }
 
     // 2. Output to cbr.log via pre-opened handle without touching Logger mutex or heap
@@ -333,6 +344,7 @@ LONG WINAPI CBRUnhandledExceptionFilter(EXCEPTION_POINTERS* pEx) {
 #endif
 
     LPTOP_LEVEL_EXCEPTION_FILTER prevFilter = g_previousFilter.load(std::memory_order_acquire);
+    g_filterInFlight.fetch_sub(1, std::memory_order_acq_rel);
     if (prevFilter) {
         return prevFilter(pEx);
     }
@@ -353,9 +365,9 @@ void CrashHandler::Install(const std::filesystem::path& logDirectory) {
 
     // Pre-open handles to cbr_crash.log and cbr.log for zero-allocation, deadlock-free crash writing
     const std::filesystem::path crashLog = logDirectory / "cbr_crash.log";
-    g_hCrashLogFile = CreateFileW(crashLog.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                  nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (g_hCrashLogFile == INVALID_HANDLE_VALUE) {
+    g_hCrashLogFile.store(CreateFileW(crashLog.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr), std::memory_order_release);
+    if (g_hCrashLogFile.load(std::memory_order_acquire) == INVALID_HANDLE_VALUE) {
         CBR_LOG_WARN("CrashHandler: could not pre-open cbr_crash.log in %s (err=%lu).",
                      logDirectory.string().c_str(), GetLastError());
     }
@@ -410,27 +422,63 @@ void CrashHandler::RefreshModuleCache() {
 
 void CrashHandler::Uninstall() {
     if (!m_installed.exchange(false, std::memory_order_acq_rel)) return;
-    SetUnhandledExceptionFilter(g_previousFilter.exchange(nullptr, std::memory_order_acq_rel));
-
+    // Defect #35: only restore the previous filter if OUR filter is still the
+    // active one; if another handler was installed after us, leave it alone
+    // (restoring ours would silently unlink their handler).
     {
+        // Portable chain check (GetUnhandledExceptionFilter is not declared
+        // by all MinGW header configurations): reinstalling our own filter
+        // returns the previously active one, telling us whether we are still
+        // current without a window where another handler is unlinked.
+        LPTOP_LEVEL_EXCEPTION_FILTER prevFilter = g_previousFilter.exchange(nullptr, std::memory_order_acq_rel);
+        LPTOP_LEVEL_EXCEPTION_FILTER before = SetUnhandledExceptionFilter(&CBRUnhandledExceptionFilter);
+        if (before == &CBRUnhandledExceptionFilter) {
+            SetUnhandledExceptionFilter(prevFilter); // we were current: restore predecessor
+        } else {
+            // Another handler was installed after us: put THEIRS back.
+            SetUnhandledExceptionFilter(before ? before : prevFilter);
+            CBR_LOG_WARN("CrashHandler: another exception filter was installed after CBR; leaving it active.");
+        }
+    }
+    // P0-6: drain any in-flight crash report before releasing state it uses
+    // (module cache, dbghelp, log handles). Bounded wait; on timeout the
+    // library/handles are intentionally leaked rather than freed under a
+    // live filter invocation.
+    bool filterDrained = false;
+    for (int spin = 0; spin < 2000; ++spin) {
+        if (g_filterInFlight.load(std::memory_order_acquire) == 0u) { filterDrained = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!filterDrained) {
+        CBR_LOG_WARN("CrashHandler uninstall: crash filter still in flight (count=%u); leaving dbghelp/handles intact.",
+                     g_filterInFlight.load(std::memory_order_acquire));
+    }
+
+    // Defect #36: atomically detach the crash-log handle before closing it so
+    // a racing crash filter drops its write instead of using a closed handle.
+    g_hCrashLogFile.store(INVALID_HANDLE_VALUE, std::memory_order_release);
+    g_pfnMiniDumpWriteDump.store(nullptr, std::memory_order_release);
+
+    if (filterDrained) {
         std::lock_guard<std::mutex> lock(g_moduleCacheMutex);
         g_moduleCacheCount[0].store(0, std::memory_order_release);
         g_moduleCacheCount[1].store(0, std::memory_order_release);
     }
 
-    g_pfnMiniDumpWriteDump.store(nullptr, std::memory_order_release);
-    if (g_hDbgHelp) {
+    if (filterDrained && g_hDbgHelp) {
         FreeLibrary(g_hDbgHelp);
         g_hDbgHelp = nullptr;
     }
 
-    if (g_hCrashLogFile != INVALID_HANDLE_VALUE) {
-        CloseHandle(g_hCrashLogFile);
-        g_hCrashLogFile = INVALID_HANDLE_VALUE;
-    }
-    if (g_hMainLogFile != INVALID_HANDLE_VALUE) {
-        CloseHandle(g_hMainLogFile);
-        g_hMainLogFile = INVALID_HANDLE_VALUE;
+    if (filterDrained) {
+        HANDLE crashLog = g_hCrashLogFile.exchange(INVALID_HANDLE_VALUE, std::memory_order_acq_rel);
+        if (crashLog != INVALID_HANDLE_VALUE) {
+            CloseHandle(crashLog);
+        }
+        if (g_hMainLogFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(g_hMainLogFile);
+            g_hMainLogFile = INVALID_HANDLE_VALUE;
+        }
     }
     g_dumpPathW[0] = L'\0';
 

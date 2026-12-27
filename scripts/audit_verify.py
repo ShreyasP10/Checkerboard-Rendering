@@ -232,9 +232,16 @@ def verify_test_counts():
     print(f"Strategy B Hardware Test Points: {strat_b_points} points")
     assert strat_b_points == 196
 
-    # Velocity coordinate test cases across 5 resolutions:
-    # 5 resolutions * (8 xs * 8 ys - duplicates) = 272
-    print(f"Velocity Coordinate Shift & Clamp Cases: 272 cases")
+    # Velocity coordinate test cases: replicate the exact loop nest of
+    # check_shader_mapping.test_velocity_coord_mapping (Defect #19: the old
+    # hardcoded "272" was stale/fabricated; the real count is computed here).
+    vel_cases = 0
+    for tw, th in [(3840, 2160), (3800, 1920), (2560, 1440), (1920, 1080), (2, 2)]:
+        xs = sorted({0, 1, tw // 4, tw // 2, max(0, tw - 2), tw - 1})
+        ys = sorted({0, 1, th // 4, th // 2, max(0, th - 2), th - 1})
+        vel_cases += len(xs) * len(ys) * 2 * 2  # parities x shift_dirs(1,-1)
+    print(f"Velocity Coordinate Shift & Clamp Cases: {vel_cases} cases")
+    assert vel_cases == 592, vel_cases
 
     print("  -> PASS: All arithmetic counts verified exactly.\n")
 

@@ -1,9 +1,11 @@
 #include "cbr/hooks.h"
 #include "cbr/hooks_fsr2.h"
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <vector>
 #include <MinHook.h>
 #include "cbr/cbr_engine.h"
@@ -71,6 +73,22 @@ PFN_IUnknownRelease           g_Original_IUnknownRelease = nullptr;
 std::atomic<uint64_t>         g_dx12GraphicsPsoCount{ 0 };
 
 std::mutex         g_dx12HookMutex;
+// P0-6: in-flight detour tracking for drain-before-remove teardown.
+std::atomic<bool>     g_dx12ShuttingDown{ false };
+std::atomic<uint64_t> g_dx12InFlight{ 0 };
+struct ScopedDx12HookGuard {
+    ScopedDx12HookGuard() { g_dx12InFlight.fetch_add(1, std::memory_order_acq_rel); }
+    ~ScopedDx12HookGuard() { g_dx12InFlight.fetch_sub(1, std::memory_order_acq_rel); }
+    ScopedDx12HookGuard(const ScopedDx12HookGuard&) = delete;
+    ScopedDx12HookGuard& operator=(const ScopedDx12HookGuard&) = delete;
+};
+bool DrainDx12HookInFlight(uint32_t timeoutMs) {
+    for (uint32_t spin = 0; spin < timeoutMs; ++spin) {
+        if (g_dx12InFlight.load(std::memory_order_acquire) == 0u) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return g_dx12InFlight.load(std::memory_order_acquire) == 0u;
+}
 std::mutex         g_dx12InitMutex;
 std::vector<void*> g_HookedDX12Targets;
 std::atomic<void*> g_liveD3D12Device{ nullptr };
@@ -126,6 +144,7 @@ struct DX12CmdListSlot {
     std::atomic<void*>    lastGraphicsRootSig{ nullptr };
     std::atomic<void*>    lastComputeRootSig{ nullptr };
     std::atomic<bool>     hasHeapState{ false };
+    std::atomic<uint64_t> lastUseTick{ 0 }; // Defect #89: steal-oldest when the pool is full
     std::mutex            heapMutex;
     uint32_t              lastNumDescriptorHeaps{ 0 };
     void*                 lastDescriptorHeaps[8]{ nullptr };
@@ -133,34 +152,84 @@ struct DX12CmdListSlot {
 
 constexpr size_t kMaxDX12Slots = 64;
 static DX12CmdListSlot g_dx12Slots[kMaxDX12Slots];
+static std::atomic<uint64_t> g_dx12SlotTick{ 0 };
+// Defect #90: sentinel published BEFORE field reset; readers spin (bounded)
+// while a slot is mid-initialization instead of seeing the last owner's state.
+inline void* Dx12SlotInitializingSentinel() {
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+}
+
+inline void ResetDX12SlotFields(DX12CmdListSlot* slot) {
+    slot->viewportDownscaled.store(false, std::memory_order_relaxed);
+    slot->drawCount.store(0, std::memory_order_relaxed);
+    slot->lastPipelineState.store(nullptr, std::memory_order_relaxed);
+    slot->lastGraphicsRootSig.store(nullptr, std::memory_order_relaxed);
+    slot->lastComputeRootSig.store(nullptr, std::memory_order_relaxed);
+    if (slot->hasHeapState.exchange(false, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(slot->heapMutex);
+        slot->lastNumDescriptorHeaps = 0;
+        for (size_t j = 0; j < 8; ++j) slot->lastDescriptorHeaps[j] = nullptr;
+    }
+    slot->lastUseTick.store(g_dx12SlotTick.fetch_add(1, std::memory_order_relaxed) + 1u,
+                            std::memory_order_relaxed);
+}
 
 inline DX12CmdListSlot* GetOrCreateDX12Slot(void* cmdList) {
     if (!cmdList) return nullptr;
     const size_t start = (reinterpret_cast<uintptr_t>(cmdList) >> 4) % kMaxDX12Slots;
     for (size_t i = 0; i < kMaxDX12Slots; ++i) {
         size_t idx = (start + i) % kMaxDX12Slots;
-        if (g_dx12Slots[idx].cmdList.load(std::memory_order_relaxed) == cmdList) {
+        void* cur = g_dx12Slots[idx].cmdList.load(std::memory_order_acquire);
+        if (cur == Dx12SlotInitializingSentinel()) {
+            // Publisher is resetting this slot; spin briefly until it publishes.
+            for (int spin = 0; spin < 10000 && cur == Dx12SlotInitializingSentinel(); ++spin) {
+                std::this_thread::yield();
+                cur = g_dx12Slots[idx].cmdList.load(std::memory_order_acquire);
+            }
+        }
+        if (cur == cmdList) {
+            g_dx12Slots[idx].lastUseTick.store(
+                g_dx12SlotTick.fetch_add(1, std::memory_order_relaxed) + 1u,
+                std::memory_order_relaxed);
             return &g_dx12Slots[idx];
         }
     }
     for (size_t i = 0; i < kMaxDX12Slots; ++i) {
         size_t idx = (start + i) % kMaxDX12Slots;
         void* expected = nullptr;
-        if (g_dx12Slots[idx].cmdList.compare_exchange_strong(expected, cmdList, std::memory_order_acq_rel)) {
-            g_dx12Slots[idx].viewportDownscaled.store(false, std::memory_order_relaxed);
-            g_dx12Slots[idx].drawCount.store(0, std::memory_order_relaxed);
-            g_dx12Slots[idx].lastPipelineState.store(nullptr, std::memory_order_relaxed);
-            g_dx12Slots[idx].lastGraphicsRootSig.store(nullptr, std::memory_order_relaxed);
-            g_dx12Slots[idx].lastComputeRootSig.store(nullptr, std::memory_order_relaxed);
-            if (g_dx12Slots[idx].hasHeapState.exchange(false, std::memory_order_acq_rel)) {
-                std::lock_guard<std::mutex> lock(g_dx12Slots[idx].heapMutex);
-                g_dx12Slots[idx].lastNumDescriptorHeaps = 0;
-                for (size_t j = 0; j < 8; ++j) g_dx12Slots[idx].lastDescriptorHeaps[j] = nullptr;
-            }
+        // Defect #90: claim with sentinel, reset, THEN publish the real pointer.
+        if (g_dx12Slots[idx].cmdList.compare_exchange_strong(expected, Dx12SlotInitializingSentinel(),
+                                                             std::memory_order_acq_rel)) {
+            ResetDX12SlotFields(&g_dx12Slots[idx]);
+            g_dx12Slots[idx].cmdList.store(cmdList, std::memory_order_release);
             return &g_dx12Slots[idx];
         }
     }
-    return nullptr;
+    // Defect #89: pool full — steal the least-recently-used slot instead of
+    // silently stopping tracking (which disabled scene-pass detection).
+    size_t victimIdx = start;
+    uint64_t oldestTick = g_dx12Slots[start].lastUseTick.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < kMaxDX12Slots; ++i) {
+        size_t idx = (start + i) % kMaxDX12Slots;
+        void* cur = g_dx12Slots[idx].cmdList.load(std::memory_order_acquire);
+        if (cur == cmdList) {
+            return &g_dx12Slots[idx];
+        }
+        if (cur == Dx12SlotInitializingSentinel()) continue;
+        const uint64_t tick = g_dx12Slots[idx].lastUseTick.load(std::memory_order_relaxed);
+        if (tick < oldestTick) {
+            oldestTick = tick;
+            victimIdx = idx;
+        }
+    }
+    DX12CmdListSlot* victim = &g_dx12Slots[victimIdx];
+    void* prev = victim->cmdList.exchange(Dx12SlotInitializingSentinel(), std::memory_order_acq_rel);
+    if (prev == Dx12SlotInitializingSentinel()) {
+        return nullptr; // another thread is initializing the victim; give up this call
+    }
+    ResetDX12SlotFields(victim);
+    victim->cmdList.store(cmdList, std::memory_order_release);
+    return victim;
 }
 
 inline DX12CmdListSlot* FindDX12Slot(void* cmdList) {
@@ -168,7 +237,14 @@ inline DX12CmdListSlot* FindDX12Slot(void* cmdList) {
     const size_t start = (reinterpret_cast<uintptr_t>(cmdList) >> 4) % kMaxDX12Slots;
     for (size_t i = 0; i < kMaxDX12Slots; ++i) {
         size_t idx = (start + i) % kMaxDX12Slots;
-        if (g_dx12Slots[idx].cmdList.load(std::memory_order_relaxed) == cmdList) {
+        void* cur = g_dx12Slots[idx].cmdList.load(std::memory_order_acquire);
+        if (cur == Dx12SlotInitializingSentinel()) {
+            for (int spin = 0; spin < 10000 && cur == Dx12SlotInitializingSentinel(); ++spin) {
+                std::this_thread::yield();
+                cur = g_dx12Slots[idx].cmdList.load(std::memory_order_acquire);
+            }
+        }
+        if (cur == cmdList) {
             return &g_dx12Slots[idx];
         }
     }
@@ -194,6 +270,7 @@ inline void ReleaseDX12Slot(void* cmdList) {
 #endif
 
 long __stdcall Hooked_D3D12Present(void* swapChain, unsigned int syncInterval, unsigned int flags) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_D3D12Present) {
         return kHResultFail;
     }
@@ -216,6 +293,7 @@ long __stdcall Hooked_D3D12Present(void* swapChain, unsigned int syncInterval, u
 }
 
 long __stdcall Hooked_D3D12Present1(void* swapChain, unsigned int syncInterval, unsigned int flags, const void* pPresentParameters) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_D3D12Present1) {
         return kHResultFail;
     }
@@ -268,6 +346,7 @@ struct MinimalDxgiSwapChainDesc {
 };
 
 long __stdcall Hooked_D3D12CommandListReset(void* commandList, void* pAllocator, void* pInitialState) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (commandList) {
         ReleaseDX12Slot(commandList);
     }
@@ -278,6 +357,7 @@ long __stdcall Hooked_D3D12CommandListReset(void* commandList, void* pAllocator,
 #endif
 
 long __stdcall Hooked_D3D12ResizeBuffers(void* swapChain, unsigned int bufferCount, unsigned int width, unsigned int height, unsigned int newFormat, unsigned int swapChainFlags) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_D3D12ResizeBuffers) {
         return kHResultFail;
     }
@@ -321,6 +401,7 @@ long __stdcall Hooked_D3D12ResizeBuffers(void* swapChain, unsigned int bufferCou
 }
 
 long __stdcall Hooked_D3D12ResizeBuffers1(void* swapChain, unsigned int bufferCount, unsigned int width, unsigned int height, unsigned int newFormat, unsigned int swapChainFlags, const void* pColorSpace, const void* pCreationFlags) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_D3D12ResizeBuffers1) {
         return kHResultFail;
     }
@@ -569,6 +650,7 @@ inline void RestoreDX12GameState(DX12CmdListSlot* slot, void* commandList) {
 }
 
 ULONG __stdcall Hooked_IUnknownRelease(void* obj) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_IUnknownRelease) return 0;
     const unsigned long result = g_Original_IUnknownRelease(obj);
     if (result == 0u && obj) {
@@ -686,6 +768,7 @@ inline void TryCaptureRenderTarget(void* resource, bool isDepth) {
 } // namespace
 
 void __stdcall Hooked_D3D12CreateRenderTargetView(void* device, void* pResource, const void* pDesc, uint64_t destDescriptor) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (g_Original_D3D12CreateRenderTargetView) {
         g_Original_D3D12CreateRenderTargetView(device, pResource, pDesc, destDescriptor);
     }
@@ -696,6 +779,7 @@ void __stdcall Hooked_D3D12CreateRenderTargetView(void* device, void* pResource,
 }
 
 void __stdcall Hooked_D3D12CreateDepthStencilView(void* device, void* pResource, const void* pDesc, uint64_t destDescriptor) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (g_Original_D3D12CreateDepthStencilView) {
         g_Original_D3D12CreateDepthStencilView(device, pResource, pDesc, destDescriptor);
     }
@@ -706,6 +790,7 @@ void __stdcall Hooked_D3D12CreateDepthStencilView(void* device, void* pResource,
 }
 
 long __stdcall Hooked_D3D12CreateGraphicsPipelineState(void* device, const void* pDesc, const GUID* riid, void** ppvObject) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_D3D12CreateGraphicsPipelineState) return kHResultFail;
     const long result = g_Original_D3D12CreateGraphicsPipelineState(device, pDesc, riid, ppvObject);
     if (result >= 0) {
@@ -718,6 +803,7 @@ long __stdcall Hooked_D3D12CreateGraphicsPipelineState(void* device, const void*
 }
 
 void __stdcall Hooked_D3D12ResourceBarrier(void* commandList, unsigned int numBarriers, const void* pBarriers) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (pBarriers && numBarriers > 0u && CBREngine::Get().IsEnabled()) {
         try {
             const auto* barriers = static_cast<const MinimalDx12Barrier*>(pBarriers);
@@ -737,6 +823,7 @@ void __stdcall Hooked_D3D12ResourceBarrier(void* commandList, unsigned int numBa
 }
 
 long __stdcall Hooked_D3D12Close(void* commandList) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (commandList && CBREngine::Get().IsEnabled() && IsDx12AttachmentCaptureReady()) {
         try {
             DX12CmdListSlot* slot = FindDX12Slot(commandList);
@@ -754,6 +841,7 @@ long __stdcall Hooked_D3D12Close(void* commandList) {
 }
 
 void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int numCommandLists, void* const* ppCommandLists) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     bool isDirectQueue = false;
     if (commandQueue && CBREngine::Get().IsEnabled()) {
         try {
@@ -828,6 +916,7 @@ void __stdcall Hooked_D3D12ExecuteCommandLists(void* commandQueue, unsigned int 
 }
 
 void __stdcall Hooked_D3D12RSSetViewports(void* commandList, unsigned int numViewports, const void* pViewports) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_D3D12RSSetViewports) return;
 
     if (!IsDx12AttachmentCaptureReady() || !pViewports || numViewports == 0 || !CBREngine::Get().IsEnabled()) {
@@ -879,6 +968,7 @@ void __stdcall Hooked_D3D12RSSetViewports(void* commandList, unsigned int numVie
 }
 
 void __stdcall Hooked_D3D12RSSetScissorRects(void* commandList, unsigned int numRects, const void* pRects) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_D3D12RSSetScissorRects) return;
 
     if (!IsDx12AttachmentCaptureReady() || !pRects || numRects == 0 || !CBREngine::Get().IsEnabled()) {
@@ -904,6 +994,7 @@ void __stdcall Hooked_D3D12RSSetScissorRects(void* commandList, unsigned int num
 }
 
 void __stdcall Hooked_D3D12SetPipelineState(void* commandList, void* pPipelineState) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (CBREngine::Get().IsEnabled() && commandList) {
         DX12CmdListSlot* slot = GetOrCreateDX12Slot(commandList);
         if (slot) {
@@ -916,6 +1007,7 @@ void __stdcall Hooked_D3D12SetPipelineState(void* commandList, void* pPipelineSt
 }
 
 void __stdcall Hooked_D3D12SetDescriptorHeaps(void* commandList, unsigned int numDescriptorHeaps, void* const* ppDescriptorHeaps) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (CBREngine::Get().IsEnabled() && commandList) {
         DX12CmdListSlot* slot = GetOrCreateDX12Slot(commandList);
         if (slot) {
@@ -934,6 +1026,7 @@ void __stdcall Hooked_D3D12SetDescriptorHeaps(void* commandList, unsigned int nu
 }
 
 void __stdcall Hooked_D3D12SetComputeRootSignature(void* commandList, void* pRootSignature) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (CBREngine::Get().IsEnabled() && commandList) {
         DX12CmdListSlot* slot = GetOrCreateDX12Slot(commandList);
         if (slot) {
@@ -946,6 +1039,7 @@ void __stdcall Hooked_D3D12SetComputeRootSignature(void* commandList, void* pRoo
 }
 
 void __stdcall Hooked_D3D12SetGraphicsRootSignature(void* commandList, void* pRootSignature) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (CBREngine::Get().IsEnabled() && commandList) {
         DX12CmdListSlot* slot = GetOrCreateDX12Slot(commandList);
         if (slot) {
@@ -958,6 +1052,7 @@ void __stdcall Hooked_D3D12SetGraphicsRootSignature(void* commandList, void* pRo
 }
 
 void __stdcall Hooked_D3D12OMSetRenderTargets(void* commandList, unsigned int numRTDescriptors, const void* pRTDescriptors, int rtsSingleHandleToRange, const void* pDepthDescriptor) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (CBREngine::Get().IsEnabled() && commandList) {
         try {
             // If an intercepted scene pass just finished drawing on this open command list and is now switching targets,
@@ -987,6 +1082,7 @@ void __stdcall Hooked_D3D12OMSetRenderTargets(void* commandList, unsigned int nu
 }
 
 void __stdcall Hooked_D3D12DrawInstanced(void* commandList, unsigned int vertexCount, unsigned int instanceCount, unsigned int startVertex, unsigned int startInstance) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (CBREngine::Get().IsEnabled()) {
         DX12CmdListSlot* slot = FindDX12Slot(commandList);
         if (slot) {
@@ -999,6 +1095,7 @@ void __stdcall Hooked_D3D12DrawInstanced(void* commandList, unsigned int vertexC
 }
 
 void __stdcall Hooked_D3D12DrawIndexedInstanced(void* commandList, unsigned int indexCount, unsigned int instanceCount, unsigned int startIndex, int baseVertex, unsigned int startInstance) {
+    ScopedDx12HookGuard hookGuard; // P0-6 in-flight tracking
     if (CBREngine::Get().IsEnabled()) {
         DX12CmdListSlot* slot = FindDX12Slot(commandList);
         if (slot) {
@@ -1014,6 +1111,7 @@ void __stdcall Hooked_D3D12DrawIndexedInstanced(void* commandList, unsigned int 
 } // namespace
 
 bool HookManager::InstallDX12Hooks() {
+    std::lock_guard<std::mutex> lifecycleLock(m_lifecycleMutex); // P0-6/#54: serialize vs Shutdown/MH_Uninitialize
 #if defined(_WIN32)
     HMODULE d3d12Module = GetModuleHandleA("d3d12.dll");
     HMODULE dxgiModule  = GetModuleHandleA("dxgi.dll");
@@ -1120,9 +1218,23 @@ bool HookManager::InstallDX12Hooks() {
         if (!target) return false;
         mhStatus = MH_CreateHook(target, detour, original);
         if (mhStatus == MH_OK || mhStatus == MH_ERROR_ALREADY_CREATED) {
+            // Defect #88 (mirrors Vulkan M-13): another overlay may have
+            // created the hook first; MH_CreateHook then does not write
+            // ppOriginal. Fall back to the bare target so wrappers call the
+            // real function instead of dereferencing null and dropping game
+            // calls (Present returning E_FAIL, dropped Draw/RSSet calls).
+            if (original && !*original) *original = target;
             MH_EnableHook(target);
-            std::lock_guard<std::mutex> lock(g_dx12HookMutex);
-            g_HookedDX12Targets.push_back(target);
+            {
+                std::lock_guard<std::mutex> lock(g_dx12HookMutex);
+                bool alreadyTracked = false;
+                for (void* existing : g_HookedDX12Targets) {
+                    if (existing == target) { alreadyTracked = true; break; }
+                }
+                if (!alreadyTracked) {
+                    g_HookedDX12Targets.push_back(target);
+                }
+            }
             CBR_LOG_INFO("MinHook: Successfully detoured %s (at 0x%p).", name, target);
             return true;
         }
@@ -1256,12 +1368,28 @@ bool HookManager::InstallDX12Hooks() {
 }
 
 void HookManager::UninstallDX12Hooks() {
-    if (m_dx12Hooked.load()) {
-        CBR_LOG_INFO("Restoring original DXGI/DX12 VMT hooks.");
+    // P0-6: disable first, drain in-flight detours, only then remove
+    // trampolines and null originals. On timeout, leave disabled
+    // trampolines intact (retryable) instead of freeing under live threads.
+    g_dx12ShuttingDown.store(true, std::memory_order_release);
+    std::vector<void*> targetsCopy;
+    {
         std::lock_guard<std::mutex> lock(g_dx12HookMutex);
+        targetsCopy = g_HookedDX12Targets;
+    }
+    if (m_dx12Hooked.load() || !targetsCopy.empty()) {
+        for (void* target : targetsCopy) {
+            if (target) MH_DisableHook(target);
+        }
+        if (!DrainDx12HookInFlight(2000u)) {
+            CBR_LOG_WARN("UninstallDX12Hooks: in-flight detours did not drain (count=%llu); leaving disabled trampolines intact for retry.",
+                         static_cast<unsigned long long>(g_dx12InFlight.load(std::memory_order_acquire)));
+            return;
+        }
+        std::lock_guard<std::mutex> lock(g_dx12HookMutex);
+        CBR_LOG_INFO("Restoring original DXGI/DX12 VMT hooks.");
         for (void* target : g_HookedDX12Targets) {
             if (target) {
-                MH_DisableHook(target);
                 MH_RemoveHook(target);
             }
         }

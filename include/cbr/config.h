@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <string>
 
+#include <cmath>
 #include <mutex>
 #include "cbr/limits.h"
 
@@ -135,6 +136,21 @@ public:
     void UpdateConfig(const CBRConfig& config) {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_config = config;
+        // Defect #52: sanitize invariants that shader consumers assume
+        // (finite floats, debugView in [0,7]) regardless of the caller.
+        auto sanitizeFloat = [](float v, float fallback) {
+            return std::isfinite(v) ? v : fallback;
+        };
+        m_config.historyWeight = sanitizeFloat(m_config.historyWeight, 0.90f);
+        m_config.depthTolerance = sanitizeFloat(m_config.depthTolerance, 0.010f);
+        m_config.mipLodBias = sanitizeFloat(m_config.mipLodBias, -1.0f);
+        m_config.velocityScaleX = sanitizeFloat(m_config.velocityScaleX, 1.0f);
+        m_config.velocityScaleY = sanitizeFloat(m_config.velocityScaleY, 1.0f);
+        m_config.depthNear = sanitizeFloat(m_config.depthNear, 0.1f);
+        m_config.depthFar = sanitizeFloat(m_config.depthFar, 0.0f);
+        m_config.sharpeningStrength = sanitizeFloat(m_config.sharpeningStrength, 0.0f);
+        m_config.jitterCompensation = sanitizeFloat(m_config.jitterCompensation, 0.0f);
+        if (m_config.debugView > 7u) m_config.debugView = 7u;
     }
     template<typename Fn>
     void Modify(Fn&& fn) {

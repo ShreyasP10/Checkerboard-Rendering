@@ -106,6 +106,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
             HANDLE hThread = CreateThread(nullptr, 0, CBRInitThread, nullptr, 0, nullptr);
             if (hThread) {
                 CloseHandle(hThread);
+            } else {
+                // Defect #29: never fail silently — the loader may never call
+                // CBR_PluginInit, leaving the mod permanently inert.
+                CBR_LOG_ERROR("DllMain: CreateThread failed (error=%lu); background init aborted. CBR_PluginInit remains available for loaders that call it.", GetLastError());
             }
             break;
         }

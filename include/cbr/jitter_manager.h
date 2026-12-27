@@ -67,6 +67,7 @@ private:
     std::pair<float, float> m_cachedProjectionOffsetVk[2]{};
     std::pair<float, float> m_cachedProjectionOffsetDx[2]{};
     mutable float                   m_lastProj0{ 0.0f };
+    mutable const float*            m_lastProj0Matrix{ nullptr }; // Defect #41: FOV baseline owner
     mutable const float*            m_trackedProjMatrix{ nullptr };
     mutable std::pair<float, float> m_baseProjOffset{ 0.0f, 0.0f };
     mutable std::pair<float, float> m_expectedJitteredProj{ 0.0f, 0.0f };

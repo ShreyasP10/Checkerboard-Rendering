@@ -14,6 +14,8 @@
 #include "cbr/ui_overlay.h"
 
 #include <atomic>
+#include <cmath>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -166,9 +168,10 @@ static void RunVulkanTests() {
     const OverlayMetrics metrics = ui.GetCurrentMetrics();
     CHECK(metrics.targetWidth == 3840 && metrics.targetHeight == 2160);
     CHECK(metrics.cbrEnabled == true);
-    // VRAM footprint at 4K (B10G11R11 history + RGBA8 presentOut) is 237.30 MiB (248.83 MB)
-    CHECK(metrics.vramFootprintMiB > 230.0);
-    CHECK(metrics.vramFootprintMB > 240.0);
+    // VRAM footprint at 4K (B10G11R11 history + RGBA8 presentOut) is exactly
+    // 248,832,000 B = 237.30 MiB / 248.83 MB. Defect #15: exact-range assert.
+    CHECK(std::fabs(metrics.vramFootprintMiB - 237.30) < 0.05);
+    CHECK(std::fabs(metrics.vramFootprintMB - 248.83) < 0.05);
     CHECK(metrics.lastReconDurationMs > 0.0f);
 
     // Default HUD callback runs cleanly when visible before custom override (Item H-04)
@@ -364,6 +367,12 @@ static void RunDx12Tests() {
     CHECK(text.find("2X MSAA CBR") != std::string::npos);
     CHECK(text.find("FP16:") != std::string::npos);
     CHECK(text.find("ZC:") != std::string::npos);
+
+    // P0-7: anti-cheat latch is one-way. Placed last because the latch is
+    // process-lifetime by design (nothing after this may re-enable CBR).
+    e.MarkAntiCheatBlocked();
+    e.SetEnabled(true);
+    CHECK(!e.IsEnabled());
 }
 
 static void RunAutoTests() {
@@ -380,7 +389,10 @@ int main(int argc, char** argv) {
     const bool autoMode = (argc > 1 && std::strcmp(argv[1], "auto") == 0);
     const bool dx12Mode = (argc > 1 && std::strcmp(argv[1], "dx12") == 0);
 
-    const fs::path dir = fs::temp_directory_path() / (autoMode ? "cbr_engine_tests_auto" : (dx12Mode ? "cbr_engine_tests_dx12" : "cbr_engine_tests"));
+    // Defect #16: unique temp dir per run.
+    const auto runSuffix = std::to_string(static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    const fs::path dir = fs::temp_directory_path() / (std::string(autoMode ? "cbr_engine_tests_auto" : (dx12Mode ? "cbr_engine_tests_dx12" : "cbr_engine_tests")) + "_" + runSuffix);
     fs::create_directories(dir);
     {
         std::ofstream f(dir / "cbr.ini");

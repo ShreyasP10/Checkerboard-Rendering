@@ -6,7 +6,6 @@
 #include "cbr/reconstruction_pass.h"
 #include "cbr/render_target_manager.h"
 
-#include <MinHook.h>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -15,6 +14,7 @@
 #include <thread>
 
 #if defined(_WIN32)
+#include <MinHook.h> // Defect #55: MinHook headers are Windows-only; keep the TU portable
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -412,12 +412,25 @@ void RemoveFsr2Hooks() {
     if (g_fsr2HookInstalled.exchange(false, std::memory_order_acq_rel) && g_fsr2DispatchTarget) {
         void* target = g_fsr2DispatchTarget;
         g_fsr2DispatchTarget = nullptr;
+        // P0-6 order: disable first (no new detour entries), drain in-flight
+        // detours, and only then remove the trampoline / null the original.
+        // Nulling the original BEFORE the drain let a thread that loaded it
+        // afterwards drop the game's FSR 2 call (returned -1).
         MH_DisableHook(target);
-        g_Original_ffxFsr2ContextDispatch.store(nullptr, std::memory_order_release);
-        for (int spin = 0; spin < 200 && g_fsr2InFlight.load(std::memory_order_acquire) != 0u; ++spin) {
+        bool drained = false;
+        for (int spin = 0; spin < 2000; ++spin) {
+            if (g_fsr2InFlight.load(std::memory_order_acquire) == 0u) { drained = true; break; }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        MH_RemoveHook(target);
+        if (drained) {
+            MH_RemoveHook(target);
+            g_Original_ffxFsr2ContextDispatch.store(nullptr, std::memory_order_release);
+        } else {
+            // Forced-exit path: leave the (disabled) trampoline and original
+            // intact rather than freeing them under a live detour thread.
+            CBR_LOG_WARN("RemoveFsr2Hooks: drain timed out (inFlight=%u); leaving disabled trampoline intact.",
+                         g_fsr2InFlight.load(std::memory_order_acquire));
+        }
     }
 #endif
 }

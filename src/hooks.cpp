@@ -29,6 +29,7 @@ GraphicsApi HookManager::DetectLoadedApi() const {
 }
 
 bool HookManager::Initialize() {
+    std::lock_guard<std::mutex> lifecycleLock(m_lifecycleMutex); // P0-6/#54
 #if defined(_WIN32)
     MH_STATUS status = MH_Initialize();
     if (status == MH_OK) {
@@ -47,6 +48,7 @@ bool HookManager::Initialize() {
 }
 
 void HookManager::Shutdown() {
+    std::lock_guard<std::mutex> lifecycleLock(m_lifecycleMutex); // P0-6/#54
     RemoveFsr2Hooks();
     UninstallVulkanHooks();
     UninstallDX12Hooks();
