@@ -99,6 +99,7 @@ typedef void  (*PFN_vkGetPhysicalDeviceProperties)(void* physicalDevice, void* p
 typedef void  (*PFN_vkGetPhysicalDeviceMemoryProperties)(void* physicalDevice, void* pMemoryProperties);
 typedef void  (*PFN_vkCmdResolveImage)(void* commandBuffer, void* srcImage, uint32_t srcImageLayout, void* dstImage, uint32_t dstImageLayout, uint32_t regionCount, const void* pRegions);
 typedef int   (*PFN_vkBeginCommandBuffer)(void* commandBuffer, const void* pBeginInfo);
+typedef int   (*PFN_vkEndCommandBuffer)(void* commandBuffer);
 typedef void  (*PFN_vkCmdExecuteCommands)(void* commandBuffer, uint32_t commandBufferCount, void* const* pCommandBuffers);
 typedef void  (*PFN_vkCmdBeginRendering)(void* commandBuffer, const void* pRenderingInfo);
 typedef void  (*PFN_vkCmdEndRendering)(void* commandBuffer);
@@ -157,10 +158,15 @@ PFN_vkGetPhysicalDeviceProperties           g_Original_vkGetPhysicalDeviceProper
 PFN_vkGetPhysicalDeviceMemoryProperties     g_Original_vkGetPhysicalDeviceMemoryProperties = nullptr;
 PFN_vkCmdResolveImage                       g_Original_vkCmdResolveImage = nullptr;
 PFN_vkBeginCommandBuffer                    g_Original_vkBeginCommandBuffer = nullptr;
+PFN_vkEndCommandBuffer                      g_Original_vkEndCommandBuffer = nullptr;
 PFN_vkCmdExecuteCommands                    g_Original_vkCmdExecuteCommands = nullptr;
 PFN_vkCmdDispatch                           g_Original_vkCmdDispatch = nullptr;
 PFN_vkCmdBlitImage                          g_Original_vkCmdBlitImage = nullptr;
 static std::atomic<void*>                   g_pendingResolveColorImage{ nullptr };
+// Defect #66: depth-format recreation is deferred to the next BeginCommandBuffer
+// (never mid-recording inside EndRenderPass capture).
+static std::atomic<bool>                    g_pendingDepthRecreate{ false };
+static std::atomic<uint32_t>                g_pendingDepthFormat{ 0 };
 static std::atomic<bool>                    g_sampleRateShadingActive{ false };
 static std::atomic<bool>                    g_extSampleLocationsActive{ false };
 static std::atomic<uint32_t>                g_samplerTotalCount{ 0 };
@@ -226,6 +232,7 @@ void  Hooked_vkCmdEndRendering(void* commandBuffer);
 void  Hooked_vkCmdBeginRenderingKHR(void* commandBuffer, const void* pRenderingInfo);
 void  Hooked_vkCmdEndRenderingKHR(void* commandBuffer);
 int   Hooked_vkBeginCommandBuffer(void* commandBuffer, const void* pBeginInfo);
+int   Hooked_vkEndCommandBuffer(void* commandBuffer);
 void  Hooked_vkCmdExecuteCommands(void* commandBuffer, uint32_t commandBufferCount, void* const* pCommandBuffers);
 void  Hooked_vkCmdDraw(void* commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
 void  Hooked_vkCmdDrawIndexed(void* commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance);
@@ -1129,6 +1136,7 @@ struct PassSlot {
     std::atomic<uint32_t> depthFinalLayout{ 3 };
     std::atomic<uint32_t> velocityFinalLayout{ 2 };
     std::atomic<uint32_t> fbSamples{ 0 }; // P1-07: framebuffer sample count for sample-location gating
+    std::atomic<bool>     cbOpen{ false }; // Defect #86: CB between Begin/EndCommandBuffer (never steal)
     std::atomic<bool>     colorIsSwapchain{ false };
     std::atomic<bool>     rpCandidateGeometryPass{ true };
     std::atomic<bool>     nativeQuarterPass{ false };
@@ -1304,6 +1312,7 @@ inline void ResetPassSlotState(PassSlot& slot) {
     slot.lastFrame.store(0u, std::memory_order_relaxed);
     slot.isCandidateActive.store(false, std::memory_order_relaxed);
     slot.drawCount.store(0, std::memory_order_relaxed);
+    slot.cbOpen.store(false, std::memory_order_relaxed); // Defect #86
     slot.hasSavedViewport.store(false, std::memory_order_relaxed);
     slot.hasSavedScissor.store(false, std::memory_order_relaxed);
     slot.hasIndirectCountDraws.store(false, std::memory_order_relaxed);
@@ -1350,7 +1359,7 @@ inline PassSlot* GetOrCreatePassSlot(void* cmdBuffer) {
     for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
         size_t idx = (startIdx + i) % kMaxTrackedPassSlots;
         const uint32_t slotFrame = g_passSlots[idx].lastFrame.load(std::memory_order_relaxed);
-        if (curFrame > slotFrame + 4u) {
+        if (curFrame > slotFrame + 4u && !g_passSlots[idx].cbOpen.load(std::memory_order_acquire)) { // Defect #86: never steal a still-open CB
             void* expected = g_passSlots[idx].cmdBuffer.load(std::memory_order_acquire);
             if (expected && g_passSlots[idx].cmdBuffer.compare_exchange_strong(expected, cmdBuffer, std::memory_order_acq_rel)) {
                 ResetPassSlotState(g_passSlots[idx]);
@@ -2032,6 +2041,24 @@ void Hooked_vkDestroySwapchainKHR(void* device, void* swapchain, const void* pAl
         if (!retiredImages.empty()) {
             {
                 std::lock_guard<std::mutex> attLock(g_attachmentMutex);
+                // Defect #74: purge framebuffers referencing retired images
+                // (directly or via their views) before any handle reuse.
+                for (auto fit = g_framebuffers.begin(); fit != g_framebuffers.end(); ) {
+                    bool touchesRetired = false;
+                    for (void* att : fit->second.attachments) {
+                        if (!att) continue;
+                        if (std::find(retiredImages.begin(), retiredImages.end(), att) != retiredImages.end()) {
+                            touchesRetired = true; break;
+                        }
+                        auto vit = g_imageViews.find(att);
+                        if (vit != g_imageViews.end() &&
+                            std::find(retiredImages.begin(), retiredImages.end(), vit->second.image) != retiredImages.end()) {
+                            touchesRetired = true; break;
+                        }
+                    }
+                    if (touchesRetired) fit = g_framebuffers.erase(fit);
+                    else ++fit;
+                }
                 for (void* img : retiredImages) {
                     if (img) {
                         g_images.erase(img);
@@ -2182,6 +2209,40 @@ int Hooked_vkCreateImage(void* device, const MinimalVkImageCreateInfo* pCreateIn
             }
             if ((augmentedInfo.usage & kVkImageUsageDepthAttBit) != 0u) {
                 extraUsage |= kVkImageUsageTransferSrcBit;
+            }
+        }
+        // Defect #83: only augment when the format actually supports the
+        // requested TRANSFER usage bits (queried, not assumed); otherwise
+        // fall through to the untouched create info.
+        if ((extraUsage & ~augmentedInfo.usage) != 0u) {
+            bool formatSupportsTransfer = false;
+            if (void* physDevForFmt = g_activePhysicalDevice.load(std::memory_order_acquire)) {
+                struct FmtPropsMin { uint32_t linearTilingFeatures; uint32_t optimalTilingFeatures; uint32_t bufferFeatures; };
+                using PFN_GetFormatProps = void (*)(void*, uint32_t, FmtPropsMin*);
+                PFN_GetFormatProps pfnFmt = nullptr;
+#if defined(_WIN32)
+                if (HMODULE vkMod = GetModuleHandleA("vulkan-1.dll")) {
+                    pfnFmt = reinterpret_cast<PFN_GetFormatProps>(
+                        reinterpret_cast<void*>(GetProcAddress(vkMod, "vkGetPhysicalDeviceFormatProperties")));
+                }
+#endif
+                if (!pfnFmt && g_Original_vkGetInstanceProcAddr) {
+                    pfnFmt = reinterpret_cast<PFN_GetFormatProps>(
+                        reinterpret_cast<void*>(g_Original_vkGetInstanceProcAddr(nullptr, "vkGetPhysicalDeviceFormatProperties")));
+                }
+                if (pfnFmt) {
+                    FmtPropsMin props{};
+                    pfnFmt(physDevForFmt, augmentedInfo.format, &props);
+                    constexpr uint32_t kFeatTransferSrc = 0x00004000u; // VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+                    constexpr uint32_t kFeatTransferDst = 0x00008000u; // VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+                    uint32_t needed = 0;
+                    if ((extraUsage & kVkImageUsageTransferSrcBit) != 0u && (augmentedInfo.usage & kVkImageUsageTransferSrcBit) == 0u) needed |= kFeatTransferSrc;
+                    if ((extraUsage & kVkImageUsageTransferDstBit) != 0u && (augmentedInfo.usage & kVkImageUsageTransferDstBit) == 0u) needed |= kFeatTransferDst;
+                    formatSupportsTransfer = (needed == 0u) || ((props.optimalTilingFeatures & needed) == needed);
+                }
+            }
+            if (!formatSupportsTransfer) {
+                extraUsage = 0u; // fall through to the untouched original create below
             }
         }
         if ((extraUsage & ~augmentedInfo.usage) != 0u) {
@@ -2877,28 +2938,14 @@ inline bool PrepareAndCopyQuarterInputs(void* commandBuffer,
              depthMetaPre.format == 129u || depthMetaPre.format == 130u) &&
             curRes.quarterDepth.format != 0u &&
             depthMetaPre.format != curRes.quarterDepth.format) {
-            void* activeDev = rtm.GetVulkanDevice();
-            if (!activeDev) activeDev = g_activeDevice.load(std::memory_order_acquire);
-            void* physDev = g_activePhysicalDevice.load(std::memory_order_acquire);
-            CBR_LOG_INFO("Depth format mismatch (scene=%u vs quarterDepth=%u); recreating Vulkan resources & descriptors (F-01).",
+            // Defect #66: never destroy/recreate resources mid-recording.
+            // Defer to the next vkBeginCommandBuffer (see consumer there);
+            // this frame fails open (no barriers/copies recorded yet).
+            g_pendingDepthFormat.store(depthMetaPre.format, std::memory_order_release);
+            g_pendingDepthRecreate.store(true, std::memory_order_release);
+            CBR_LOG_INFO("Depth format mismatch (scene=%u vs quarterDepth=%u); deferring Vulkan resource recreation to next BeginCommandBuffer (F-01).",
                          depthMetaPre.format, curRes.quarterDepth.format);
-            rtm.SetPreferredVulkanDepthFormat(depthMetaPre.format);
-            if (activeDev) {
-                ReconstructionPass::Get().InvalidateDescriptorBindings();
-            }
-            if (activeDev && rtm.CreateVulkanResources(activeDev, physDev)) {
-                ReconstructionPass::Get().ResetLayoutTransitions();
-                ReconstructionPass::Get().InitializeVulkan(activeDev, physDev);
-                const auto& newRes = rtm.GetVulkanResources();
-                ReconstructionPass::Get().UpdateVulkanPingPongDescriptors(
-                    newRes.quarterColor.view, newRes.quarterDepth.view,
-                    newRes.historyColor[0].view, newRes.historyDepth[0].view,
-                    newRes.historyColor[1].view, newRes.historyDepth[1].view,
-                    newRes.velocity.view,
-                    newRes.outputColor.view, newRes.outputDepth.view,
-                    newRes.linearSampler, newRes.pointSampler
-                );
-            }
+            return false;
         }
     }
 
@@ -3220,6 +3267,7 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                     zeroCopyEligible,
                     velFmt,
                     zeroCopyVelEligible)) {
+                rollbackConsumed(); // Defect #81: failed composite must not poison the frame
                 return;
             }
             if (UIOverlay::Get().IsVisible() && ReconstructionPass::Get().IsHudReady()) {
@@ -3273,6 +3321,7 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
                 resolved.colorImage, resolved.colorInitialLayout,
                 hasGuide,
                 encodeSrgb)) {
+            rollbackConsumed(); // Defect #81
             return;
         }
 
@@ -3562,6 +3611,13 @@ inline void HandleBeginRenderingCommon(void* commandBuffer, const void* pRenderi
                     std::memcpy(&depthAtt, info.pDepthAttachment, sizeof(depthAtt));
                     if (depthAtt.imageView) dynViews.push_back(depthAtt.imageView);
                 }
+                if (info.pStencilAttachment) {
+                    // Defect #84: include stencil views so stencil-bound passes classify correctly.
+                    MinimalVkRenderingAttachmentInfo stencilAtt{};
+                    std::memcpy(&stencilAtt, info.pStencilAttachment, sizeof(stencilAtt));
+                    if (stencilAtt.imageView) dynViews.push_back(stencilAtt.imageView);
+                    if (stencilAtt.resolveImageView) dynViews.push_back(stencilAtt.resolveImageView);
+                }
             }
 
             ResolvedSceneAttachments resolved{};
@@ -3602,13 +3658,50 @@ inline void HandleBeginRenderingCommon(void* commandBuffer, const void* pRenderi
     FinalizeCandidatePassBegin(commandBuffer, q);
 }
 
+int Hooked_vkEndCommandBuffer(void* commandBuffer) {
+    ScopedVulkanHookGuard hookGuard; // P0-6 in-flight tracking
+    if (!g_Original_vkEndCommandBuffer) return kVkErrorInitializationFailed;
+    if (commandBuffer) {
+        if (PassSlot* slot = GetOrCreatePassSlot(commandBuffer)) {
+            slot->cbOpen.store(false, std::memory_order_release); // Defect #86: CB closed, slot stealable again
+        }
+    }
+    return g_Original_vkEndCommandBuffer(commandBuffer);
+}
+
 int Hooked_vkBeginCommandBuffer(void* commandBuffer, const void* pBeginInfo) {
     ScopedVulkanHookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_vkBeginCommandBuffer) return kVkErrorInitializationFailed;
 
     if (commandBuffer && CBREngine::Get().IsEnabled()) {
+        // Defect #66 consumer: perform the deferred depth-format recreation
+        // here (between frames, before any recording into this CB).
+        if (g_pendingDepthRecreate.exchange(false, std::memory_order_acq_rel)) {
+            const uint32_t pendingFmt = g_pendingDepthFormat.load(std::memory_order_acquire);
+            void* activeDev = RenderTargetManager::Get().GetVulkanDevice();
+            if (!activeDev) activeDev = g_activeDevice.load(std::memory_order_acquire);
+            void* physDev = g_activePhysicalDevice.load(std::memory_order_acquire);
+            if (activeDev && pendingFmt != 0u) {
+                CBR_LOG_INFO("Deferred depth-format recreation (fmt=%u) at BeginCommandBuffer.", pendingFmt);
+                RenderTargetManager::Get().SetPreferredVulkanDepthFormat(pendingFmt);
+                ReconstructionPass::Get().InvalidateDescriptorBindings();
+                if (RenderTargetManager::Get().CreateVulkanResources(activeDev, physDev)) {
+                    ReconstructionPass::Get().ResetLayoutTransitions();
+                    ReconstructionPass::Get().InitializeVulkan(activeDev, physDev);
+                    const auto& newRes = RenderTargetManager::Get().GetVulkanResources();
+                    ReconstructionPass::Get().UpdateVulkanPingPongDescriptors(
+                        newRes.quarterColor.view, newRes.quarterDepth.view,
+                        newRes.historyColor[0].view, newRes.historyDepth[0].view,
+                        newRes.historyColor[1].view, newRes.historyDepth[1].view,
+                        newRes.velocity.view,
+                        newRes.outputColor.view, newRes.outputDepth.view,
+                        newRes.linearSampler, newRes.pointSampler);
+                }
+            }
+        }
         RenderTargetManager::Get().ResetVulkanCommandBufferLayouts(commandBuffer);
         if (PassSlot* slot = GetOrCreatePassSlot(commandBuffer)) {
+            slot->cbOpen.store(true, std::memory_order_release); // Defect #86: CB is now open
             slot->hasMatchingExtent.store(false, std::memory_order_relaxed);
             slot->viewportDownscaled.store(false, std::memory_order_relaxed);
             slot->nativeQuarterPass.store(false, std::memory_order_relaxed);
@@ -4868,6 +4961,7 @@ inline const VkHookEntry* GetDeviceVkHooks(size_t& outCount) {
         { "vkCmdBeginRenderingKHR",             reinterpret_cast<void*>(&Hooked_vkCmdBeginRenderingKHR),             reinterpret_cast<void**>(&g_Original_vkCmdBeginRenderingKHR),             false },
         { "vkCmdEndRenderingKHR",               reinterpret_cast<void*>(&Hooked_vkCmdEndRenderingKHR),               reinterpret_cast<void**>(&g_Original_vkCmdEndRenderingKHR),               false },
         { "vkBeginCommandBuffer",               reinterpret_cast<void*>(&Hooked_vkBeginCommandBuffer),               reinterpret_cast<void**>(&g_Original_vkBeginCommandBuffer),               false },
+        { "vkEndCommandBuffer",                 reinterpret_cast<void*>(&Hooked_vkEndCommandBuffer),                 reinterpret_cast<void**>(&g_Original_vkEndCommandBuffer),                 false },
         { "vkCmdExecuteCommands",               reinterpret_cast<void*>(&Hooked_vkCmdExecuteCommands),               reinterpret_cast<void**>(&g_Original_vkCmdExecuteCommands),               false },
         { "vkCmdResolveImage",                  reinterpret_cast<void*>(&Hooked_vkCmdResolveImage),                  reinterpret_cast<void**>(&g_Original_vkCmdResolveImage),                  false },
         { "vkCmdDispatch",                      reinterpret_cast<void*>(&Hooked_vkCmdDispatch),                      reinterpret_cast<void**>(&g_Original_vkCmdDispatch),                      false },

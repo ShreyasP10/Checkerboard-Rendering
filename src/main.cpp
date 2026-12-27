@@ -99,17 +99,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
             const auto modDir = GetModuleDirectoryPath(hModule);
             cbr::CBREngine::Get().SetModuleDirectory(modDir);
 
-            // NOTE: CreateThread under the loader lock can deadlock. This is tolerated
-            // only because the module is pinned and the thread touches just CBR singletons.
-            // Preferred path is the loader calling CBR_PluginInit (no thread); this thread
-            // is a fallback for loaders that only map the DLL.
-            HANDLE hThread = CreateThread(nullptr, 0, CBRInitThread, nullptr, 0, nullptr);
-            if (hThread) {
-                CloseHandle(hThread);
-            } else {
+            // Defect #28: QueueUserWorkItem instead of CreateThread under the
+            // loader lock — the work item runs on a threadpool thread after
+            // the loader lock is released, avoiding the classic DllMain
+            // CreateThread deadlock. Preferred path remains CBR_PluginInit.
+            if (!QueueUserWorkItem(&CBRInitThread, nullptr, WT_EXECUTEDEFAULT)) {
                 // Defect #29: never fail silently — the loader may never call
                 // CBR_PluginInit, leaving the mod permanently inert.
-                CBR_LOG_ERROR("DllMain: CreateThread failed (error=%lu); background init aborted. CBR_PluginInit remains available for loaders that call it.", GetLastError());
+                CBR_LOG_ERROR("DllMain: QueueUserWorkItem failed (error=%lu); background init aborted. CBR_PluginInit remains available for loaders that call it.", GetLastError());
             }
             break;
         }

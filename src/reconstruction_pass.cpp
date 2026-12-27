@@ -970,6 +970,11 @@ CBRCameraUniforms ReconstructionPass::BuildCameraUniforms(bool consumeHistoryRes
         u.hasCameraMatrices = 0u;
     }
     u.reservedPad = 0u;
+    // Defect #100: bit 6 tells HLSL shaders ICtCp is intended (mirrors the
+    // Vulkan specialization-constant gate; unused by GLSL).
+    if (cfg.colorSpace == ColorSpace::ICtCp) {
+        u.reservedPad |= 64u;
+    }
     if (consumeHistoryReset && RenderTargetManager::Get().ConsumeForceHistoryReset()) {
         u.reservedPad |= 16u;
     }
@@ -1370,6 +1375,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     }
 
     m_pipeline = pipeline;
+    m_pipelineColorSpace = static_cast<int>(ConfigManager::Get().GetConfig().colorSpace); // Defect #100
     m_pipelineLayout = pipelineLayout;
     m_descriptorSetLayout = descriptorSetLayout;
 
@@ -2165,7 +2171,10 @@ bool ReconstructionPass::InitializeVulkan(void* vkDevice, void* vkPhysicalDevice
     }
 
     // Reuse existing pipeline if already initialized on the same device (dimensions are resolution-independent)
-    if (m_initialized.load() && m_pipeline != nullptr && m_device == vkDevice) {
+    // Defect #100: colorSpace is baked in via specialization — a runtime toggle
+    // must recreate the pipeline instead of silently clamping in RGB.
+    if (m_initialized.load() && m_pipeline != nullptr && m_device == vkDevice &&
+        m_pipelineColorSpace == static_cast<int>(ConfigManager::Get().GetConfig().colorSpace)) {
         return true;
     }
 

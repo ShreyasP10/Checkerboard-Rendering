@@ -365,6 +365,23 @@ void RenderTargetManager::Initialize(uint32_t width, uint32_t height) {
     // Item M-06: Auxiliary output storage color and depth are omitted because reconstruction writes directly
     // to alternating history targets; saves ~95 MiB at 4K.
     const size_t total = qColor + qDepth + histColor + histDepth + presentGuideBytes;
+    // Defect #71: extent change invalidates existing GPU resources (they were
+    // sized for the old dims). Destroy BEFORE storing the new dims so copies
+    // can never target old-sized images with new extents.
+    {
+        bool extentChanged = false;
+        {
+            std::shared_lock<std::shared_mutex> lock(m_mutex);
+            extentChanged = m_initialized.load(std::memory_order_acquire) &&
+                            (m_dims.fullWidth != dims.fullWidth || m_dims.fullHeight != dims.fullHeight);
+        }
+        if (extentChanged) {
+            CBR_LOG_INFO("RenderTargetManager: extent changed %ux%u -> %ux%u; destroying stale GPU resources (epoch invalidation).",
+                         m_dims.fullWidth, m_dims.fullHeight, dims.fullWidth, dims.fullHeight);
+            DestroyVulkanResources();
+            DestroyDX12Resources();
+        }
+    }
     {
         std::unique_lock<std::shared_mutex> lock(m_mutex);
         m_dims = dims;
@@ -832,8 +849,18 @@ void RenderTargetManager::SetVulkanImageLayout(void* vkImage, uint32_t newLayout
 void RenderTargetManager::SetVulkanImageLayoutForCmdBuffer(void* cmdBuffer, void* vkImage, uint32_t newLayout) {
     if (cmdBuffer && vkImage) {
         std::unique_lock<std::shared_mutex> lock(m_mutex);
-        if (m_layoutByCmdBuffer.size() > 256u) m_layoutByCmdBuffer.clear(); // bound growth; global fallback covers misses
+        if (m_layoutByCmdBuffer.find(cmdBuffer) == m_layoutByCmdBuffer.end()) {
+            m_layoutCbOrder.push_back(cmdBuffer);
+        }
         m_layoutByCmdBuffer[cmdBuffer][vkImage] = newLayout;
+        // Defect #77: FIFO eviction of the oldest CBs instead of clearing the
+        // whole map (which dropped live CBs' layouts to the global fallback).
+        while (m_layoutByCmdBuffer.size() > 256u && !m_layoutCbOrder.empty()) {
+            void* oldest = m_layoutCbOrder.front();
+            m_layoutCbOrder.pop_front();
+            if (oldest == cmdBuffer) continue;
+            m_layoutByCmdBuffer.erase(oldest);
+        }
     }
     SetVulkanImageLayout(vkImage, newLayout); // global last-writer fallback
 }

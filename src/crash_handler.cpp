@@ -63,11 +63,17 @@ std::mutex                   g_moduleCacheMutex;
 CachedModuleEntry            g_moduleCache[2][kMaxCachedModules]{};
 std::atomic<size_t>          g_moduleCacheCount[2]{};
 std::atomic<uint32_t>        g_activeModuleCacheIdx{ 0 };
+// Defect #37: per-buffer sequence locks. Writer increments to odd before
+// filling and back to even after publishing; crash-path readers copy an
+// entry then re-validate the sequence (retry on change) so a second
+// refresh can never tear the entry being formatted.
+std::atomic<uint64_t>        g_moduleCacheSeq[2]{};
 
 void PopulateModuleCacheSafe() {
     std::lock_guard<std::mutex> lock(g_moduleCacheMutex);
     const uint32_t curIdx = g_activeModuleCacheIdx.load(std::memory_order_acquire) & 1u;
     const uint32_t nextIdx = 1u - curIdx;
+    g_moduleCacheSeq[nextIdx].fetch_add(1, std::memory_order_acq_rel); // odd: write in progress
     size_t count = 0;
 
     HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
@@ -94,6 +100,7 @@ void PopulateModuleCacheSafe() {
     }
 
     g_moduleCacheCount[nextIdx].store(count, std::memory_order_release);
+    g_moduleCacheSeq[nextIdx].fetch_add(1, std::memory_order_release); // even: stable snapshot ready
     g_activeModuleCacheIdx.store(nextIdx, std::memory_order_release);
 }
 
@@ -132,15 +139,30 @@ void FormatModuleAndOffset(void* address, char* outBuf, size_t outSize) {
     }
 
     const uintptr_t targetAddr = reinterpret_cast<uintptr_t>(address);
-    const uint32_t idx = g_activeModuleCacheIdx.load(std::memory_order_acquire) & 1u;
-    const size_t count = g_moduleCacheCount[idx].load(std::memory_order_acquire);
-    for (size_t i = 0; i < count; ++i) {
-        const auto& mod = g_moduleCache[idx][i];
-        if (targetAddr >= mod.base && targetAddr < mod.end) {
-            const uintptr_t offset = targetAddr - mod.base;
-            std::snprintf(outBuf, outSize, "%s + 0x%zX [Base: 0x%zX]", mod.name, offset, mod.base);
+    // Defect #37: seqlock-guarded snapshot copy (bounded retries, then fall through).
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const uint32_t idx = g_activeModuleCacheIdx.load(std::memory_order_acquire) & 1u;
+        const uint64_t seqBefore = g_moduleCacheSeq[idx].load(std::memory_order_acquire);
+        if ((seqBefore & 1ull) != 0ull) continue; // writer mid-refresh
+        const size_t count = g_moduleCacheCount[idx].load(std::memory_order_acquire);
+        bool found = false;
+        CachedModuleEntry copy{};
+        for (size_t i = 0; i < count && i < kMaxCachedModules; ++i) {
+            const CachedModuleEntry& mod = g_moduleCache[idx][i];
+            if (targetAddr >= mod.base && targetAddr < mod.end) {
+                copy = mod;
+                found = true;
+                break;
+            }
+        }
+        const uint64_t seqAfter = g_moduleCacheSeq[idx].load(std::memory_order_acquire);
+        if (seqBefore != seqAfter) continue; // torn snapshot: retry
+        if (found) {
+            const uintptr_t offset = targetAddr - copy.base;
+            std::snprintf(outBuf, outSize, "%s + 0x%zX [Base: 0x%zX]", copy.name, offset, copy.base);
             return;
         }
+        break; // stable snapshot: genuinely unmapped
     }
 
     std::snprintf(outBuf, outSize, "0x%zX (unmapped)", targetAddr);

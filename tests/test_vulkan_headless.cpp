@@ -866,6 +866,26 @@ int main() {
         pfnDestroyInstance(instance, nullptr);
         return 0;
     }
+    // Defect #10 (strict mode): required shader variants must exist up front;
+    // silently skipping their subtests would overstate coverage in CI.
+    if (StrictHeadless()) {
+        const char* requiredVariants[] = {
+            "cbr_guided_present.spv",
+            "cbr_temporal_1x.spv",
+            "cbr_reconstruct_1x.spv",
+        };
+        for (const char* reqName : requiredVariants) {
+            std::error_code ecReq;
+            if (!std::filesystem::exists(spvDir / reqName, ecReq)) {
+                std::cerr << "[FAIL] Required shader variant missing in strict mode: " << (spvDir / reqName).string() << "\n";
+                rtm.DestroyVulkanResources();
+                pfnDestroyDevice(device, nullptr);
+                pfnDestroyInstance(instance, nullptr);
+                return 1;
+            }
+        }
+    }
+
     pass.SetShaderDirectory(spvDir);
 
     if (!pass.InitializeVulkan(device, physDev) || !pass.GetPipeline()) {
@@ -1211,6 +1231,7 @@ int main() {
             void* mapped2xS2 = nullptr;
             if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mapped2xS2) == 0 && mapped2xS2) {
                 size_t valid2xS2 = 0;
+                double sumMaxS2 = 0.0; // Defect #13: mean-brightness sanity beyond per-pixel validity
                 for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
                     float px[4];
                     LoadPresentPixel(mapped2xS2, i, px);
@@ -1221,9 +1242,15 @@ int main() {
                     if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
                         (r > 0.05f || g > 0.05f || b > 0.05f) && std::fabs(a - 1.0f) < 1e-2f) {
                         ++valid2xS2;
+                        sumMaxS2 += std::max(r, std::max(g, b));
                     }
                 }
                 pfnUnmapMem(device, stagingMem);
+                const double meanMaxS2 = sumMaxS2 / static_cast<double>(kTargetW * kTargetH);
+                if (meanMaxS2 < 0.05 || meanMaxS2 > 0.98) {
+                    std::cerr << "[FAIL] Stage-2 mean brightness out of range: " << meanMaxS2 << "\n";
+                    failed = true;
+                }
                 std::cout << "[INFO] 2x MSAA Stage 1 + Stage 2 subtest (sharp=" << sharpVal
                           << ", cbr_guided_present.spv): "
                           << valid2xS2 << "/" << (kTargetW * kTargetH) << " valid non-zero pixels.\n";
@@ -1285,6 +1312,7 @@ int main() {
             void* mappedGuide = nullptr;
             if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mappedGuide) == 0 && mappedGuide) {
                 size_t validGuide = 0;
+                double sumMaxGuide = 0.0; // Defect #13
                 for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
                     float px[4];
                     LoadPresentPixel(mappedGuide, i, px);
@@ -1295,9 +1323,15 @@ int main() {
                     if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
                         (r > 0.05f || g > 0.05f || b > 0.05f) && std::fabs(a - 1.0f) < 1e-2f) {
                         ++validGuide;
+                        sumMaxGuide += std::max(r, std::max(g, b));
                     }
                 }
                 pfnUnmapMem(device, stagingMem);
+                const double meanMaxGuide = sumMaxGuide / static_cast<double>(kTargetW * kTargetH);
+                if (meanMaxGuide < 0.05 || meanMaxGuide > 0.98) {
+                    std::cerr << "[FAIL] Guided Stage-2 mean brightness out of range: " << meanMaxGuide << "\n";
+                    failed = true;
+                }
                 std::cout << "[INFO] 2x MSAA Stage 2 Guided composite subtest (hasGuide=1, sharp=" << sharpVal
                           << ", frame=" << s2GuideFrameIdx << "): "
                           << validGuide << "/" << (kTargetW * kTargetH) << " valid pixels.\n";

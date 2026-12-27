@@ -136,6 +136,10 @@ using PFN_ffxFsr2ContextDispatch = int32_t (*)(void* context, const FfxFsr2Dispa
 std::atomic<PFN_ffxFsr2ContextDispatch> g_Original_ffxFsr2ContextDispatch{ nullptr };
 void* g_fsr2DispatchTarget = nullptr;
 std::atomic<bool> g_fsr2HookInstalled{ false };
+// Defect #54 residual: once removed, never reinstall — closes the window
+// where a late InstallFsr2Hooks (queue/present retry threads) races
+// MH_Uninitialize in HookManager::Shutdown.
+std::atomic<bool> g_fsr2Removed{ false };
 std::atomic<uint32_t> g_fsr2InFlight{ 0u };
 std::mutex g_fsr2HookMutex;
 std::mutex g_fsr2DispatchMutex;
@@ -371,6 +375,9 @@ bool InstallFsr2Hooks() {
     if (g_fsr2HookInstalled.load(std::memory_order_acquire)) {
         return true;
     }
+    if (g_fsr2Removed.load(std::memory_order_acquire)) {
+        return false; // Defect #54: teardown already ran; do not recreate hooks
+    }
 #if defined(_WIN32)
     HMODULE fsr2Core  = GetModuleHandleA("ffx_fsr2_api_x64.dll");
     HMODULE fsr2Vk    = GetModuleHandleA("ffx_fsr2_api_vk_x64.dll");
@@ -411,6 +418,7 @@ bool InstallFsr2Hooks() {
 
 void RemoveFsr2Hooks() {
     std::lock_guard<std::mutex> lock(g_fsr2HookMutex);
+    g_fsr2Removed.store(true, std::memory_order_release); // Defect #54 latch (under the same mutex as install)
 #if defined(_WIN32)
     if (g_fsr2HookInstalled.exchange(false, std::memory_order_acq_rel) && g_fsr2DispatchTarget) {
         void* target = g_fsr2DispatchTarget;

@@ -375,6 +375,7 @@ private:
 
     void* m_device{ nullptr };
     void* m_pipeline{ nullptr };
+    int   m_pipelineColorSpace{ -1 }; // Defect #100: colorSpace baked into the pipeline via specialization
     void* m_pipeline1x{ nullptr };
     bool  m_ownsPipeline1x{ false };
     void* m_temporal1xPipeline{ nullptr };

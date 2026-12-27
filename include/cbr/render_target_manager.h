@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <cstdint>
 #include <shared_mutex>
 #include <unordered_map>
@@ -287,6 +288,7 @@ private:
 
     mutable std::shared_mutex m_mutex;
     mutable std::unordered_map<void*, std::unordered_map<void*, uint32_t>> m_layoutByCmdBuffer;
+    std::deque<void*> m_layoutCbOrder; // Defect #77: FIFO eviction order for m_layoutByCmdBuffer (under m_mutex)
     TargetDimensions          m_dims;
     VulkanRenderTargetSet     m_vkResources{};
     void*                     m_vkDevice{ nullptr };

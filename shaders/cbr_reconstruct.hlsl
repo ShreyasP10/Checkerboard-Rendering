@@ -130,14 +130,14 @@ float3 ICtCptoRGB(float3 ictcp)
 float3 ToClampSpace(float3 rgb)
 {
     if (g_ColorSpace == 0u) return RGBtoYCoCg(rgb);
-    if (g_ColorSpace == 2u) return RGBtoICtCp(rgb);
+    if (g_ColorSpace == 2u && (g_CameraReserved & 64u) != 0u) return RGBtoICtCp(rgb); // Defect #100: ICtCp only when host enables it (bit 6)
     return rgb;
 }
 
 float3 FromClampSpace(float3 c)
 {
     if (g_ColorSpace == 0u) return YCoCgtoRGB(c);
-    if (g_ColorSpace == 2u) return ICtCptoRGB(c);
+    if (g_ColorSpace == 2u && (g_CameraReserved & 64u) != 0u) return ICtCptoRGB(c); // Defect #100
     return c;
 }
 
