@@ -352,6 +352,7 @@ private:
                               void* transparencyResource, uint32_t transparencyDxgiFormat,
                               void* copyDstResource, uint32_t copyDstDxgiFormat, bool colorIsCopyDst,
                               uint32_t outputWidth, uint32_t outputHeight,
+                              uint32_t renderWidth, uint32_t renderHeight,
                               float jitterOffsetX, float jitterOffsetY,
                               float motionVectorScaleX, float motionVectorScaleY, bool motionVectorScaleProvided,
                               float cameraNear, float cameraFar, bool reset);

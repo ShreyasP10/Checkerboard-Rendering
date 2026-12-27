@@ -5763,6 +5763,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
                                               void* transparencyResource, uint32_t transparencyDxgiFormat,
                                               void* copyDstResource, uint32_t copyDstDxgiFormat, bool colorIsCopyDst,
                                               uint32_t outputWidth, uint32_t outputHeight,
+                                              uint32_t renderWidth, uint32_t renderHeight,
                                               float jitterOffsetX, float jitterOffsetY,
                                               float motionVectorScaleX, float motionVectorScaleY, bool motionVectorScaleProvided,
                                               float cameraNear, float cameraFar, bool reset) {
@@ -6052,15 +6053,22 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
             camUniforms.jitterOffsetX = jitterOffsetX;
             camUniforms.jitterOffsetY = jitterOffsetY;
             if (motionVectorScaleProvided) {
-                float vsx = motionVectorScaleX;
-                float vsy = motionVectorScaleY;
-                const float renderW = static_cast<float>(outputWidth / 2u);
-                const float renderH = static_cast<float>(outputHeight / 2u);
+                // Match Vulkan ExecuteFsr2PreTonemapTemporal exactly: normalize
+                // pixel-dimension MV scales by the RENDER size (not output/2,
+                // which is only correct at exact 2x). Non-temporal (MSAA) path
+                // passes render size 0 and keeps the output/2 derivation.
+                float vsx = std::isfinite(motionVectorScaleX) ? motionVectorScaleX : 1.0f;
+                float vsy = std::isfinite(motionVectorScaleY) ? motionVectorScaleY : 1.0f;
+                const float renderW = static_cast<float>(renderWidth > 0u ? renderWidth : outputWidth / 2u);
+                const float renderH = static_cast<float>(renderHeight > 0u ? renderHeight : outputHeight / 2u);
                 if (std::fabs(vsx) > 1.5f && renderW > 0.0f) vsx /= renderW;
                 if (std::fabs(vsy) > 1.5f && renderH > 0.0f) vsy /= renderH;
                 if (vsx != 0.0f || vsy != 0.0f) {
-                    camUniforms.velocityScaleX = vsx;
-                    camUniforms.velocityScaleY = vsy;
+                    const auto cfgNow = ConfigManager::Get().GetConfig();
+                    const float cfgSx = std::isfinite(cfgNow.velocityScaleX) ? std::clamp(cfgNow.velocityScaleX, -4.0f, 4.0f) : 1.0f;
+                    const float cfgSy = std::isfinite(cfgNow.velocityScaleY) ? std::clamp(cfgNow.velocityScaleY, -4.0f, 4.0f) : 1.0f;
+                    camUniforms.velocityScaleX = std::clamp(vsx * cfgSx, -4.0f, 4.0f);
+                    camUniforms.velocityScaleY = std::clamp(vsy * cfgSy, -4.0f, 4.0f);
                 }
             }
             if (reset) camUniforms.reservedPad |= 16u; // forceHistoryReset (camera cut / fast travel)
@@ -6144,6 +6152,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     (void)transparencyResource; (void)transparencyDxgiFormat;
     (void)copyDstResource; (void)copyDstDxgiFormat; (void)colorIsCopyDst;
     (void)outputWidth; (void)outputHeight;
+    (void)renderWidth; (void)renderHeight;
     (void)jitterOffsetX; (void)jitterOffsetY;
     (void)motionVectorScaleX; (void)motionVectorScaleY; (void)motionVectorScaleProvided;
     (void)cameraNear; (void)cameraFar; (void)reset;
@@ -6205,6 +6214,7 @@ bool ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t f
                                 nullptr, 0, nullptr, 0,
                                 captured.color, captured.colorMeta.format, true,
                                 dims.fullWidth, dims.fullHeight,
+                                0u, 0u,
                                 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, false);
 }
 
@@ -6296,6 +6306,7 @@ bool ReconstructionPass::ExecuteFsr2Dx12PreTonemapTemporal(void* d3d12CommandLis
                               transparencyResource, transparencyDxgiFormat,
                               outputResource, outputDxgiFormat, false,
                               outputWidth, outputHeight,
+                              renderWidth, renderHeight,
                               jitterOffsetX, jitterOffsetY,
                               motionVectorScaleX, motionVectorScaleY, mvProvided,
                               cameraNear, cameraFar, reset)) {
