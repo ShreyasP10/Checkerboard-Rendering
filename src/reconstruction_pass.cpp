@@ -655,12 +655,12 @@ struct MinimalD3D12SrvDesc {
 static_assert(sizeof(MinimalD3D12SrvDesc) == 40, "D3D12_SHADER_RESOURCE_VIEW_DESC size mismatch");
 constexpr uint32_t kD3D12SrvDimensionTexture2D  = 4;
 constexpr uint32_t kD3D12SrvDimensionTexture2DMS = 6;
-constexpr uint32_t kD3D12DefaultShader4ComponentMapping = 0xE4E4E4E4u;
+constexpr uint32_t kD3D12DefaultShader4ComponentMapping = 0x1688u; // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
 
-// D3D12_TEXTURE_COPY_LOCATION (16 bytes) + D3D12_BOX (24 bytes)
+// D3D12_TEXTURE_COPY_LOCATION (48 bytes) + D3D12_BOX (24 bytes)
 struct MinimalD3D12TextureCopyLocation {
     void*    pResource;
-    uint32_t Type; // D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX = 1
+    uint32_t Type; // D3D12_TEXTURE_COPY_TYPE: SUBRESOURCE_INDEX=0, PLACED_FOOTPRINT=1
     uint32_t _pad0;
     union {
         uint32_t SubresourceIndex;
@@ -679,7 +679,7 @@ struct MinimalD3D12Box {
 };
 static_assert(sizeof(MinimalD3D12Box) == 24, "D3D12_BOX size mismatch");
 
-// D3D12_QUERY_HEAP_DESC (12 bytes); Type TIMESTAMP = 0
+// D3D12_QUERY_HEAP_DESC (12 bytes); heap Type TIMESTAMP = 1 (query type = 2)
 struct MinimalD3D12QueryHeapDesc {
     uint32_t Type;
     uint32_t Count;
@@ -692,7 +692,8 @@ struct MinimalD3D12CpuDescriptorHandle {
 };
 static_assert(sizeof(MinimalD3D12CpuDescriptorHandle) == 8, "D3D12_CPU_DESCRIPTOR_HANDLE size mismatch");
 constexpr uint32_t kD3D12HeapTypeReadback = 3;
-constexpr uint32_t kD3D12QueryTypeTimestamp = 0;
+constexpr uint32_t kD3D12QueryHeapTypeTimestamp = 1; // D3D12_QUERY_HEAP_TYPE_TIMESTAMP
+constexpr uint32_t kD3D12QueryTypeTimestamp = 2;     // D3D12_QUERY_TYPE_TIMESTAMP
 
 inline void* GetBlobPtr(void* blob) {
     if (!blob) return nullptr;
@@ -2620,7 +2621,7 @@ bool ReconstructionPass::CreateDX12Profiler() {
     m_d3d12Fence.store(fence, std::memory_order_release);
 
     MinimalD3D12QueryHeapDesc queryDesc{};
-    queryDesc.Type = kD3D12QueryTypeTimestamp;
+    queryDesc.Type = kD3D12QueryHeapTypeTimestamp;
     queryDesc.Count = 2u * kDx12FramesInFlight;
     queryDesc.NodeMask = 0;
     void* queryHeap = nullptr;
@@ -5851,10 +5852,19 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     const bool doCopy = (copyDstResource != nullptr);
     if (doCopy) {
         // History write target is R16G16B16A16_FLOAT; CopyTextureRegion
-        // requires identical formats, so mismatch fails open (Vulkan path
-        // uses a format-converting blit; D3D12 has no equivalent here).
-        if (copyDstDxgiFormat != dx12.historyColor[0].format) {
+        // requires identical formats AND sample counts, so mismatch fails
+        // open (Vulkan path uses a format-converting blit; D3D12 has no
+        // equivalent here). MSAA destinations need ResolveSubresource instead.
+        if (copyDstDxgiFormat != dx12.historyColor[0].format ||
+            dx12.historyColor[0].samples != 1u) {
             return false;
+        }
+        {
+            DX12ResourceMeta copyDstMeta{};
+            if (rtm.LookupDX12ResourceMetadata(copyDstResource, copyDstMeta) &&
+                copyDstMeta.samples > 1u) {
+                return false; // 1x history -> MSAA copy is illegal; fail open
+            }
         }
         if (temporal && colorResource == copyDstResource) {
             return false; // in-place FSR 2 aliasing unsupported on DX12 path
@@ -6130,8 +6140,8 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     emitBarriers(postSteps, postCount);
 
     if (doCopy) {
-        MinimalD3D12TextureCopyLocation dstLoc{}; dstLoc.pResource = copyDstResource; dstLoc.Type = 1u; dstLoc.SubresourceIndex = 0u;
-        MinimalD3D12TextureCopyLocation srcLoc{}; srcLoc.pResource = histWriteColor; srcLoc.Type = 1u; srcLoc.SubresourceIndex = 0u;
+        MinimalD3D12TextureCopyLocation dstLoc{}; dstLoc.pResource = copyDstResource; dstLoc.Type = 0u; dstLoc.SubresourceIndex = 0u;
+        MinimalD3D12TextureCopyLocation srcLoc{}; srcLoc.pResource = histWriteColor; srcLoc.Type = 0u; srcLoc.SubresourceIndex = 0u;
         MinimalD3D12Box box{ 0u, 0u, 0u, outputWidth, outputHeight, 1u };
         pfnCopyTexture(d3d12CommandList, &dstLoc, 0, 0, 0, &srcLoc, &box);
         BarrierStep restoreSteps[2]{};
