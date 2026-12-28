@@ -803,6 +803,11 @@ struct MinimalD3D12CpuDescriptorHandle {
     uint64_t ptr;
 };
 static_assert(sizeof(MinimalD3D12CpuDescriptorHandle) == 8, "D3D12_CPU_DESCRIPTOR_HANDLE size mismatch");
+
+struct MinimalD3D12GpuDescriptorHandle {
+    uint64_t ptr;
+};
+static_assert(sizeof(MinimalD3D12GpuDescriptorHandle) == 8, "D3D12_GPU_DESCRIPTOR_HANDLE size mismatch");
 constexpr uint32_t kD3D12HeapTypeReadback = 3;
 // P0-3: heap type and query type are DIFFERENT enums with different values:
 // D3D12_QUERY_HEAP_TYPE_TIMESTAMP = 1, D3D12_QUERY_TYPE_TIMESTAMP = 2.
