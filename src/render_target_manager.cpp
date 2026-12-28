@@ -242,6 +242,7 @@ constexpr uint32_t kD3D12ResourceStateNonPixelSRV   = 0x40;
 constexpr uint32_t kD3D12ResourceStateUAV           = 0x8;
 constexpr uint32_t kD3D12DescriptorHeapTypeCbvSrvUav = 0;
 constexpr uint32_t kD3D12DescriptorHeapTypeSampler   = 1;
+constexpr uint32_t kD3D12DescriptorHeapFlagNone = 0x0;
 constexpr uint32_t kD3D12DescriptorHeapFlagShaderVisible = 0x1;
 constexpr uint32_t kD3D12FilterMinMagMipPoint       = 0x0;
 constexpr uint32_t kD3D12FilterMinMagMipLinear      = 0x15;
