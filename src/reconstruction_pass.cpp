@@ -692,6 +692,11 @@ struct MinimalD3D12CpuDescriptorHandle {
     uint64_t ptr;
 };
 static_assert(sizeof(MinimalD3D12CpuDescriptorHandle) == 8, "D3D12_CPU_DESCRIPTOR_HANDLE size mismatch");
+
+struct MinimalD3D12GpuDescriptorHandle {
+    uint64_t ptr;
+};
+static_assert(sizeof(MinimalD3D12GpuDescriptorHandle) == 8, "D3D12_GPU_DESCRIPTOR_HANDLE size mismatch");
 constexpr uint32_t kD3D12HeapTypeReadback = 3;
 constexpr uint32_t kD3D12QueryHeapTypeTimestamp = 1; // D3D12_QUERY_HEAP_TYPE_TIMESTAMP
 constexpr uint32_t kD3D12QueryTypeTimestamp = 2;     // D3D12_QUERY_TYPE_TIMESTAMP
