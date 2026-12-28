@@ -902,17 +902,13 @@ void TestClearPattern(Fixture& fx) {
                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     auto dummy = fx.CreateTex(1, 1, DXGI_FORMAT_R32_FLOAT, 1,
-                              D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    // Dummy needs UAV flag to clear; recreate with flag if needed.
+                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (!hist) { CHECK(false, "clear-pattern history allocation failed"); return; }
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
     uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     uav.Texture2D.MipSlice = 0;
     fx.device->CreateUnorderedAccessView(hist.Get(), nullptr, &uav, cpuAt(0));
-    if (!dummy) dummy = fx.CreateTex(1, 1, DXGI_FORMAT_R32_FLOAT, 1,
-                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (dummy) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC du{};
         du.Format = DXGI_FORMAT_R32_FLOAT;
@@ -926,6 +922,9 @@ void TestClearPattern(Fixture& fx) {
         fx.UploadPixels(dummy.Get(), DXGI_FORMAT_R32_FLOAT, 1, 1, ones.data(), 4);
     }
     const float zero4[4] = { 0.f, 0.f, 0.f, 0.f };
+    // ClearUnorderedAccessViewFloat requires its heap bound on the list.
+    ID3D12DescriptorHeap* clearHeaps[] = { clearHeap.Get() };
+    fx.cmdList->SetDescriptorHeaps(1, clearHeaps);
     fx.Transition(hist.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     fx.cmdList->ClearUnorderedAccessViewFloat(gpuAt(0), cpuAt(0), hist.Get(), zero4, 0, nullptr);
     if (dummy) {
