@@ -118,11 +118,12 @@ struct DX12RenderTargetSet {
     uint64_t            scratchGpuBase{ 0 };
     uint64_t            scratchCpuBase{ 0 };
     uint32_t            scratchDescriptorIncrement{ 0 };
-    // Shader-visible UAV heap dedicated to ClearUnorderedAccessViewFloat
-    // (the API needs a GPU handle from a shader-visible heap plus the CPU
-    // handle; the heap is never bound as a descriptor table).
+    // ClearUAVFloat heaps: GPU handles from the shader-visible heap, CPU
+    // handles from the mirrored non-shader-visible heap (the API rejects a
+    // CPU handle read from a shader-visible/CPU-write-only heap and vice versa).
     // Slots: 0,1 historyColor UAVs; 2,3 historyDepth UAVs; 4 dummyFloat; 5 dummyFloat2.
     void*               clearHeap{ nullptr };
+    void*               clearCpuHeap{ nullptr };
     uint64_t            clearCpuBase{ 0 };
     uint64_t            clearGpuBase{ 0 };
     uint32_t            clearDescriptorIncrement{ 0 };
