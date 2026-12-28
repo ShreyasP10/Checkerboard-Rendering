@@ -1135,6 +1135,38 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
         pfnCreateUAV(d3d12Device, m_dx12Resources.historyDepth[1].resource, nullptr, nullptr, clearCpuAt(3));
         pfnCreateUAV(d3d12Device, m_dx12Resources.dummyFloat.resource, nullptr, nullptr, clearCpuAt(4));
         pfnCreateUAV(d3d12Device, m_dx12Resources.dummyFloat2.resource, nullptr, nullptr, clearCpuAt(5));
+
+        // Mirror heap (non-shader-visible) supplying the CPU handles.
+        {
+            MinimalD3D12DescriptorHeapDesc cpuHeapDesc{};
+            cpuHeapDesc.Type = kD3D12DescriptorHeapTypeCbvSrvUav;
+            cpuHeapDesc.NumDescriptors = 6;
+            cpuHeapDesc.Flags = kD3D12DescriptorHeapFlagNone;
+            if (pfnCreateHeap(d3d12Device, &cpuHeapDesc, &kIID_ID3D12DescriptorHeap, &m_dx12Resources.clearCpuHeap) < 0 ||
+                !m_dx12Resources.clearCpuHeap) {
+                CBR_LOG_ERROR("CreateDX12Resources: failed to create clear CPU UAV heap.");
+                DestroyDX12Resources();
+                return false;
+            }
+            void** cpuHeapVmt = *reinterpret_cast<void***>(m_dx12Resources.clearCpuHeap);
+            if (!cpuHeapVmt || !cpuHeapVmt[9]) {
+                DestroyDX12Resources();
+                return false;
+            }
+            MinimalD3D12CpuDescriptorHandle cpuHeapStart{};
+            reinterpret_cast<PFN_GetCpuStart>(cpuHeapVmt[9])(m_dx12Resources.clearCpuHeap, &cpuHeapStart);
+            m_dx12Resources.clearCpuBase = cpuHeapStart.ptr;
+            auto cpuMirrorAt = [&cpuHeapStart, this](uint32_t slot) -> MinimalD3D12CpuDescriptorHandle {
+                return { cpuHeapStart.ptr + static_cast<size_t>(slot) *
+                          m_dx12Resources.clearDescriptorIncrement };
+            };
+            pfnCreateUAV(d3d12Device, m_dx12Resources.historyColor[0].resource, nullptr, nullptr, cpuMirrorAt(0));
+            pfnCreateUAV(d3d12Device, m_dx12Resources.historyColor[1].resource, nullptr, nullptr, cpuMirrorAt(1));
+            pfnCreateUAV(d3d12Device, m_dx12Resources.historyDepth[0].resource, nullptr, nullptr, cpuMirrorAt(2));
+            pfnCreateUAV(d3d12Device, m_dx12Resources.historyDepth[1].resource, nullptr, nullptr, cpuMirrorAt(3));
+            pfnCreateUAV(d3d12Device, m_dx12Resources.dummyFloat.resource, nullptr, nullptr, cpuMirrorAt(4));
+            pfnCreateUAV(d3d12Device, m_dx12Resources.dummyFloat2.resource, nullptr, nullptr, cpuMirrorAt(5));
+        }
         m_dx12Resources.historyNeedsClear = true;
     }
 
@@ -1180,6 +1212,7 @@ void RenderTargetManager::DestroyDX12Resources() {
     ReleaseD3D12Com(m_dx12Resources.samplerHeap);
     ReleaseD3D12Com(m_dx12Resources.scratchHeap);
     ReleaseD3D12Com(m_dx12Resources.clearHeap);
+    ReleaseD3D12Com(m_dx12Resources.clearCpuHeap);
 #endif
     for (void* res : ownResources) {
         if (res) m_dx12StateTracker.Erase(res);

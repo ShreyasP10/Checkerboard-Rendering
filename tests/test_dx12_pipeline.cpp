@@ -887,9 +887,19 @@ void TestClearPattern(Fixture& fx) {
         CHECK(false, "clear heap creation failed");
         return;
     }
+    // CPU handles for clears must come from a non-shader-visible heap.
+    D3D12_DESCRIPTOR_HEAP_DESC chdCpu{};
+    chdCpu.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    chdCpu.NumDescriptors = 2;
+    chdCpu.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    ComPtr<ID3D12DescriptorHeap> clearCpuHeap;
+    if (FAILED(fx.device->CreateDescriptorHeap(&chdCpu, IID_PPV_ARGS(&clearCpuHeap)))) {
+        CHECK(false, "clear CPU heap creation failed");
+        return;
+    }
     const uint32_t inc = fx.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto cpuAt = [&](uint32_t i) {
-        auto h = clearHeap->GetCPUDescriptorHandleForHeapStart();
+        auto h = clearCpuHeap->GetCPUDescriptorHandleForHeapStart();
         h.ptr += static_cast<SIZE_T>(i) * inc;
         return h;
     };
