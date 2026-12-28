@@ -118,6 +118,15 @@ struct DX12RenderTargetSet {
     uint64_t            scratchGpuBase{ 0 };
     uint64_t            scratchCpuBase{ 0 };
     uint32_t            scratchDescriptorIncrement{ 0 };
+    // Shader-visible UAV heap dedicated to ClearUnorderedAccessViewFloat
+    // (the API needs a GPU handle from a shader-visible heap plus the CPU
+    // handle; the heap is never bound as a descriptor table).
+    // Slots: 0,1 historyColor UAVs; 2,3 historyDepth UAVs; 4 dummyFloat; 5 dummyFloat2.
+    void*               clearHeap{ nullptr };
+    uint64_t            clearCpuBase{ 0 };
+    uint64_t            clearGpuBase{ 0 };
+    uint32_t            clearDescriptorIncrement{ 0 };
+    bool                historyNeedsClear{ true }; // cleared lazily on first dispatch / reset
     uint64_t            srvGpuHandle[2]{ 0, 0 };
     uint64_t            uavGpuHandle[2]{ 0, 0 };
     uint64_t            samplerGpuHandle{ 0 };
@@ -168,6 +177,7 @@ public:
     bool CreateDX12Resources(void* d3d12Device);
     void DestroyDX12Resources();
     [[nodiscard]] const DX12RenderTargetSet& GetDX12Resources() const { return m_dx12Resources; }
+    [[nodiscard]] DX12RenderTargetSet& GetDX12ResourcesMutable() { return m_dx12Resources; }
     [[nodiscard]] bool AreDX12ResourcesCreated() const { return m_dx12ResourcesCreated.load(); }
     void SetDX12ResourceState(void* d3d12Resource, uint32_t newState);
     [[nodiscard]] uint32_t GetDX12ResourceState(void* d3d12Resource) const;
