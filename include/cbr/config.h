@@ -119,12 +119,33 @@ struct CBRConfig {
     std::string logLevel{ "Info" };
 };
 
+// Defect #52 + P2 (Modify bypass): single sanitize used by both
+// UpdateConfig() and Modify() so no write path skips invariants.
+inline void SanitizeCBRConfig(CBRConfig& c) {
+    auto sanitizeFloat = [](float v, float fallback) {
+        return std::isfinite(v) ? v : fallback;
+    };
+    c.historyWeight = sanitizeFloat(c.historyWeight, 0.90f);
+    c.depthTolerance = sanitizeFloat(c.depthTolerance, 0.010f);
+    if (c.depthTolerance < 0.00001f) c.depthTolerance = 0.00001f; // matches UI setter (1e-5) and config parser
+    if (c.depthTolerance > 1.0f) c.depthTolerance = 1.0f;
+    c.mipLodBias = sanitizeFloat(c.mipLodBias, -1.0f);
+    c.velocityScaleX = sanitizeFloat(c.velocityScaleX, 1.0f);
+    c.velocityScaleY = sanitizeFloat(c.velocityScaleY, 1.0f);
+    c.depthNear = sanitizeFloat(c.depthNear, 0.1f);
+    c.depthFar = sanitizeFloat(c.depthFar, 0.0f);
+    c.sharpeningStrength = sanitizeFloat(c.sharpeningStrength, 0.0f);
+    c.jitterCompensation = sanitizeFloat(c.jitterCompensation, 0.0f);
+    if (c.debugView > 7u) c.debugView = 7u;
+}
+
 class ConfigManager {
 public:
     static ConfigManager& Get();
 
     bool Load(const std::filesystem::path& configPath);
     bool Save(const std::filesystem::path& configPath);
+    bool Save(); // saves to the path remembered by Load() (used by UI persistence)
 
     [[nodiscard]] CBRConfig GetConfig() const {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -138,19 +159,7 @@ public:
         m_config = config;
         // Defect #52: sanitize invariants that shader consumers assume
         // (finite floats, debugView in [0,7]) regardless of the caller.
-        auto sanitizeFloat = [](float v, float fallback) {
-            return std::isfinite(v) ? v : fallback;
-        };
-        m_config.historyWeight = sanitizeFloat(m_config.historyWeight, 0.90f);
-        m_config.depthTolerance = sanitizeFloat(m_config.depthTolerance, 0.010f);
-        m_config.mipLodBias = sanitizeFloat(m_config.mipLodBias, -1.0f);
-        m_config.velocityScaleX = sanitizeFloat(m_config.velocityScaleX, 1.0f);
-        m_config.velocityScaleY = sanitizeFloat(m_config.velocityScaleY, 1.0f);
-        m_config.depthNear = sanitizeFloat(m_config.depthNear, 0.1f);
-        m_config.depthFar = sanitizeFloat(m_config.depthFar, 0.0f);
-        m_config.sharpeningStrength = sanitizeFloat(m_config.sharpeningStrength, 0.0f);
-        m_config.jitterCompensation = sanitizeFloat(m_config.jitterCompensation, 0.0f);
-        if (m_config.debugView > 7u) m_config.debugView = 7u;
+        SanitizeCBRConfig(m_config);
     }
     template<typename Fn>
     void Modify(Fn&& fn) {
@@ -160,6 +169,7 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         CBRConfig cfg = m_config;
         fn(cfg);
+        SanitizeCBRConfig(cfg); // P2: Modify must not bypass UpdateConfig's clamping
         m_config = cfg;
     }
 
@@ -169,6 +179,7 @@ private:
 
     mutable std::mutex m_mutex;
     CBRConfig m_config;
+    std::filesystem::path m_configPath; // remembered by Load() for Save()
 };
 
 } // namespace cbr

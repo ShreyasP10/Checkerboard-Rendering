@@ -64,6 +64,7 @@ bool ParseBool(const std::string& val, bool defaultVal) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (s == "true" || s == "1" || s == "yes" || s == "on") return true;
     if (s == "false" || s == "0" || s == "no" || s == "off") return false;
+    CBR_LOG_WARN("Invalid boolean value '%s'; keeping previous.", val.c_str());
     return defaultVal;
 }
 
@@ -182,6 +183,10 @@ ConfigManager& ConfigManager::Get() {
 }
 
 bool ConfigManager::Load(const std::filesystem::path& configPath) {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_configPath = configPath; // remembered for Save()
+    }
     // Stat first: reject absurd files before reading (DoS guard). Do not hold
     // m_mutex during I/O or logging (lock-order: config -> logger would deadlock
     // if a log callback ever touched config; Modify() callbacks have same rule).
@@ -190,7 +195,7 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
         const auto sz = std::filesystem::file_size(configPath, ec);
         if (!ec && sz > kMaxConfigFileBytes) {
             CBR_LOG_ERROR("Config file %s too large (%llu bytes, cap %zu); using defaults.",
-                configPath.filename().string().c_str(),
+                PathToLogString(configPath.filename()).c_str(),
                 static_cast<unsigned long long>(sz), kMaxConfigFileBytes);
             return false;
         }
@@ -198,13 +203,19 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
     std::ifstream file(configPath);
     if (!file.is_open()) {
         CBR_LOG_WARN("Configuration file %s not found. Using default settings.",
-            configPath.filename().string().c_str());
+            PathToLogString(configPath.filename()).c_str());
         return false;
     }
 
     CBRConfig parsed = GetConfig(); // start from current settings
     std::vector<std::string> warnings;
     auto parseClampedUInt = [&](const std::string& k, const std::string& v, uint32_t defVal, uint32_t minVal, uint32_t maxVal) -> uint32_t {
+        unsigned long long probe = 0;
+        const auto fc = std::from_chars(v.data(), v.data() + v.size(), probe);
+        if (fc.ec != std::errc() || fc.ptr != v.data() + v.size()) {
+            warnings.emplace_back("Invalid numeric value for " + k + " '" + v + "'; keeping previous.");
+            return defVal;
+        }
         bool clamped = false;
         const uint32_t res = ParseUInt(v, defVal, minVal, maxVal, &clamped);
         if (clamped) {
@@ -213,6 +224,12 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
         return res;
     };
     auto parseClampedFloat = [&](const std::string& k, const std::string& v, float defVal, float minVal, float maxVal) -> float {
+        double probe = 0.0;
+        const auto fc = std::from_chars(v.data(), v.data() + v.size(), probe);
+        if (fc.ec != std::errc() || fc.ptr != v.data() + v.size()) {
+            warnings.emplace_back("Invalid numeric value for " + k + " '" + v + "'; keeping previous.");
+            return defVal;
+        }
         bool clamped = false;
         const float res = ParseFloat(v, defVal, minVal, maxVal, &clamped);
         if (clamped) {
@@ -253,6 +270,10 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
 
         if (trimmed.front() == '[' && trimmed.back() == ']') {
             currentSection = ToUpper(Trim(trimmed.substr(1, trimmed.size() - 2)));
+            if (currentSection != "GENERAL" && currentSection != "RECONSTRUCTION" &&
+                currentSection != "JITTER" && currentSection != "DEBUG") {
+                warnings.emplace_back("Unknown section '[" + currentSection + "]'; keys still parsed.");
+            }
             continue;
         }
 
@@ -283,7 +304,7 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
             } else if (key == "MipLodBias") {
                 parsed.mipLodBias = parseClampedFloat(key, val, parsed.mipLodBias, -4.0f, 4.0f);
             } else if (key == "DepthTolerance") {
-                parsed.depthTolerance = parseClampedFloat(key, val, parsed.depthTolerance, 0.0001f, 1.0f);
+                parsed.depthTolerance = parseClampedFloat(key, val, parsed.depthTolerance, 0.00001f, 1.0f);
             } else if (key == "EnableColorClamping") {
                 parsed.enableColorClamping = ParseBool(val, parsed.enableColorClamping);
             } else if (key == "ColorSpace") {
@@ -392,12 +413,24 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
         }
     }
 
+    {
+        // P2: cap total target area (128 MP) so single-dimension maxima
+        // (e.g. 16384x16384) cannot force multi-GB allocations.
+        constexpr uint64_t kMaxTargetArea = 128ull * 1024ull * 1024ull;
+        const uint64_t area = static_cast<uint64_t>(parsed.targetWidth) * parsed.targetHeight;
+        if (area > kMaxTargetArea && parsed.targetWidth > 0u) {
+            const uint32_t cappedH = static_cast<uint32_t>(kMaxTargetArea / parsed.targetWidth);
+            warnings.emplace_back("Target area " + std::to_string(area) + " exceeds cap; height clamped to " + std::to_string(cappedH) + ".");
+            parsed.targetHeight = MakeEvenUp(parsed.targetHeight > cappedH ? cappedH : parsed.targetHeight);
+            if (parsed.targetHeight < kMinTargetHeight) parsed.targetHeight = kMinTargetHeight;
+        }
+    }
     UpdateConfig(parsed);
     for (const auto& w : warnings) CBR_LOG_WARN("%s", w.c_str());
 
     const CBRConfig applied = GetConfig();
     CBR_LOG_INFO("Configuration loaded from %s (Target: %ux%u, API: %s, CBR Enabled: %s)",
-        configPath.filename().string().c_str(),
+        PathToLogString(configPath.filename()).c_str(),
         applied.targetWidth,
         applied.targetHeight,
         applied.preferredApi == GraphicsApi::Vulkan ? "Vulkan"
@@ -405,6 +438,16 @@ bool ConfigManager::Load(const std::filesystem::path& configPath) {
         applied.enabled ? "true" : "false");
 
     return true;
+}
+
+bool ConfigManager::Save() {
+    std::filesystem::path p;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        p = m_configPath;
+    }
+    if (p.empty()) return false;
+    return Save(p);
 }
 
 bool ConfigManager::Save(const std::filesystem::path& configPath) {
@@ -415,7 +458,7 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
     tmpPath += ".tmp";
     std::ofstream file(tmpPath);
     if (!file.is_open()) {
-        CBR_LOG_ERROR("Failed to open %s for saving configuration.", tmpPath.filename().string().c_str());
+        CBR_LOG_ERROR("Failed to open %s for saving configuration.", PathToLogString(tmpPath.filename()).c_str());
         return false;
     }
     file << std::setprecision(9); // Defect #51: float round-trip precision
@@ -475,7 +518,7 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
     file.flush();
     if (!file.good()) {
         CBR_LOG_ERROR("Failed to write %s (disk full or I/O error); live config left untouched.",
-            tmpPath.filename().string().c_str());
+            PathToLogString(tmpPath.filename()).c_str());
         file.close();
         std::error_code ec;
         std::filesystem::remove(tmpPath, ec);
@@ -492,7 +535,7 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
             std::filesystem::rename(tmpPath, configPath, ec);
             if (ec) {
                 CBR_LOG_ERROR("Failed to replace %s with saved config (%s).",
-                    configPath.filename().string().c_str(), ec.message().c_str());
+                    PathToLogString(configPath.filename()).c_str(), ec.message().c_str());
                 std::error_code ec2;
                 std::filesystem::remove(tmpPath, ec2);
                 return false;

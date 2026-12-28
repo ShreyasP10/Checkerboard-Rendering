@@ -284,7 +284,7 @@ def test_source_code_consistency():
     assert "mediump vec3 RGBtoYCoCg" not in comp_src and "mediump vec3 YCoCgtoRGB" not in comp_src, "YCoCg transforms must remain FP32 to avoid HDR variance overflow"
     assert "if (!useRcas && !hasGuide)" in guided_src and "if (!useRcas)" in guided_src, "Fast zero-apron Stage-2 path missing in cbr_guided_present.comp"
     assert "(ly - 1) * 18 + lx" in guided_src, "18x18 apron RCAS indexing missing in cbr_guided_present.comp"
-    assert "pc.u_DebugView != 0u && hasCbrHistory" in guided_src, "DebugView passthrough missing in cbr_guided_present.comp"
+    assert "pc.u_DebugView != 0u && pc.u_DebugView != 6u && hasCbrHistory" in guided_src, "DebugView passthrough missing in cbr_guided_present.comp"
     assert "pc.u_DebugView == 5u" in guided_src, "DebugView == 5 Filmic tonemap missing in cbr_guided_present.comp"
     assert "rawRatio" in guided_src and "chromaDelta" in guided_src and "addContrast" in guided_src, (
         "Guided HDR-to-SDR ratio, contrast & chroma transfer missing in cbr_guided_present.comp"

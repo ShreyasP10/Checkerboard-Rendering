@@ -607,7 +607,7 @@ bool TryApplyJitterSEH(float* cameraMatrix, uint32_t frameIndex, bool isVulkan) 
         if (JitterManager::Get().IsProjectionJitterApplied(cameraMatrix, frameIndex, isVulkan)) {
             return true;
         }
-        JitterManager::Get().ApplyJitterToProjection(cameraMatrix, isVulkan);
+        JitterManager::Get().ApplyJitterToProjection(cameraMatrix, isVulkan, frameIndex);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -617,7 +617,7 @@ bool TryApplyJitterSEH(float* cameraMatrix, uint32_t frameIndex, bool isVulkan) 
         if (JitterManager::Get().IsProjectionJitterApplied(cameraMatrix, frameIndex, isVulkan)) {
             return true;
         }
-        JitterManager::Get().ApplyJitterToProjection(cameraMatrix, isVulkan);
+        JitterManager::Get().ApplyJitterToProjection(cameraMatrix, isVulkan, frameIndex);
         return true;
     } catch (...) {
         return false;

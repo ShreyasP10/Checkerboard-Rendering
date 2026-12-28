@@ -163,6 +163,7 @@ PFN_vkCmdExecuteCommands                    g_Original_vkCmdExecuteCommands = nu
 PFN_vkCmdDispatch                           g_Original_vkCmdDispatch = nullptr;
 PFN_vkCmdBlitImage                          g_Original_vkCmdBlitImage = nullptr;
 static std::atomic<void*>                   g_pendingResolveColorImage{ nullptr };
+static std::atomic<uint32_t>                g_pendingResolveFrame{ 0u }; // Defect #68: frame the token was armed in
 // Defect #66: depth-format recreation is deferred to the next BeginCommandBuffer
 // (never mid-recording inside EndRenderPass capture).
 static std::atomic<bool>                    g_pendingDepthRecreate{ false };
@@ -1136,6 +1137,7 @@ struct PassSlot {
     std::atomic<uint32_t> depthFinalLayout{ 3 };
     std::atomic<uint32_t> velocityFinalLayout{ 2 };
     std::atomic<uint32_t> fbSamples{ 0 }; // P1-07: framebuffer sample count for sample-location gating
+    std::atomic<uint32_t> activeContents{ 0u }; // VkSubpassContents of the open pass (2 = SECONDARY_COMMAND_BUFFERS)
     std::atomic<bool>     cbOpen{ false }; // Defect #86: CB between Begin/EndCommandBuffer (never steal)
     std::atomic<bool>     colorIsSwapchain{ false };
     std::atomic<bool>     rpCandidateGeometryPass{ true };
@@ -1313,6 +1315,7 @@ inline void ResetPassSlotState(PassSlot& slot) {
     slot.isCandidateActive.store(false, std::memory_order_relaxed);
     slot.drawCount.store(0, std::memory_order_relaxed);
     slot.cbOpen.store(false, std::memory_order_relaxed); // Defect #86
+    slot.activeContents.store(0u, std::memory_order_relaxed);
     slot.hasSavedViewport.store(false, std::memory_order_relaxed);
     slot.hasSavedScissor.store(false, std::memory_order_relaxed);
     slot.hasIndirectCountDraws.store(false, std::memory_order_relaxed);
@@ -1346,12 +1349,17 @@ inline PassSlot* GetOrCreatePassSlot(void* cmdBuffer) {
             return &g_passSlots[idx];
         }
     }
+    // Publish via a sentinel so concurrent FindPassSlot readers never match
+    // the slot half-way through ResetPassSlotState (slot-steal race): the
+    // real cmdBuffer is stored (release) only after the reset completes.
+    void* const kSlotPublishing = reinterpret_cast<void*>(static_cast<uintptr_t>(1u));
     for (size_t i = 0; i < kMaxTrackedPassSlots; ++i) {
         size_t idx = (startIdx + i) % kMaxTrackedPassSlots;
         void* expected = nullptr;
-        if (g_passSlots[idx].cmdBuffer.compare_exchange_strong(expected, cmdBuffer, std::memory_order_acq_rel)) {
+        if (g_passSlots[idx].cmdBuffer.compare_exchange_strong(expected, kSlotPublishing, std::memory_order_acq_rel)) {
             ResetPassSlotState(g_passSlots[idx]);
             g_passSlots[idx].lastFrame.store(curFrame, std::memory_order_relaxed);
+            g_passSlots[idx].cmdBuffer.store(cmdBuffer, std::memory_order_release);
             return &g_passSlots[idx];
         }
     }
@@ -1361,9 +1369,11 @@ inline PassSlot* GetOrCreatePassSlot(void* cmdBuffer) {
         const uint32_t slotFrame = g_passSlots[idx].lastFrame.load(std::memory_order_relaxed);
         if (curFrame > slotFrame + 4u && !g_passSlots[idx].cbOpen.load(std::memory_order_acquire)) { // Defect #86: never steal a still-open CB
             void* expected = g_passSlots[idx].cmdBuffer.load(std::memory_order_acquire);
-            if (expected && g_passSlots[idx].cmdBuffer.compare_exchange_strong(expected, cmdBuffer, std::memory_order_acq_rel)) {
+            if (expected && expected != kSlotPublishing &&
+                g_passSlots[idx].cmdBuffer.compare_exchange_strong(expected, kSlotPublishing, std::memory_order_acq_rel)) {
                 ResetPassSlotState(g_passSlots[idx]);
                 g_passSlots[idx].lastFrame.store(curFrame, std::memory_order_relaxed);
+                g_passSlots[idx].cmdBuffer.store(cmdBuffer, std::memory_order_release);
                 return &g_passSlots[idx];
             }
         }
@@ -1555,7 +1565,11 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
 
     int result = g_Original_vkCreateSwapchainKHR(
         device, passModifiedInfo ? static_cast<const void*>(&modInfo) : pCreateInfo, pAllocator, pSwapchain);
-    if (result != 0 && passModifiedInfo) {
+    // VK_SUBOPTIMAL_KHR (-1000001003) is a *successful* create with a valid
+    // handle: retrying it would leak the first swapchain, and skipping the
+    // tracking below would leave this swapchain invisible to CBR.
+    constexpr int kVkSuboptimalKHR = -1000001003;
+    if (result < 0 && result != kVkSuboptimalKHR && passModifiedInfo) {
         if (hasValidInfo) {
             MinimalVkSwapchainCreateInfoKHR origCopy{};
             std::memcpy(&origCopy, pCreateInfo, sizeof(origCopy));
@@ -1564,7 +1578,7 @@ int Hooked_vkCreateSwapchainKHR(void* device, const void* pCreateInfo, const voi
         result = g_Original_vkCreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
     }
 
-    if (result == 0) { // VK_SUCCESS
+    if (result == 0 || result == kVkSuboptimalKHR) { // VK_SUCCESS / VK_SUBOPTIMAL_KHR (valid handle either way)
         if (pSwapchain) {
             void* createdSwapchain = nullptr;
             std::memcpy(&createdSwapchain, pSwapchain, sizeof(createdSwapchain));
@@ -1748,7 +1762,7 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
             }
             {
                 const void* pNextScan = modDevInfo.pNext;
-                for (int scanHop = 0; scanHop < 16 && pNextScan != nullptr; ++scanHop) {
+                for (int scanHop = 0; scanHop < 64 && pNextScan != nullptr; ++scanHop) {
                     uint32_t scanSType = 0u;
                     std::memcpy(&scanSType, pNextScan, sizeof(scanSType));
                     if (scanSType == kVkStructureTypeShaderFloat16Int8Features) {
@@ -1800,7 +1814,7 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
                         // Scan pNext for Features2 before falling back to pEnabledFeatures
                         bool hasFeatures2 = false;
                         const void* cursor = modDevInfo.pNext;
-                        for (int hop = 0; hop < 16 && cursor != nullptr; ++hop) {
+                        for (int hop = 0; hop < 64 && cursor != nullptr; ++hop) {
                             uint32_t nodeSType = 0u;
                             std::memcpy(&nodeSType, cursor, sizeof(nodeSType));
                             if (nodeSType == kVkStructureTypePhysicalDeviceFeatures2) {
@@ -1860,7 +1874,7 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
                         // pEnabledFeatures when no Features2 node exists at all.
                         bool chainHasFeatures2 = false;
                         const void* cursor = modDevInfo.pNext;
-                        for (int hop = 0; hop < 16 && cursor != nullptr; ++hop) {
+                        for (int hop = 0; hop < 64 && cursor != nullptr; ++hop) {
                             uint32_t nodeSType = 0u;
                             std::memcpy(&nodeSType, cursor, sizeof(nodeSType));
                             if (nodeSType == kVkStructureTypePhysicalDeviceFeatures2) { chainHasFeatures2 = true; break; }
@@ -1997,6 +2011,12 @@ int Hooked_vkCreateDevice(void* physicalDevice, const void* pCreateInfo, const v
 void Hooked_vkDestroyDevice(void* device, const void* pAllocator) {
     ScopedVulkanHookGuard hookGuard; // P0-6 in-flight tracking
     if (device) {
+        // Defect #75 (residual): only the active/owning device may wipe the
+        // process-global tracking maps; destroying a secondary device must
+        // not blind the primary device's tracking.
+        const bool isActiveDevice =
+            (device == g_activeDevice.load(std::memory_order_acquire)) ||
+            (device == RenderTargetManager::Get().GetVulkanDevice());
         if (device == g_activeDevice.load(std::memory_order_acquire)) {
             g_activeDevice.store(nullptr, std::memory_order_release);
         }
@@ -2005,17 +2025,17 @@ void Hooked_vkDestroyDevice(void* device, const void* pAllocator) {
             ReconstructionPass::Get().SetVulkanFloat16Enabled(false);
             RenderTargetManager::Get().DestroyVulkanResources();
         }
-        {
+        if (isActiveDevice) {
             std::lock_guard<std::mutex> lock(g_attachmentMutex);
             g_images.clear();
             g_imageViews.clear();
             g_framebuffers.clear();
             g_renderPasses.clear();
+            g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
+            ResetScenePassConfirmation();
+            ResetAllPassSlots();
+            ResetDiagnosticsTrackers();
         }
-        g_verifiedSceneRenderPass.store(nullptr, std::memory_order_release);
-ResetScenePassConfirmation();
-        ResetAllPassSlots();
-        ResetDiagnosticsTrackers();
         CBR_LOG_INFO("vkDestroyDevice intercepted for device %p.", device);
     }
     if (g_Original_vkDestroyDevice) {
@@ -2465,7 +2485,7 @@ inline void RecordTrackedRenderPass(void* rpHandle, const std::vector<TrackedRen
     rp.hasDepth = hasDepth;
     rp.hasMsaa2x = hasMsaa2x;
     const uint32_t targetSamples = RenderTargetManager::Get().GetDimensions().msaaSamples;
-    const auto& config = ConfigManager::Get().GetConfig();
+    const auto config = CBREngine::Get().GetCachedFrameConfig(); // per-frame snapshot, matches dispatch gates
     if (config.forcedSceneRenderPassHandle != 0) {
         rp.isCandidateGeometryPass = (reinterpret_cast<uint64_t>(rpHandle) == config.forcedSceneRenderPassHandle);
     } else {
@@ -2729,6 +2749,14 @@ inline void ApplyAnySetScissor(void* commandBuffer, uint32_t firstScissor, uint3
 template <typename OrigFn>
 inline void HandleSetViewportCommon(void* commandBuffer, uint32_t firstViewport, uint32_t viewportCount,
                                     const MinimalVkViewport* pViewports, OrigFn&& callOrig) {
+    // Secondary-contents passes: the primary CB may only record ExecuteCommands
+    // between Begin/EndRenderPass; rewriting the viewport here is a VUID.
+    if (const PassSlot* activeSlot = FindPassSlot(commandBuffer)) {
+        if (activeSlot->activeContents.load(std::memory_order_acquire) == 2u) {
+            callOrig(viewportCount, pViewports);
+            return;
+        }
+    }
     if (!pViewports || viewportCount == 0 || !CBREngine::Get().IsEnabled()) {
         callOrig(viewportCount, pViewports);
         return;
@@ -2814,6 +2842,14 @@ inline void HandleSetViewportCommon(void* commandBuffer, uint32_t firstViewport,
 template <typename OrigFn>
 inline void HandleSetScissorCommon(void* commandBuffer, uint32_t firstScissor, uint32_t scissorCount,
                                    const MinimalVkRect2D* pScissors, OrigFn&& callOrig) {
+    // Secondary-contents passes: primary-CB scissor rewrites are VUIDs here
+    // (see HandleSetViewportCommon).
+    if (const PassSlot* activeSlot = FindPassSlot(commandBuffer)) {
+        if (activeSlot->activeContents.load(std::memory_order_acquire) == 2u) {
+            callOrig(scissorCount, pScissors);
+            return;
+        }
+    }
     if (!pScissors || scissorCount == 0 || !CBREngine::Get().IsEnabled()) {
         callOrig(scissorCount, pScissors);
         return;
@@ -3188,7 +3224,7 @@ inline void TryConsumeNativeQuarterComposite(void* commandBuffer,
             return;
         }
 
-        const auto cfg = ConfigManager::Get().GetConfig();
+        const auto cfg = CBREngine::Get().GetCachedFrameConfig(); // per-frame snapshot, matches dispatch gates
         const bool hasGuide = !cfg.skipStage2Guide &&
                               ((swpUsage & 0x00000001u /* TRANSFER_SRC_BIT */) != 0u) &&
                               (res.swapchainGuide.image != nullptr);
@@ -3378,16 +3414,19 @@ inline BeginPassQualifyResult PrepareCandidatePassBegin(void* commandBuffer,
     void* verifiedRp = g_verifiedSceneRenderPass.load(std::memory_order_acquire);
     const bool wasProvisionallyDownscaled = slot->viewportDownscaled.load(std::memory_order_acquire) ||
                                             slot->nativeQuarterShifted.load(std::memory_order_acquire);
+    // Dynamic rendering has no VkRenderPass handle: key the H-01 streak on
+    // the framebuffer/scene color instead of bypassing qualification entirely.
+    void* const confirmId = renderPass ? renderPass : (framebuffer ? framebuffer : resolved.colorImage);
     const bool passCandidate = isFullExtent &&
                                candidateAllowed &&
                                !resolved.colorIsSwapchain &&
                                !CBREngine::Get().HasDispatchedThisFrame() &&
-                               (!verifiedRp || !renderPass || renderPass == verifiedRp);
+                               (!verifiedRp || !confirmId || confirmId == verifiedRp);
     // H-01: passCandidate only describes tracking/qualification; the deferred
     // viewport/scissor rewrite in FinalizeCandidatePassBegin must additionally
     // wait for ScenePassDownscaleConfirmed so it never downscales a pass that
     // EndRenderPass will refuse to dispatch (unconfirmed streak < 3).
-    const bool downscaleConfirmed = passCandidate && ScenePassDownscaleConfirmed(renderPass);
+    const bool downscaleConfirmed = passCandidate && ScenePassDownscaleConfirmed(confirmId);
     const bool isFullscreenSingleTargetQuad =
         CBREngine::Get().GetCachedFrameConfig().shiftOnlyGeometryPasses &&
         resolved.rpTracked &&
@@ -3465,6 +3504,11 @@ inline BeginPassQualifyResult PrepareCandidatePassBegin(void* commandBuffer,
 }
 
 inline void FinalizeCandidatePassBegin(void* commandBuffer, const BeginPassQualifyResult& q) {
+    // Secondary-contents passes: no viewport/scissor/sample-location commands
+    // may be recorded on the primary CB between Begin/EndRenderPass.
+    if (q.slot && q.slot->activeContents.load(std::memory_order_acquire) == 2u) {
+        return;
+    }
     // H-01: passCandidate alone must not downscale; require the same
     // confirmation predicate as CanDownscaleCommandBuffer (native-quarter
     // shift is exempt: the EndRenderPass H-01 block never applies there).
@@ -3499,7 +3543,7 @@ inline void FinalizeCandidatePassBegin(void* commandBuffer, const BeginPassQuali
 }
 
 template <typename OrigFn>
-inline void HandleBeginRenderPassCommon(void* commandBuffer, const void* pRenderPassBegin, OrigFn&& callOrig) {
+inline void HandleBeginRenderPassCommon(void* commandBuffer, const void* pRenderPassBegin, uint32_t contents, OrigFn&& callOrig) {
     BeginPassQualifyResult q{};
 
     const bool cbrOn = CBREngine::Get().IsEnabled();
@@ -3522,7 +3566,7 @@ inline void HandleBeginRenderPassCommon(void* commandBuffer, const void* pRender
             std::vector<void*> overrideViews;
             if (matching) {
                 const void* pNextCursor = info.pNext;
-                for (int hop = 0; hop < 8 && pNextCursor != nullptr; ++hop) {
+                for (int hop = 0; hop < 64 && pNextCursor != nullptr; ++hop) {
                     uint32_t extSType = 0;
                     std::memcpy(&extSType, pNextCursor, sizeof(extSType));
                     if (extSType == kVkStructureTypeRenderPassAttachmentBeginInfo) {
@@ -3559,6 +3603,11 @@ inline void HandleBeginRenderPassCommon(void* commandBuffer, const void* pRender
                 : (!resolved.rpRegistryNonEmpty && !resolved.colorIsSwapchain && hasHdrAndDepth);
             if (cbrOn) {
                 q = PrepareCandidatePassBegin(commandBuffer, info.renderPass, info.framebuffer, w, h, resolved, matching, candidateAllowed);
+            }
+            if (q.slot) {
+                // Remember subpass contents so Finalize/SetViewport/SetScissor
+                // can suppress primary-CB rewrites for SECONDARY passes.
+                q.slot->activeContents.store(contents, std::memory_order_release);
             }
             if (matching && w == dims.fullWidth && h == dims.fullHeight && resolved.colorIsSwapchain) {
                 if (cbrOn) {
@@ -3835,7 +3884,7 @@ void Hooked_vkCmdExecuteCommands(void* commandBuffer, uint32_t commandBufferCoun
 void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBegin, uint32_t contents) {
     ScopedVulkanHookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_vkCmdBeginRenderPass) return;
-    HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, [&]() {
+    HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, contents, [&]() {
         g_Original_vkCmdBeginRenderPass(commandBuffer, pRenderPassBegin, contents);
     });
 }
@@ -3843,7 +3892,7 @@ void Hooked_vkCmdBeginRenderPass(void* commandBuffer, const void* pRenderPassBeg
 void Hooked_vkCmdBeginRenderPass2(void* commandBuffer, const void* pRenderPassBegin, const void* pSubpassBeginInfo) {
     ScopedVulkanHookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_vkCmdBeginRenderPass2) return;
-    HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, [&]() {
+    HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, 0u, [&]() {
         g_Original_vkCmdBeginRenderPass2(commandBuffer, pRenderPassBegin, pSubpassBeginInfo);
     });
 }
@@ -3851,7 +3900,7 @@ void Hooked_vkCmdBeginRenderPass2(void* commandBuffer, const void* pRenderPassBe
 void Hooked_vkCmdBeginRenderPass2KHR(void* commandBuffer, const void* pRenderPassBegin, const void* pSubpassBeginInfo) {
     ScopedVulkanHookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_vkCmdBeginRenderPass2KHR) return;
-    HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, [&]() {
+    HandleBeginRenderPassCommon(commandBuffer, pRenderPassBegin, 0u, [&]() {
         g_Original_vkCmdBeginRenderPass2KHR(commandBuffer, pRenderPassBegin, pSubpassBeginInfo);
     });
 }
@@ -4080,6 +4129,7 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
             bool nativeQuarterShifted = false;
             PassSlot* slot = FindPassSlot(commandBuffer);
             if (slot) {
+                slot->activeContents.store(0u, std::memory_order_release); // pass ended; secondary-contents gate lifts
                 downscaled = slot->viewportDownscaled.load(std::memory_order_acquire);
                 const bool matching = slot->hasMatchingExtent.load(std::memory_order_acquire);
                 nativeQuarter = slot->nativeQuarterPass.load(std::memory_order_acquire);
@@ -4263,14 +4313,17 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
             // distinct VkRenderPass handles per frame, so per-pass streaks there would
             // either never confirm or pin a non-HDR G-Buffer pass seen 3x in one frame.
             bool scenePassConfirmed = true;
-            if (isScenePass && !nativeQuarter && !colorIsSwapchain && activeRp) {
+            // Dynamic rendering (activeRp == nullptr): key the streak on the
+            // scene color image so qualification is not bypassed entirely.
+            void* const confirmId = activeRp ? activeRp : gameColorImage;
+            if (isScenePass && !nativeQuarter && !colorIsSwapchain && confirmId) {
                 void* verifiedRpNow = g_verifiedSceneRenderPass.load(std::memory_order_acquire);
-                const uint64_t forcedRp = ConfigManager::Get().GetConfig().forcedSceneRenderPassHandle;
-                const bool userPinned = (forcedRp != 0u && forcedRp == reinterpret_cast<uint64_t>(activeRp));
-                if (!userPinned && verifiedRpNow != activeRp) {
+                const uint64_t forcedRp = CBREngine::Get().GetCachedFrameConfig().forcedSceneRenderPassHandle;
+                const bool userPinned = (forcedRp != 0u && forcedRp == reinterpret_cast<uint64_t>(confirmId));
+                if (!userPinned && verifiedRpNow != confirmId) {
                     const uint32_t curFrameH01 = CBREngine::Get().GetCurrentFrameIndex();
                     uint32_t streak = 1u;
-                    if (g_candidateSceneRenderPass.load(std::memory_order_acquire) == activeRp) {
+                    if (g_candidateSceneRenderPass.load(std::memory_order_acquire) == confirmId) {
                         if (g_candidateSceneRpLastFrame.load(std::memory_order_acquire) == curFrameH01) {
                             streak = g_candidateSceneRpStreak.load(std::memory_order_acquire); // same frame: no increment
                         } else {
@@ -4278,7 +4331,7 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                             streak = g_candidateSceneRpStreak.fetch_add(1u, std::memory_order_acq_rel) + 1u;
                         }
                     } else {
-                        g_candidateSceneRenderPass.store(activeRp, std::memory_order_release);
+                        g_candidateSceneRenderPass.store(confirmId, std::memory_order_release);
                         g_candidateSceneRpStreak.store(1u, std::memory_order_release);
                         g_candidateSceneRpLastFrame.store(curFrameH01, std::memory_order_release);
                     }
@@ -4286,8 +4339,8 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                         scenePassConfirmed = false;
                         isScenePass = false; // fail open: native rendering until confirmed
                     } else {
-                        g_verifiedSceneRenderPass.store(activeRp, std::memory_order_release);
-                        CBR_LOG_INFO("Scene render pass confirmed after %u consecutive frames (rp=%p) and pinned. Set ForcedSceneRenderPassHandle=%llu to override.", streak, activeRp, static_cast<unsigned long long>(reinterpret_cast<uint64_t>(activeRp)));
+                        g_verifiedSceneRenderPass.store(confirmId, std::memory_order_release);
+                        CBR_LOG_INFO("Scene render pass confirmed after %u consecutive frames (rp=%p) and pinned. Set ForcedSceneRenderPassHandle=%llu to override.", streak, confirmId, static_cast<unsigned long long>(reinterpret_cast<uint64_t>(confirmId)));
                     }
                 }
             }
@@ -4390,6 +4443,10 @@ inline void HandleEndRenderPassCommon(void* commandBuffer, OrigFn&& callOrig) {
                         );
                     } else if (gameColorImage && !gameResolveColorImage) {
                         // Game rendered 2x MSAA without inline resolve attachment; arm vkCmdResolveImage to intercept (Item C-02)
+                        // Defect #68: key the token by frame as well as image;
+                        // a resolve recorded in a later frame must not consume
+                        // a stale token (it falls through to the native resolve).
+                        g_pendingResolveFrame.store(CBREngine::Get().GetCurrentFrameIndex(), std::memory_order_release);
                         g_pendingResolveColorImage.store(gameColorImage, std::memory_order_release);
                     }
 
@@ -4574,7 +4631,9 @@ void Hooked_vkCmdResolveImage(void* commandBuffer, void* srcImage, uint32_t srcI
 
     if (CBREngine::Get().IsEnabled() && srcImage) {
         void* pending = g_pendingResolveColorImage.load(std::memory_order_acquire);
-        if (pending && srcImage == pending) {
+        const uint32_t pendingFrame = g_pendingResolveFrame.load(std::memory_order_acquire);
+        if (pending && srcImage == pending &&
+            pendingFrame == CBREngine::Get().GetCurrentFrameIndex()) {
             // P1-08: peek only — the token is cleared below solely when the
             // blit-back is actually taken, so a failed eligibility check
             // does not permanently lose this frame's blit-back.
@@ -4782,7 +4841,7 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
                         bool existingLocAtHead = false;
                         {
                             const void* scanNode = modMs[i].pNext;
-                            for (int hop = 0; hop < 16 && scanNode != nullptr; ++hop) {
+                            for (int hop = 0; hop < 64 && scanNode != nullptr; ++hop) {
                                 uint32_t nodeSType = 0u;
                                 std::memcpy(&nodeSType, scanNode, sizeof(nodeSType));
                                 struct MinimalVkBaseNode { uint32_t sType; const void* pNext; };
@@ -4882,7 +4941,16 @@ int Hooked_vkCreateGraphicsPipelines(void* device, void* pipelineCache, uint32_t
 int Hooked_vkCreateSampler(void* device, const MinimalVkSamplerCreateInfo* pCreateInfo, const void* pAllocator, void* pSampler) {
     ScopedVulkanHookGuard hookGuard; // P0-6 in-flight tracking
     if (!g_Original_vkCreateSampler) {
-        return -1; // VK_ERROR_INITIALIZATION_FAILED
+        // Fail-open: resolve the real entry point directly instead of
+        // failing the game's vkCreateSampler (null sampler downstream).
+        if (device) {
+            if (void* resolved = ResolveRawVkDeviceProc(device, "vkCreateSampler")) {
+                g_Original_vkCreateSampler = reinterpret_cast<PFN_vkCreateSampler>(resolved);
+            }
+        }
+    }
+    if (!g_Original_vkCreateSampler) {
+        return kVkErrorInitializationFailed; // -3 (was hardcoded -1 = VK_ERROR_OUT_OF_HOST_MEMORY)
     }
     const auto& config = ConfigManager::Get().GetConfig();
     g_samplerTotalCount.fetch_add(1u, std::memory_order_relaxed);
@@ -5125,13 +5193,29 @@ bool HookManager::InstallVulkanHooks() {
     auto installExportHook = [&](const char* name, void* hookFn, void** origSlot, bool countsAsCore) {
         void* target = reinterpret_cast<void*>(GetProcAddress(vulkanModule, name));
         if (!target) return;
+        {
+            // Retry guard: if WE already installed this target, MH_CreateHook
+            // returns MH_ERROR_ALREADY_CREATED without writing *origSlot;
+            // falling back to the bare export would make our detour call
+            // itself (infinite recursion). The trampoline from the first
+            // install is already in *origSlot — just re-enable.
+            std::lock_guard<std::mutex> trackedLock(g_vkHookMutex);
+            for (void* existing : g_HookedVulkanTargets) {
+                if (existing == target) {
+                    // Enable result is load-bearing: a failed enable must not
+                    // report success (hook-enable false-success).
+                    if (MH_EnableHook(target) == MH_OK && countsAsCore) hookedAny = true;
+                    return;
+                }
+            }
+        }
         const MH_STATUS st = MH_CreateHook(target, reinterpret_cast<LPVOID>(hookFn), reinterpret_cast<LPVOID*>(origSlot));
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
             // M-13: if another module created the hook first, MH_CreateHook does not
             // write ppOriginal — fall back to the loader export so wrappers never
             // dereference null and silently drop game calls.
             if (!*origSlot) *origSlot = target;
-            MH_EnableHook(target);
+            const MH_STATUS enableStatus = MH_EnableHook(target);
             {
                 std::lock_guard<std::mutex> lock(g_vkHookMutex);
                 bool alreadyTracked = false;
@@ -5142,8 +5226,15 @@ bool HookManager::InstallVulkanHooks() {
                     g_HookedVulkanTargets.push_back(target);
                 }
             }
-            CBR_LOG_INFO("MinHook: Successfully detoured %s (export at 0x%p).", name, target);
-            if (countsAsCore) hookedAny = true;
+            if (enableStatus == MH_OK) {
+                CBR_LOG_INFO("MinHook: Successfully detoured %s (export at 0x%p).", name, target);
+                if (countsAsCore) hookedAny = true;
+            } else {
+                // Hook created but NOT enabled: detours will not fire. Stay
+                // tracked so a retry re-enables via the guard above, but do
+                // not count this as a successful install.
+                CBR_LOG_WARN("MinHook: MH_EnableHook failed for %s (status: %d); hook inactive until retry.", name, static_cast<int>(enableStatus));
+            }
         } else if (!countsAsCore) {
             *origSlot = target;
             CBR_LOG_INFO("Directly resolved %s: 0x%p", name, target);

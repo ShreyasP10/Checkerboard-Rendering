@@ -417,6 +417,16 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
         CBR_LOG_ERROR("CreateVulkanResources called before RenderTargetManager::Initialize; refusing (fail-open).");
         return false;
     }
+    {
+        // Defect #72 (residual): a zero extent (e.g. swapchain hook saw an
+        // invalid 0x0) must never allocate targets at stale/default dims.
+        const TargetDimensions dimsNow = GetDimensions();
+        if (dimsNow.fullWidth == 0u || dimsNow.fullHeight == 0u) {
+            CBR_LOG_ERROR("CreateVulkanResources: zero target extent (%ux%u); refusing (fail-open).",
+                          dimsNow.fullWidth, dimsNow.fullHeight);
+            return false;
+        }
+    }
 
     DestroyVulkanResources();
     m_vkDevice = vkDevice;
@@ -456,8 +466,15 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
     auto pfnBindImageMemory = reinterpret_cast<PFN_vkBindImageMemory>(resolveDeviceFunc("vkBindImageMemory"));
     auto pfnCreateImageView = reinterpret_cast<PFN_vkCreateImageView>(resolveDeviceFunc("vkCreateImageView"));
     auto pfnCreateSampler = reinterpret_cast<PFN_vkCreateSampler>(resolveDeviceFunc("vkCreateSampler"));
+    // Defect #82: try the raw device-proc resolver first so creation does
+    // not depend on the loader module being present (static-ICD hosts);
+    // loader symbol remains the fallback.
     auto pfnGetPhysMemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
-        GetVulkanLoaderSymbol(vulkanModule, "vkGetPhysicalDeviceMemoryProperties"));
+        rawResolver ? rawResolver(vkDevice, "vkGetPhysicalDeviceMemoryProperties") : nullptr);
+    if (!pfnGetPhysMemProps) {
+        pfnGetPhysMemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+            GetVulkanLoaderSymbol(vulkanModule, "vkGetPhysicalDeviceMemoryProperties"));
+    }
 
     if (!pfnCreateImage || !pfnGetImageMemoryRequirements || !pfnAllocateMemory ||
         !pfnBindImageMemory || !pfnCreateImageView || !pfnCreateSampler) {
@@ -597,8 +614,13 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
     uint32_t quarterSampleBit = (dims.msaaSamples == 1u) ? kVkSampleCount1Bit : kVkSampleCount2Bit;
     const uint32_t depthFormat = m_preferredVulkanDepthFormat.load(std::memory_order_acquire);
     if (quarterSampleBit == kVkSampleCount2Bit && vkPhysicalDevice) {
+        // Defect #82: raw resolver first, loader symbol fallback (see above).
         auto pfnGetImgFmtProps = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
-            GetVulkanLoaderSymbol(vulkanModule, "vkGetPhysicalDeviceImageFormatProperties"));
+            rawResolver ? rawResolver(vkDevice, "vkGetPhysicalDeviceImageFormatProperties") : nullptr);
+        if (!pfnGetImgFmtProps) {
+            pfnGetImgFmtProps = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+                GetVulkanLoaderSymbol(vulkanModule, "vkGetPhysicalDeviceImageFormatProperties"));
+        }
         if (pfnGetImgFmtProps) {
             MinimalVkImageFormatProperties qColorFmtProps{};
             MinimalVkImageFormatProperties qDepthFmtProps{};
@@ -731,8 +753,12 @@ bool RenderTargetManager::CreateVulkanResources(void* vkDevice, void* vkPhysical
 
 void RenderTargetManager::DestroyVulkanResources() {
     if (!m_vkDevice) {
-        // Defect #69: never leave AreCreated()==true over dead handles.
-        m_vkResources = {};
+        // Defect #69/#62: never leave AreCreated()==true over dead handles,
+        // and publish the empty set under the same lock snapshot readers use.
+        {
+            std::unique_lock<std::shared_mutex> lock(m_mutex);
+            m_vkResources = {};
+        }
         m_vkResourcesCreated.store(false, std::memory_order_release);
         return;
     }
@@ -742,8 +768,9 @@ void RenderTargetManager::DestroyVulkanResources() {
         {
             std::unique_lock<std::shared_mutex> lock(m_mutex);
             m_layoutByCmdBuffer.clear();
+            m_layoutCbOrder.clear();
+            m_vkResources = {};
         }
-        m_vkResources = {};
         m_vkResourcesCreated.store(false);
         m_vkDevice = nullptr;
         return;
@@ -773,52 +800,65 @@ void RenderTargetManager::DestroyVulkanResources() {
     auto pfnDestroyImageView = reinterpret_cast<PFN_vkDestroyImageView>(resolveDeviceFunc("vkDestroyImageView"));
     auto pfnDestroySampler = reinterpret_cast<PFN_vkDestroySampler>(resolveDeviceFunc("vkDestroySampler"));
 
+    // Defect #62: snapshot the live set and publish the empty set under the
+    // writer lock FIRST, so snapshot readers never observe half-destroyed
+    // (torn view/image/memory) fields; the driver destroys below then run
+    // on the private copy outside the lock (a concurrent snapshot simply
+    // sees "no resources" and fails open).
+    VulkanRenderTargetSet dying{};
+    void* dyingDevice = m_vkDevice;
+    {
+        std::shared_lock<std::shared_mutex> lock(m_mutex);
+        dying = m_vkResources;
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(m_mutex);
+        m_vkResources = {};
+        m_layoutByCmdBuffer.clear();
+        m_layoutCbOrder.clear();
+    }
+    m_vkResourcesCreated.store(false, std::memory_order_release);
+
     auto destroyTexture = [&](VulkanTextureResource& tex) {
         // Defect #69: view -> image -> memory (freeing memory of a live
         // image is a validation error / use-after-free).
         if (pfnDestroyImageView && tex.view) {
-            pfnDestroyImageView(m_vkDevice, tex.view, nullptr);
+            pfnDestroyImageView(dyingDevice, tex.view, nullptr);
             tex.view = nullptr;
         }
         if (pfnDestroyImage && tex.image) {
-            pfnDestroyImage(m_vkDevice, tex.image, nullptr);
+            pfnDestroyImage(dyingDevice, tex.image, nullptr);
             tex.image = nullptr;
         }
         if (pfnFreeMemory && tex.memory) {
-            pfnFreeMemory(m_vkDevice, tex.memory, nullptr);
+            pfnFreeMemory(dyingDevice, tex.memory, nullptr);
             tex.memory = nullptr;
         }
     };
 
-    destroyTexture(m_vkResources.quarterColor);
-    destroyTexture(m_vkResources.quarterDepth);
-    destroyTexture(m_vkResources.velocity);
+    destroyTexture(dying.quarterColor);
+    destroyTexture(dying.quarterDepth);
+    destroyTexture(dying.velocity);
     for (int i = 0; i < 2; ++i) {
-        destroyTexture(m_vkResources.historyColor[i]);
-        destroyTexture(m_vkResources.historyDepth[i]);
+        destroyTexture(dying.historyColor[i]);
+        destroyTexture(dying.historyDepth[i]);
     }
-    destroyTexture(m_vkResources.outputColor);
-    destroyTexture(m_vkResources.outputDepth);
-    destroyTexture(m_vkResources.swapchainGuide);
-    destroyTexture(m_vkResources.presentOut);
+    destroyTexture(dying.outputColor);
+    destroyTexture(dying.outputDepth);
+    destroyTexture(dying.swapchainGuide);
+    destroyTexture(dying.presentOut);
 
     if (pfnDestroySampler) {
-        if (m_vkResources.linearSampler) {
-            pfnDestroySampler(m_vkDevice, m_vkResources.linearSampler, nullptr);
-            m_vkResources.linearSampler = nullptr;
+        if (dying.linearSampler) {
+            pfnDestroySampler(dyingDevice, dying.linearSampler, nullptr);
+            dying.linearSampler = nullptr;
         }
-        if (m_vkResources.pointSampler) {
-            pfnDestroySampler(m_vkDevice, m_vkResources.pointSampler, nullptr);
-            m_vkResources.pointSampler = nullptr;
+        if (dying.pointSampler) {
+            pfnDestroySampler(dyingDevice, dying.pointSampler, nullptr);
+            dying.pointSampler = nullptr;
         }
     }
 
-    {
-        std::unique_lock<std::shared_mutex> lock(m_mutex);
-        m_layoutByCmdBuffer.clear();
-    }
-    m_vkResources = {};
-    m_vkResourcesCreated.store(false);
     m_vkDevice = nullptr;
     CBR_LOG_INFO("Vulkan render targets & samplers released.");
 }
@@ -858,7 +898,13 @@ void RenderTargetManager::SetVulkanImageLayoutForCmdBuffer(void* cmdBuffer, void
         while (m_layoutByCmdBuffer.size() > 256u && !m_layoutCbOrder.empty()) {
             void* oldest = m_layoutCbOrder.front();
             m_layoutCbOrder.pop_front();
-            if (oldest == cmdBuffer) continue;
+            if (oldest == cmdBuffer) {
+                // Never evict the CB being written right now; rotate it to
+                // the back so it stays tracked instead of losing its entry.
+                m_layoutCbOrder.push_back(oldest);
+                if (m_layoutCbOrder.size() <= 1u) break;
+                continue;
+            }
             m_layoutByCmdBuffer.erase(oldest);
         }
     }
@@ -869,6 +915,12 @@ void RenderTargetManager::ResetVulkanCommandBufferLayouts(void* cmdBuffer) {
     if (!cmdBuffer) return;
     std::unique_lock<std::shared_mutex> lock(m_mutex);
     m_layoutByCmdBuffer.erase(cmdBuffer);
+    // Keep the FIFO in[u]sync: a stale deque entry would later evict a live
+    // re-inserted entry for the same (recycled) CB pointer.
+    for (auto it = m_layoutCbOrder.begin(); it != m_layoutCbOrder.end();) {
+        if (*it == cmdBuffer) it = m_layoutCbOrder.erase(it);
+        else ++it;
+    }
 }
 
 void RenderTargetManager::ForgetVulkanImageLayouts(void* vkImage) {
@@ -918,6 +970,20 @@ uint32_t RenderTargetManager::GetVulkanImageLayout(void* vkImage) const {
 bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
     if (!d3d12Device) {
         return false;
+    }
+    // Defect #72 (DX12 mirror): refuse stale/default/zero extents before
+    // destroying anything or touching the device (fail-open).
+    if (!m_initialized.load(std::memory_order_acquire)) {
+        CBR_LOG_ERROR("CreateDX12Resources called before RenderTargetManager::Initialize; refusing (fail-open).");
+        return false;
+    }
+    {
+        const TargetDimensions dimsNow = GetDimensions();
+        if (dimsNow.fullWidth == 0u || dimsNow.fullHeight == 0u) {
+            CBR_LOG_ERROR("CreateDX12Resources: zero target extent (%ux%u); refusing (fail-open).",
+                          dimsNow.fullWidth, dimsNow.fullHeight);
+            return false;
+        }
     }
 
 #if defined(_WIN32)

@@ -857,7 +857,7 @@ std::vector<uint32_t> ReconstructionPass::LoadSpvFile(const std::filesystem::pat
     file.seekg(0);
     file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(fileSize));
     if (buffer.empty() || buffer[0] != 0x07230203) {
-        CBR_LOG_ERROR("Invalid SPIR-V magic header (0x%08X) in %s", buffer.empty() ? 0 : buffer[0], path.string().c_str());
+        CBR_LOG_ERROR("Invalid SPIR-V magic header (0x%08X) in %s", buffer.empty() ? 0 : buffer[0], PathToLogString(path).c_str());
         return {};
     }
     return buffer;
@@ -1310,7 +1310,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             const int smRes = pfnCreateShaderModule(m_device, &smCreate, nullptr, &smHandle);
             if (smRes != 0 || !smHandle) {
                 CBR_LOG_WARN("vkCreateShaderModule failed for %s (code=%d); trying next candidate.",
-                             spvPath.string().c_str(), smRes);
+                             PathToLogString(spvPath).c_str(), smRes);
                 continue;
             }
 
@@ -1334,7 +1334,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
                 return true;
             }
             CBR_LOG_WARN("vkCreateComputePipelines failed for %s (code=%d); trying fallback.",
-                         spvPath.string().c_str(), cpRes);
+                         PathToLogString(spvPath).c_str(), cpRes);
         }
         return false;
     };
@@ -1395,7 +1395,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             m_pipeline1x = pipe1x;
             m_ownsPipeline1x = true;
             CBR_LOG_INFO("Loaded auxiliary 1x Pre-Tonemap Temporal SPIR-V shader: %s (%zu bytes)",
-                         resolved1xPath.string().c_str(), resolved1xBytes);
+                         PathToLogString(resolved1xPath).c_str(), resolved1xBytes);
         }
     }
 
@@ -1498,7 +1498,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             m_temporal1xPipeline = pipeTemp1x;
             m_ownsTemporal1xPipeline = true;
             CBR_LOG_INFO("Loaded variable-ratio 1x Pre-Tonemap Temporal SPIR-V shader: %s (%zu bytes)",
-                         resolvedTemp1xPath.string().c_str(), resolvedTemp1xBytes);
+                         PathToLogString(resolvedTemp1xPath).c_str(), resolvedTemp1xBytes);
         }
         std::vector<std::filesystem::path> temporal1xNoLdsPaths;
         if (useFp16) {
@@ -1512,7 +1512,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             m_temporal1xNoLdsPipeline = pipeTemp1xNoLds;
             m_ownsTemporal1xNoLdsPipeline = true;
             CBR_LOG_INFO("Loaded variable-ratio 1x Pre-Tonemap Temporal (no-LDS) SPIR-V shader: %s (%zu bytes)",
-                         resolvedNoLdsPath.string().c_str(), resolvedNoLdsBytes);
+                         PathToLogString(resolvedNoLdsPath).c_str(), resolvedNoLdsBytes);
         }
         std::vector<std::filesystem::path> temporal1xDirectPaths;
         if (useFp16) {
@@ -1526,12 +1526,12 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             m_temporal1xDirectPipeline = pipeTemp1xDirect;
             m_ownsTemporal1xDirectPipeline = true;
             CBR_LOG_INFO("Loaded variable-ratio 1x Pre-Tonemap Temporal (no-LDS direct-out) SPIR-V shader: %s (%zu bytes)",
-                         resolvedDirectPath.string().c_str(), resolvedDirectBytes);
+                         PathToLogString(resolvedDirectPath).c_str(), resolvedDirectBytes);
         }
     }
 
     CBR_LOG_INFO("Loaded Stage-1 Reconstruction SPIR-V shader from: %s (%zu bytes, kEnableICtCp=%u, MsaaSamples=%u, fp16Device=%d).",
-                 resolvedShaderPath.string().c_str(), resolvedByteSize,
+                 PathToLogString(resolvedShaderPath).c_str(), resolvedByteSize,
                  enableICtCp, RenderTargetManager::Get().GetDimensions().msaaSamples, useFp16 ? 1 : 0);
 
     // Stage-2 Guided Present Composite pipeline (prefers FP16 when device enables shaderFloat16, falls back cleanly to FP32)
@@ -1549,7 +1549,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             m_presentPipeline = pPipe;
             m_ownsPresentPipeline = true;
             CBR_LOG_INFO("Loaded Stage-2 Guided Present SPIR-V shader: %s (%zu bytes)",
-                         resolvedPresentPath.string().c_str(), resolvedPresentBytes);
+                         PathToLogString(resolvedPresentPath).c_str(), resolvedPresentBytes);
         } else {
             CBR_LOG_WARN("Stage-2 shader 'cbr_guided_present.spv' not found; guided present composite unavailable.");
         }
@@ -1659,7 +1659,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
                                     m_ownsHudPipeline = true;
                                     m_hudDescriptorPool = hudPool;
                                     CBR_LOG_INFO("Loaded Right-Side HUD Overlay SPIR-V shader: %s (%zu bytes)",
-                                                 resolvedHudPath.string().c_str(), hudSpv.size() * sizeof(uint32_t));
+                                                 PathToLogString(resolvedHudPath).c_str(), hudSpv.size() * sizeof(uint32_t));
                                 } else {
                                     if (auto pfnDestroyPool = reinterpret_cast<PFN_vkDestroyDescriptorPool>(resolveDeviceFunc("vkDestroyDescriptorPool"))) {
                                         pfnDestroyPool(m_device, hudPool, nullptr);
@@ -2211,7 +2211,7 @@ bool ReconstructionPass::LoadDX12ShaderBytecode(const std::vector<std::string>& 
                     outFileBytes.resize(static_cast<size_t>(sz));
                     f.seekg(0);
                     f.read(reinterpret_cast<char*>(outFileBytes.data()), sz);
-                    CBR_LOG_INFO("Loaded precompiled DX12 shader bytecode from %s (%zu bytes).", candidate.string().c_str(), outFileBytes.size());
+                    CBR_LOG_INFO("Loaded precompiled DX12 shader bytecode from %s (%zu bytes).", PathToLogString(candidate).c_str(), outFileBytes.size());
                     if (outUsedCandidate) *outUsedCandidate = name;
                     return true;
                 }
@@ -3075,7 +3075,11 @@ void ReconstructionPass::NoteDX12QueueSubmission(void* d3d12CommandQueue, uint32
     const uint32_t slot = Dx12FrameSlot(frameIndex);
     // P1-11: never regress a slot to an older frame (stalled-present submits
     // must not make retirement optimistic or break frame-2 polling).
-    if (!m_dx12SlotUsed[slot] || frameIndex >= m_dx12SlotFrame[slot]) {
+    const bool prevUsed = m_dx12SlotUsed[slot];
+    const uint32_t prevFrame = m_dx12SlotFrame[slot];
+    const uint64_t prevValue = m_dx12SlotFenceValue[slot];
+    const bool stamped = !m_dx12SlotUsed[slot] || frameIndex >= m_dx12SlotFrame[slot];
+    if (stamped) {
         m_dx12SlotFrame[slot] = frameIndex;
         m_dx12SlotFenceValue[slot] = value;
         m_dx12SlotUsed[slot] = true;
@@ -3084,7 +3088,20 @@ void ReconstructionPass::NoteDX12QueueSubmission(void* d3d12CommandQueue, uint32
         m_dx12LastFrame = frameIndex;
     }
     typedef long (__stdcall *PFN_Signal)(void*, void*, uint64_t);
-    reinterpret_cast<PFN_Signal>(queueVmt[14])(d3d12CommandQueue, fence, value);
+    const long signalHr = reinterpret_cast<PFN_Signal>(queueVmt[14])(d3d12CommandQueue, fence, value);
+    if (signalHr < 0) {
+        // The fence will never reach `value`: roll the slot stamp back so
+        // retirement polling does not wait on a value that was never signaled.
+        if (stamped) {
+            m_dx12SlotUsed[slot] = prevUsed;
+            m_dx12SlotFrame[slot] = prevFrame;
+            m_dx12SlotFenceValue[slot] = prevValue;
+        }
+        static std::atomic<bool> s_loggedSignalFail{ false };
+        if (!s_loggedSignalFail.exchange(true, std::memory_order_relaxed)) {
+            CBR_LOG_WARN("NoteDX12QueueSubmission: ID3D12CommandQueue::Signal failed (hr=0x%08lX); slot stamp rolled back.", static_cast<unsigned long>(signalHr));
+        }
+    }
 #endif
 }
 
@@ -3102,7 +3119,10 @@ bool ReconstructionPass::WaitForDX12Idle(uint32_t timeoutMs) {
     if (!fenceVmt || !fenceVmt[8] || !fenceVmt[9]) return false;
     typedef uint64_t (__stdcall *PFN_GetCompletedValue)(void*);
     auto pfnCompleted = reinterpret_cast<PFN_GetCompletedValue>(fenceVmt[8]);
-    if (pfnCompleted(fence) >= targetValue) return true;
+    // UINT64_MAX completed usually means device-removed/garbage, not idle:
+    // never treat it as "all work finished" (our values never reach MAX).
+    const uint64_t completedNow = pfnCompleted(fence);
+    if (completedNow != UINT64_MAX && completedNow >= targetValue) return true;
     if (!m_d3d12FenceEvent) return false;
     typedef long (__stdcall *PFN_SetEventOnCompletion)(void*, uint64_t, void*);
     if (reinterpret_cast<PFN_SetEventOnCompletion>(fenceVmt[9])(fence, targetValue, m_d3d12FenceEvent) < 0) {
@@ -3129,7 +3149,8 @@ bool ReconstructionPass::IsDX12SlotRetiredForFrame(uint32_t frameIndex, uint32_t
     void** fenceVmt = *reinterpret_cast<void***>(fence);
     if (!fenceVmt || !fenceVmt[8]) return false;
     typedef uint64_t (__stdcall *PFN_GetCompletedValue)(void*);
-    return reinterpret_cast<PFN_GetCompletedValue>(fenceVmt[8])(fence) >= m_dx12SlotFenceValue[s];
+    const uint64_t completedValue = reinterpret_cast<PFN_GetCompletedValue>(fenceVmt[8])(fence);
+    return completedValue != UINT64_MAX && completedValue >= m_dx12SlotFenceValue[s];
 #else
     (void)frameIndex;
     (void)slot;
@@ -3152,14 +3173,18 @@ bool ReconstructionPass::PollDX12Timestamps() {
         if (!m_dx12SlotUsed[slot] || m_dx12SlotFrame[slot] != targetFrame) return false;
         targetValue = m_dx12SlotFenceValue[slot];
     }
-    if (fence) {
+    // Never read GPU-written timestamps without fence synchronization.
+    if (!fence) return false;
+    {
         void** fenceVmt = *reinterpret_cast<void***>(fence);
         if (!fenceVmt || !fenceVmt[8]) return false;
         typedef uint64_t (__stdcall *PFN_GetCompletedValue)(void*);
-        if (reinterpret_cast<PFN_GetCompletedValue>(fenceVmt[8])(fence) < targetValue) return false;
+        const uint64_t completedValue = reinterpret_cast<PFN_GetCompletedValue>(fenceVmt[8])(fence);
+        if (completedValue == UINT64_MAX || completedValue < targetValue) return false;
     }
-    const uint64_t t0 = m_d3d12TimestampMapped[slot * 2u];
-    const uint64_t t1 = m_d3d12TimestampMapped[slot * 2u + 1u];
+    const volatile uint64_t* mappedVolatile = m_d3d12TimestampMapped;
+    const uint64_t t0 = mappedVolatile[slot * 2u];
+    const uint64_t t1 = mappedVolatile[slot * 2u + 1u];
     const float ms = Dx12TimestampDeltaMs(t0, t1, m_d3d12TimestampFreq);
     if (ms <= 0.0f) return false;
     m_lastDispatchDurationMs.store(ms, std::memory_order_release);
@@ -3248,10 +3273,13 @@ bool ReconstructionPass::InitializeDX12(void* d3d12Device) {
 }
 
 void ReconstructionPass::Shutdown() {
+    // DX12 teardown is COM-only (no device calls): always safe to run.
+    // Vulkan teardown dereferences m_device as a VkDevice, so it stays
+    // gated on the active API (handles from a prior API session belong to
+    // an already-destroyed device and are cleared below).
+    DestroyDX12Pipeline();
     if (m_isVulkan.load()) {
         DestroyVulkanPipeline();
-    } else {
-        DestroyDX12Pipeline();
     }
     m_device = nullptr;
     m_vkPhysicalDevice = nullptr;
@@ -3352,6 +3380,10 @@ bool ReconstructionPass::UpdateVulkanDescriptors(void* quarterColorView, void* q
                                                 void* velocityView,
                                                 void* outputImageView, void* outputDepthView,
                                                 void* linearSampler, void* pointSampler) {
+    // Serialize against BindStage1QuarterViewsForSlot (same mutex): the
+    // bound-view markers and vkUpdateDescriptorSets calls must not race a
+    // concurrent bind on the render thread.
+    std::lock_guard<std::mutex> lock(m_zeroCopyViewMutex);
     if (!m_device || !m_descriptorSets[0][0]) return false;
 
     void* vulkanModule = GetVulkanLoaderModule();
@@ -3444,6 +3476,10 @@ bool ReconstructionPass::UpdateVulkanPingPongDescriptors(void* quarterColorView,
                                                         void* linearSampler, void* pointSampler) {
     (void)outputImageView;
     (void)outputDepthView;
+    // Serialize against BindStage1QuarterViewsForSlot (same mutex, see the
+    // legacy updater above): markers + vkUpdateDescriptorSets must not race
+    // a concurrent bind on the render thread.
+    std::lock_guard<std::mutex> lock(m_zeroCopyViewMutex);
     if (!m_device || !m_descriptorSets[0][0] || !m_descriptorSets[1][0]) return false;
     if (!quarterColorView || !quarterDepthView || !velocityView ||
         !historyColorViewA || !historyDepthViewA ||
@@ -4300,7 +4336,16 @@ bool ReconstructionPass::QueryRangeAvailable(void* queryPool, uint32_t firstQuer
 bool ReconstructionPass::IsInFlightSlotRetired(uint32_t slot, uint32_t currentFrameIndex) {
     if (slot >= kMaxInFlightFrames) return true;
     void* pool = m_vkQueryPools[slot];
-    if (!pool) return true;
+    if (!pool) {
+        // No query pool to poll: fall back to frame distance. Legitimate
+        // reuse is same-frame (second stage) or exactly one ring cycle
+        // later; anything sooner may still be in flight on the GPU.
+        if (m_vkQueryRecorded[0][slot] && m_vkQueryLastFrame[0][slot] != currentFrameIndex &&
+            (currentFrameIndex - m_vkQueryLastFrame[0][slot]) < kMaxInFlightFrames) return false;
+        if (m_vkQueryRecorded[1][slot] && m_vkQueryLastFrame[1][slot] != currentFrameIndex &&
+            (currentFrameIndex - m_vkQueryLastFrame[1][slot]) < kMaxInFlightFrames) return false;
+        return true;
+    }
     if (m_vkQueryRecorded[0][slot] && m_vkQueryLastFrame[0][slot] != currentFrameIndex && !QueryRangeAvailable(pool, 0u, 2u)) return false;
     if (m_vkQueryRecorded[1][slot] && m_vkQueryLastFrame[1][slot] != currentFrameIndex && !QueryRangeAvailable(pool, 2u, 2u)) return false;
     return true;
@@ -4375,9 +4420,11 @@ void ReconstructionPass::RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint3
 
     if (canRecordGpuTs) {
         pfnCmdWriteTimestamp(vkCommandBuffer, kVkPipelineStageComputeShaderBit, activeQueryPool, firstQuery + 1u);
-        m_vkQueryRecorded[sIdx][qpIdx] = true;
-        m_vkQueryLastFrame[sIdx][qpIdx] = frameIndex;
     }
+    // Stamp unconditionally: IsInFlightSlotRetired's pool-less fallback
+    // needs the last-use frame even when no query pool could be recorded.
+    m_vkQueryRecorded[sIdx][qpIdx] = true;
+    m_vkQueryLastFrame[sIdx][qpIdx] = frameIndex;
 
     if (!gpuTimestampReady) {
         if (targetDurationMs.load(std::memory_order_relaxed) <= 0.0f) {
@@ -5981,11 +6028,17 @@ bool ReconstructionPass::ExecuteHudOverlayOnSwapchain(void* vkCommandBuffer, uin
     uint32_t srcSwpAccess = kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit;
     StageAccessForLayout(swapchainInitialLayout, kVkImageAspectColorBit, srcSwpStage, srcSwpAccess);
 
+    // HUD must not assume presentOut is in GENERAL: use the tracked layout
+    // (an interrupted prior present can leave it in TRANSFER_DST_OPTIMAL).
+    const uint32_t presentOutTracked = RenderTargetManager::Get().GetVulkanImageLayoutForCmdBuffer(vkCommandBuffer, res.presentOut.image);
+    const uint32_t presentOutOldLayout = (presentOutTracked != 0u) ? presentOutTracked : kVkImageLayoutGeneral;
+    const uint32_t presentOutSrcAccess = (presentOutOldLayout == kVkImageLayoutGeneral)
+        ? kVkAccessShaderWriteBit : kVkAccessShaderReadBit;
     const VulkanImageTransition toCopy[2] = {
         { swapchainImage, swapchainInitialLayout, kVkImageLayoutTransferSrcOptimal,
           srcSwpAccess, kVkAccessTransferReadBit, kVkImageAspectColorBit },
-        { res.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutTransferDstOptimal,
-          kVkAccessShaderWriteBit, kVkAccessTransferWriteBit, res.presentOut.aspectMask }
+        { res.presentOut.image, presentOutOldLayout, kVkImageLayoutTransferDstOptimal,
+          presentOutSrcAccess, kVkAccessTransferWriteBit, res.presentOut.aspectMask }
     };
     TransitionImageBarriers(vkCommandBuffer, srcSwpStage | kVkPipelineStageComputeShaderBit,
                             kVkPipelineStageTransferBit, toCopy, 2u);

@@ -17,6 +17,33 @@
 
 namespace cbr {
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+// No-throw path formatting for log calls: std::filesystem::path::string()
+// can throw (or mangle) on non-ASCII paths on Windows; format as UTF-8.
+inline std::string PathToLogString(const std::filesystem::path& p) {
+#if defined(_WIN32)
+    const std::wstring wide = p.wstring();
+    if (wide.empty()) return {};
+    const int len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, out.data(), len, nullptr, nullptr);
+    return out;
+#else
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+#endif
+}
+
 enum class LogLevel {
     Debug,
     Info,

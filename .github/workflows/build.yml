@@ -14,7 +14,7 @@ on:
 
 jobs:
   tests-and-shaders:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -79,7 +79,7 @@ jobs:
           python3 scripts/audit_verify.py
 
   windows-syntax-check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -103,9 +103,13 @@ jobs:
 
   windows-release:
     needs: [tests-and-shaders, windows-syntax-check]
-    runs-on: windows-latest
+    runs-on: windows-2022
     permissions:
       contents: write # needed only here to publish GitHub Releases
+      id-token: write # needed for build provenance attestation
+      attestations: write
+    env:
+      HAS_CODESIGN_CERT: ${{ secrets.WINDOWS_CODESIGN_PFX != '' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Download compiled SPIR-V shaders
@@ -158,14 +162,39 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "build-dxtest/bin/Release/cbr_dx12_warp.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Sign release binary (optional, secret-gated)
+        if: env.HAS_CODESIGN_CERT == 'true'
+        shell: pwsh
+        env:
+          CODESIGN_PFX: ${{ secrets.WINDOWS_CODESIGN_PFX }}
+          CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'cbr-sign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CODESIGN_PFX))
+          $signtool = (Get-Command signtool -ErrorAction SilentlyContinue).Source
+          if (-not $signtool) {
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $signtool) { throw "signtool not found on runner" }
+          & $signtool sign /fd SHA256 /f $pfx /p $env:CODESIGN_PASSWORD "build/bin/Release/cbr.asi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Package Release Archive
         shell: pwsh
         run: |
           $releaseDir = "build/bin/Release"
           New-Item -ItemType Directory -Force -Path "package/cbr"
-          Copy-Item "$releaseDir/cbr.asi" -Destination "package/cbr/"
-          Copy-Item "cbr.ini" -Destination "package/cbr/"
-          Copy-Item -Recurse "shaders" -Destination "package/cbr/"
+          cmake --install build --config Release --prefix package/cbr
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item "package/cbr/bin/cbr.asi" -Destination "package/cbr/" -Force
+          Move-Item "package/cbr/bin/cbr.ini" -Destination "package/cbr/" -Force
+          if (Test-Path "package/cbr/bin/shaders") {
+            Move-Item "package/cbr/bin/shaders" -Destination "package/cbr/shaders" -Force
+          }
+          Remove-Item "package/cbr/bin" -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "package/cbr/shaders" | Out-Null
+          Copy-Item "shaders\*" -Destination "package/cbr/shaders" -Recurse -Force
           $installText = @(
             "================================================================================",
             "Checkerboard Rendering (CBR)",
@@ -204,6 +233,13 @@ jobs:
             build/bin/Release/cbr.ini
             build/bin/Release/SHA256SUMS.txt
       
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            build/bin/Release/cbr-release.zip
+            build/bin/Release/cbr.asi
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2

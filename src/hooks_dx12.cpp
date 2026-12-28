@@ -393,7 +393,12 @@ long __stdcall Hooked_D3D12ResizeBuffers(void* swapChain, unsigned int bufferCou
                 }
             }
 #endif
-            CBREngine::Get().OnSwapchainRecreated(resolvedW, resolvedH);
+            // 0x0 (minimized): resources already destroyed above; recreating
+            // at zero extent would poison dims (inv-extent inf). Next
+            // non-zero resize recreates.
+            if (resolvedW > 0u && resolvedH > 0u) {
+                CBREngine::Get().OnSwapchainRecreated(resolvedW, resolvedH);
+            }
         } catch (...) {
         }
     }
@@ -422,7 +427,11 @@ long __stdcall Hooked_D3D12ResizeBuffers1(void* swapChain, unsigned int bufferCo
 
     if (result >= 0) {
         try {
-            CBREngine::Get().OnSwapchainRecreated(width, height);
+            // 0x0 (minimized): skip recreate (see ResizeBuffers); the next
+            // non-zero resize rebuilds resources.
+            if (width > 0u && height > 0u) {
+                CBREngine::Get().OnSwapchainRecreated(width, height);
+            }
         } catch (...) {
         }
     }
@@ -713,6 +722,7 @@ long __stdcall Hooked_D3D12CreatePlacedResource(void* device, void* pHeap, uint6
 namespace {
 inline bool Dx12IsHdrColorFormat(uint32_t fmt) {
     switch (fmt) {
+        case dxgi_format::kR16G16B16A16Typeless:
         case dxgi_format::kR16G16B16A16Float:
         case dxgi_format::kR11G11B10Float:
         case dxgi_format::kR8G8B8A8Unorm:
@@ -746,7 +756,7 @@ inline void TryCaptureRenderTarget(void* resource, bool isDepth) {
         }
         return;
     }
-    if (meta.format == dxgi_format::kR16G16Float) {
+    if (meta.format == dxgi_format::kR16G16Float || meta.format == dxgi_format::kR16G16Typeless) {
         SetCapturedAttachment(g_capturedVelocity, g_capturedVelocityMeta, resource, meta);
         return;
     }
@@ -1216,6 +1226,18 @@ bool HookManager::InstallDX12Hooks() {
 
     auto installVmtHook = [&](void* target, void* detour, void** original, const char* name) -> bool {
         if (!target) return false;
+        {
+            // Retry guard (mirrors Vulkan): if WE already installed this
+            // target, ALREADY_CREATED would leave *original pointing at the
+            // bare target and our detour would call itself. Re-enable only.
+            std::lock_guard<std::mutex> trackedLock(g_dx12HookMutex);
+            for (void* existing : g_HookedDX12Targets) {
+                if (existing == target) {
+                    MH_EnableHook(target);
+                    return true;
+                }
+            }
+        }
         mhStatus = MH_CreateHook(target, detour, original);
         if (mhStatus == MH_OK || mhStatus == MH_ERROR_ALREADY_CREATED) {
             // Defect #88 (mirrors Vulkan M-13): another overlay may have
@@ -1400,10 +1422,18 @@ void HookManager::UninstallDX12Hooks() {
         }
         std::lock_guard<std::mutex> lock(g_dx12HookMutex);
         CBR_LOG_INFO("Restoring original DXGI/DX12 VMT hooks.");
+        bool allRemoved = true;
         for (void* target : g_HookedDX12Targets) {
-            if (target) {
-                MH_RemoveHook(target);
+            if (target && MH_RemoveHook(target) != MH_OK) {
+                allRemoved = false;
             }
+        }
+        if (!allRemoved) {
+            // Keep targets + originals intact: hooks stay disabled and a
+            // later retry (install guard re-enables) remains consistent
+            // instead of pointing detours at nulled originals (E_FAIL drops).
+            CBR_LOG_WARN("UninstallDX12Hooks: MH_RemoveHook failed for some target(s); leaving disabled trampolines tracked for retry.");
+            return;
         }
         g_HookedDX12Targets.clear();
         m_dx12Hooked.store(false);

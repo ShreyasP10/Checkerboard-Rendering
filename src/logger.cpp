@@ -40,10 +40,23 @@ void Logger::Initialize(const std::filesystem::path& logFilePath) {
     State& state = *m_state;
     std::lock_guard<std::mutex> lock(state.mutex);
     if (state.initialized) {
+        // Re-enable after Disable(): previously this early-returned with
+        // disabled=true forever, making Disable() a one-way kill switch.
+        state.disabled = false;
         return;
     }
 
     state.disabled = false;
+    {
+        // Security: never truncate through a symlinked log path (the file
+        // would silently overwrite the link target).
+        std::error_code ec;
+        if (std::filesystem::is_symlink(logFilePath, ec)) {
+            std::fprintf(stderr, "CBR Logger: refusing to truncate symlinked log path '%s'.\n",
+                         PathToLogString(logFilePath).c_str());
+            return; // stay uninitialized; messages buffer (capped) instead
+        }
+    }
     state.logFile.open(logFilePath, std::ios::out | std::ios::trunc);
     state.initialized = state.logFile.is_open();
 
@@ -79,6 +92,10 @@ void Logger::Initialize(const std::filesystem::path& logFilePath) {
 void Logger::Disable() {
     State& state = *m_state;
     std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.droppedQueue > 0 && state.initialized && state.logFile.is_open()) {
+        state.logFile << "[WARN] " << state.droppedQueue << " log message(s) dropped (queue cap).\n";
+        state.logFile.flush();
+    }
     state.disabled = true;
     state.pending.clear();
     state.queue.clear();
@@ -107,6 +124,9 @@ void Logger::Shutdown() {
 
     std::lock_guard<std::mutex> lock(state.mutex);
     if (state.initialized && state.logFile.is_open()) {
+        if (state.droppedQueue > 0) {
+            state.logFile << "[WARN] " << state.droppedQueue << " log message(s) dropped (queue cap).\n";
+        }
         state.logFile << "[INFO] Logger shutting down.\n";
         state.logFile.flush();
         state.logFile.close();
@@ -164,6 +184,10 @@ void Logger::WorkerLoop(std::shared_ptr<State> statePtr) {
             }
 
             batch.swap(state.queue);
+            if (state.droppedQueue > 0) {
+                batch.push_back("[WARN] " + std::to_string(state.droppedQueue) + " log message(s) dropped (queue cap).\n");
+                state.droppedQueue = 0;
+            }
             doFlush = state.flushRequested.exchange(false);
             targetFlushSeq = state.flushSeq;
         }

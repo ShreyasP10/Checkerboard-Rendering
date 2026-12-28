@@ -37,7 +37,7 @@ std::atomic<uint32_t> g_filterInFlight{ 0 };
 std::filesystem::path        g_crashLogDirectory;
 std::atomic<HANDLE>          g_hCrashLogFile{ INVALID_HANDLE_VALUE };
 HANDLE                       g_hMainLogFile  = INVALID_HANDLE_VALUE;
-constexpr size_t             kMaxCrashDumpPathLength = 1024;
+constexpr size_t             kMaxCrashDumpPathLength = 4096;
 wchar_t                      g_dumpPathW[kMaxCrashDumpPathLength] = { 0 };
 
 typedef BOOL(WINAPI* PFN_MiniDumpWriteDump)(
@@ -58,7 +58,7 @@ struct CachedModuleEntry {
     uintptr_t end{ 0 };
     char      name[64]{};
 };
-constexpr size_t             kMaxCachedModules = 256;
+constexpr size_t             kMaxCachedModules = 1024;
 std::mutex                   g_moduleCacheMutex;
 CachedModuleEntry            g_moduleCache[2][kMaxCachedModules]{};
 std::atomic<size_t>          g_moduleCacheCount[2]{};
@@ -91,7 +91,13 @@ void PopulateModuleCacheSafe() {
                     CP_UTF8, 0, me.szModule, -1, dst.name,
                     static_cast<int>(sizeof(dst.name)), nullptr, nullptr);
                 if (written <= 0) {
-                    std::snprintf(dst.name, sizeof(dst.name), "module");
+                    // Manual copy (no CRT formatting anywhere in this TU's
+                    // crash-adjacent paths; defect #38).
+                    const char fallback[] = "module";
+                    for (size_t fi = 0; fi < sizeof(dst.name) - 1 && fallback[fi] != '\0'; ++fi) {
+                        dst.name[fi] = fallback[fi];
+                        dst.name[fi + 1] = '\0';
+                    }
                 }
                 ++count;
             } while (Module32NextW(hSnap, &me));
@@ -130,11 +136,18 @@ const char* GetExceptionCodeString(DWORD code) {
     }
 }
 
+// Defect #38: manual crash-path appenders (defined below, before the filter).
+void AppendCh(char* buf, size_t bufSize, size_t& offset, char c);
+void AppendStrC(char* buf, size_t bufSize, size_t& offset, const char* s);
+void AppendHexC(char* buf, size_t bufSize, size_t& offset, uint64_t value, int minWidth);
+
 // Low-level, stack-only address resolver (async-signal-safe & loader-lock-free: pure range scan, H-04)
 void FormatModuleAndOffset(void* address, char* outBuf, size_t outSize) {
     if (!outBuf || outSize == 0) return;
+    outBuf[0] = '\0';
+    size_t outOff = 0;
     if (!address) {
-        std::snprintf(outBuf, outSize, "null");
+        AppendStrC(outBuf, outSize, outOff, "null");
         return;
     }
 
@@ -159,13 +172,20 @@ void FormatModuleAndOffset(void* address, char* outBuf, size_t outSize) {
         if (seqBefore != seqAfter) continue; // torn snapshot: retry
         if (found) {
             const uintptr_t offset = targetAddr - copy.base;
-            std::snprintf(outBuf, outSize, "%s + 0x%zX [Base: 0x%zX]", copy.name, offset, copy.base);
+            AppendStrC(outBuf, outSize, outOff, copy.name);
+            AppendStrC(outBuf, outSize, outOff, " + 0x");
+            AppendHexC(outBuf, outSize, outOff, static_cast<uint64_t>(offset), 0);
+            AppendStrC(outBuf, outSize, outOff, " [Base: 0x");
+            AppendHexC(outBuf, outSize, outOff, static_cast<uint64_t>(copy.base), 0);
+            AppendStrC(outBuf, outSize, outOff, "]");
             return;
         }
         break; // stable snapshot: genuinely unmapped
     }
 
-    std::snprintf(outBuf, outSize, "0x%zX (unmapped)", targetAddr);
+    AppendStrC(outBuf, outSize, outOff, "0x");
+    AppendHexC(outBuf, outSize, outOff, static_cast<uint64_t>(targetAddr), 0);
+    AppendStrC(outBuf, outSize, outOff, " (unmapped)");
 }
 
 void WriteMinidump(EXCEPTION_POINTERS* pEx, const wchar_t* dumpPath) {
@@ -210,13 +230,17 @@ void WriteMinidump(EXCEPTION_POINTERS* pEx, const wchar_t* dumpPath) {
 
             constexpr DWORD kMiniDumpNormal = 0x00000000;
             constexpr DWORD kMiniDumpWithDataSegs = 0x00000001;
-            constexpr DWORD kMiniDumpWithIndirectlyReferencedMemory = 0x00000040;
-
+            // Security (minidump over-collection): deliberately NOT
+            // MiniDumpWithIndirectlyReferencedMemory (0x40) — it walks every
+            // handle/thread-referenced region and dumps effectively arbitrary
+            // process memory (keys, tokens, personal data) into a plaintext
+            // file in the game directory. Normal + data segments keep the
+            // dump useful for crash triage without bulk memory capture.
             pfnDump(
                 GetCurrentProcess(),
                 GetCurrentProcessId(),
                 hFile,
-                kMiniDumpNormal | kMiniDumpWithDataSegs | kMiniDumpWithIndirectlyReferencedMemory,
+                kMiniDumpNormal | kMiniDumpWithDataSegs,
                 &expInfo,
                 nullptr,
                 nullptr);
@@ -226,20 +250,63 @@ void WriteMinidump(EXCEPTION_POINTERS* pEx, const wchar_t* dumpPath) {
     }
 }
 
-// Stack report builder appending helper (no heap allocations; static MSVC CRT avoids dynamic locale loading)
-void AppendToReport(char* buf, size_t bufSize, size_t& offset, const char* format, ...) {
-    if (offset >= bufSize - 1) return;
-    va_list args;
-    va_start(args, format);
-    int written = std::vsnprintf(buf + offset, bufSize - offset, format, args);
-    va_end(args);
-    if (written > 0) {
-        offset = (offset + written < bufSize) ? offset + written : bufSize - 1;
+// Defect #38: manual bounded appenders for the crash path — no CRT
+// formatting (snprintf/vsnprintf may take CRT locks held at fault time).
+// Pure stack arithmetic only; every write is bounds-checked.
+void AppendCh(char* buf, size_t bufSize, size_t& offset, char c) {
+    if (offset < bufSize - 1) {
+        buf[offset++] = c;
+        buf[offset] = '\0';
     }
+}
+void AppendStrC(char* buf, size_t bufSize, size_t& offset, const char* s) {
+    if (!s) return;
+    while (*s) AppendCh(buf, bufSize, offset, *s++);
+}
+void AppendHexC(char* buf, size_t bufSize, size_t& offset, uint64_t value, int minWidth) {
+    char tmp[17];
+    int n = 0;
+    if (value == 0) tmp[n++] = '0';
+    while (value != 0 && n < 16) {
+        const unsigned digit = static_cast<unsigned>(value & 0xFull);
+        tmp[n++] = static_cast<char>(digit < 10 ? ('0' + digit) : ('a' + digit - 10));
+        value >>= 4;
+    }
+    while (n < minWidth) tmp[n++] = '0';
+    while (n > 0) AppendCh(buf, bufSize, offset, tmp[--n]);
+}
+void AppendDecC(char* buf, size_t bufSize, size_t& offset, uint64_t value) {
+    char tmp[21];
+    int n = 0;
+    if (value == 0) tmp[n++] = '0';
+    while (value != 0 && n < 20) {
+        tmp[n++] = static_cast<char>('0' + (value % 10));
+        value /= 10;
+    }
+    while (n > 0) AppendCh(buf, bufSize, offset, tmp[--n]);
+}
+void AppendDecPaddedC(char* buf, size_t bufSize, size_t& offset, uint64_t value, int minWidth) {
+    char tmp[21];
+    int n = 0;
+    if (value == 0) tmp[n++] = '0';
+    while (value != 0 && n < 20) {
+        tmp[n++] = static_cast<char>('0' + (value % 10));
+        value /= 10;
+    }
+    while (n < minWidth) tmp[n++] = '0';
+    while (n > 0) AppendCh(buf, bufSize, offset, tmp[--n]);
 }
 
 LONG WINAPI CBRUnhandledExceptionFilter(EXCEPTION_POINTERS* pEx) {
-    g_filterInFlight.fetch_add(1, std::memory_order_acq_rel);
+    const long filterDepth = g_filterInFlight.fetch_add(1, std::memory_order_acq_rel);
+    if (filterDepth > 0) {
+        // Recursive/concurrent re-entry (nested fault inside reporting, or a
+        // fastfail during the stack walk): chain out immediately instead of
+        // recursing into formatting/minidump a second time.
+        LPTOP_LEVEL_EXCEPTION_FILTER prevFilter = g_previousFilter.load(std::memory_order_acquire);
+        g_filterInFlight.fetch_sub(1, std::memory_order_acq_rel);
+        return prevFilter ? prevFilter(pEx) : EXCEPTION_CONTINUE_SEARCH;
+    }
     if (!pEx || !pEx->ExceptionRecord) {
         LPTOP_LEVEL_EXCEPTION_FILTER prevFilter = g_previousFilter.load(std::memory_order_acquire);
         g_filterInFlight.fetch_sub(1, std::memory_order_acq_rel);
@@ -257,7 +324,7 @@ LONG WINAPI CBRUnhandledExceptionFilter(EXCEPTION_POINTERS* pEx) {
     size_t offset = 0;
     reportBuf[0] = '\0';
 
-    AppendToReport(reportBuf, sizeof(reportBuf), offset,
+    AppendStrC(reportBuf, sizeof(reportBuf), offset,
         "\n=================================================================\n"
         " [FATAL] UNHANDLED EXCEPTION / GAME CRASH DETECTED\n"
         "=================================================================\n");
@@ -265,11 +332,15 @@ LONG WINAPI CBRUnhandledExceptionFilter(EXCEPTION_POINTERS* pEx) {
     char faultModBuf[256] = { 0 };
     FormatModuleAndOffset(faultAddress, faultModBuf, sizeof(faultModBuf));
 
-    AppendToReport(reportBuf, sizeof(reportBuf), offset,
-        "Exception Code:    0x%08lX (%s)\n"
-        "Fault Address:     0x%zX in %s\n",
-        code, GetExceptionCodeString(code),
-        reinterpret_cast<uintptr_t>(faultAddress), faultModBuf);
+    AppendStrC(reportBuf, sizeof(reportBuf), offset, "Exception Code:    0x");
+    AppendHexC(reportBuf, sizeof(reportBuf), offset, static_cast<uint64_t>(code), 8);
+    AppendStrC(reportBuf, sizeof(reportBuf), offset, " (");
+    AppendStrC(reportBuf, sizeof(reportBuf), offset, GetExceptionCodeString(code));
+    AppendStrC(reportBuf, sizeof(reportBuf), offset, ")\nFault Address:     0x");
+    AppendHexC(reportBuf, sizeof(reportBuf), offset, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(faultAddress)), 0);
+    AppendStrC(reportBuf, sizeof(reportBuf), offset, " in ");
+    AppendStrC(reportBuf, sizeof(reportBuf), offset, faultModBuf);
+    AppendStrC(reportBuf, sizeof(reportBuf), offset, "\n");
 
     // Access violation details: Read, Write, or Execute
     if (code == EXCEPTION_ACCESS_VIOLATION && pEx->ExceptionRecord->NumberParameters >= 2) {
@@ -280,58 +351,76 @@ LONG WINAPI CBRUnhandledExceptionFilter(EXCEPTION_POINTERS* pEx) {
         else if (accessType == 1) typeStr = "write to";
         else if (accessType == 8) typeStr = "execute at";
 
-        AppendToReport(reportBuf, sizeof(reportBuf), offset,
-            "Violation Details: The thread attempted to %s invalid virtual address 0x%zX\n",
-            typeStr, static_cast<uintptr_t>(targetAddr));
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, "Violation Details: The thread attempted to ");
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, typeStr);
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, " invalid virtual address 0x");
+        AppendHexC(reportBuf, sizeof(reportBuf), offset, static_cast<uint64_t>(targetAddr), 0);
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, "\n");
     }
 
 #if defined(_M_X64) || defined(__x86_64__)
     if (pEx->ContextRecord) {
         const auto& ctx = *pEx->ContextRecord;
-        AppendToReport(reportBuf, sizeof(reportBuf), offset,
-            "\nCPU Register Dump (x64):\n"
-            "  RAX: 0x%016llX  RBX: 0x%016llX  RCX: 0x%016llX\n"
-            "  RDX: 0x%016llX  RSI: 0x%016llX  RDI: 0x%016llX\n"
-            "  RBP: 0x%016llX  RSP: 0x%016llX  RIP: 0x%016llX\n"
-            "  R8:  0x%016llX  R9:  0x%016llX  R10: 0x%016llX\n"
-            "  R11: 0x%016llX  R12: 0x%016llX  R13: 0x%016llX\n"
-            "  R14: 0x%016llX  R15: 0x%016llX  EFL: 0x%08lX\n",
-            ctx.Rax, ctx.Rbx, ctx.Rcx,
-            ctx.Rdx, ctx.Rsi, ctx.Rdi,
-            ctx.Rbp, ctx.Rsp, ctx.Rip,
-            ctx.R8, ctx.R9, ctx.R10,
-            ctx.R11, ctx.R12, ctx.R13,
-            ctx.R14, ctx.R15, ctx.EFlags);
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, "\nCPU Register Dump (x64):\n");
+        {
+            const char* labels[15] = { "RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
+                                       "RIP", "R8", "R9", "R10", "R11", "R12", "R13" };
+            const uint64_t values[15] = { ctx.Rax, ctx.Rbx, ctx.Rcx, ctx.Rdx, ctx.Rsi, ctx.Rdi,
+                                          ctx.Rbp, ctx.Rsp, ctx.Rip, ctx.R8, ctx.R9, ctx.R10,
+                                          ctx.R11, ctx.R12, ctx.R13 };
+            for (int ri = 0; ri < 15; ++ri) {
+                AppendStrC(reportBuf, sizeof(reportBuf), offset, "  ");
+                AppendStrC(reportBuf, sizeof(reportBuf), offset, labels[ri]);
+                AppendStrC(reportBuf, sizeof(reportBuf), offset, ": 0x");
+                AppendHexC(reportBuf, sizeof(reportBuf), offset, values[ri], 16);
+                if ((ri % 3) == 2) AppendCh(reportBuf, sizeof(reportBuf), offset, '\n');
+                else AppendStrC(reportBuf, sizeof(reportBuf), offset, "  ");
+            }
+            AppendStrC(reportBuf, sizeof(reportBuf), offset, "  R14: 0x");
+            AppendHexC(reportBuf, sizeof(reportBuf), offset, ctx.R14, 16);
+            AppendStrC(reportBuf, sizeof(reportBuf), offset, "  R15: 0x");
+            AppendHexC(reportBuf, sizeof(reportBuf), offset, ctx.R15, 16);
+            AppendStrC(reportBuf, sizeof(reportBuf), offset, "  EFL: 0x");
+            AppendHexC(reportBuf, sizeof(reportBuf), offset, static_cast<uint64_t>(ctx.EFlags), 8);
+            AppendCh(reportBuf, sizeof(reportBuf), offset, '\n');
+        }
     }
 #endif
 
     // Call stack backtrace (return addresses)
-    AppendToReport(reportBuf, sizeof(reportBuf), offset, "\nCall Stack Backtrace (Return Addresses):\n");
+    AppendStrC(reportBuf, sizeof(reportBuf), offset, "\nCall Stack Backtrace (Return Addresses):\n");
     void* stackFrames[32] = { 0 };
-    USHORT captured = CaptureStackBackTrace(0, 32, stackFrames, nullptr);
+    // Defect #38: on a stack-overflow fault the stack is nearly exhausted;
+    // walking it again can re-fault. Skip the backtrace for
+    // STATUS_STACK_OVERFLOW (0xC00000FD) and keep header/registers only.
+    const bool stackOverflowFault = (code == 0xC00000FDu);
+    USHORT captured = stackOverflowFault ? 0 : CaptureStackBackTrace(0, 32, stackFrames, nullptr);
     for (USHORT i = 0; i < captured; ++i) {
         char frameModBuf[256] = { 0 };
         FormatModuleAndOffset(stackFrames[i], frameModBuf, sizeof(frameModBuf));
-        AppendToReport(reportBuf, sizeof(reportBuf), offset, "  [%02u] %s\n", i, frameModBuf);
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, "  [");
+        AppendDecPaddedC(reportBuf, sizeof(reportBuf), offset, i, 2);
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, "] ");
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, frameModBuf);
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, "\n");
     }
 
     // Memory status
     MEMORYSTATUSEX mem{};
     mem.dwLength = sizeof(mem);
     if (GlobalMemoryStatusEx(&mem)) {
-        AppendToReport(reportBuf, sizeof(reportBuf), offset,
-            "\nSystem Memory at Crash:\n"
-            "  Memory Load:     %u%%\n"
-            "  Available RAM:   %llu MB / %llu MB\n"
-            "  Available Page:  %llu MB\n",
-            mem.dwMemoryLoad,
-            static_cast<unsigned long long>(mem.ullAvailPhys / (1024 * 1024)),
-            static_cast<unsigned long long>(mem.ullTotalPhys / (1024 * 1024)),
-            static_cast<unsigned long long>(mem.ullAvailPageFile / (1024 * 1024)));
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, "\nSystem Memory at Crash:\n  Memory Load:     ");
+        AppendDecC(reportBuf, sizeof(reportBuf), offset, mem.dwMemoryLoad);
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, "%\n  Available RAM:   ");
+        AppendDecC(reportBuf, sizeof(reportBuf), offset, static_cast<uint64_t>(mem.ullAvailPhys / (1024 * 1024)));
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, " MB / ");
+        AppendDecC(reportBuf, sizeof(reportBuf), offset, static_cast<uint64_t>(mem.ullTotalPhys / (1024 * 1024)));
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, " MB\n  Available Page:  ");
+        AppendDecC(reportBuf, sizeof(reportBuf), offset, static_cast<uint64_t>(mem.ullAvailPageFile / (1024 * 1024)));
+        AppendStrC(reportBuf, sizeof(reportBuf), offset, " MB\n");
     }
 
-    AppendToReport(reportBuf, sizeof(reportBuf), offset,
-        "=================================================================\n");
+    AppendStrC(reportBuf, sizeof(reportBuf), offset, "=================================================================\n");
 
     // 1. Output to dedicated cbr_crash.log via pre-opened handle (or fallback direct handle)
     {
@@ -391,7 +480,7 @@ void CrashHandler::Install(const std::filesystem::path& logDirectory) {
                                       nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr), std::memory_order_release);
     if (g_hCrashLogFile.load(std::memory_order_acquire) == INVALID_HANDLE_VALUE) {
         CBR_LOG_WARN("CrashHandler: could not pre-open cbr_crash.log in %s (err=%lu).",
-                     logDirectory.string().c_str(), GetLastError());
+                     PathToLogString(logDirectory).c_str(), GetLastError());
     }
 
     const std::filesystem::path mainLog = logDirectory / "cbr.log";
@@ -411,7 +500,7 @@ void CrashHandler::Install(const std::filesystem::path& logDirectory) {
         if (tempLen > 0 && tempLen < MAX_PATH) {
             dumpPath = std::filesystem::path(tempDirW) / "cbr_crash.dmp";
             CBR_LOG_WARN("CrashHandler: log directory not writable for minidumps (err=%lu); falling back to %s.",
-                         GetLastError(), dumpPath.string().c_str());
+                         GetLastError(), PathToLogString(dumpPath).c_str());
         }
     } else {
         CloseHandle(hProbe);

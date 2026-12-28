@@ -397,20 +397,29 @@ bool InstallFsr2Hooks() {
         return false;
     }
     void* origPtr = nullptr;
-    if (MH_CreateHook(dispatchAddr,
+    const MH_STATUS createStatus = MH_CreateHook(dispatchAddr,
                       reinterpret_cast<void*>(&Hooked_ffxFsr2ContextDispatch),
-                      &origPtr) == MH_OK) {
-        // Store trampoline BEFORE MH_EnableHook so concurrent callers never observe nullptr.
-        g_Original_ffxFsr2ContextDispatch.store(
-            reinterpret_cast<PFN_ffxFsr2ContextDispatch>(origPtr), std::memory_order_release);
+                      &origPtr);
+    // ALREADY_CREATED on retry means a previous attempt created (but failed
+    // to enable/remove) the hook: re-enable it instead of dying forever.
+    if (createStatus == MH_OK || createStatus == MH_ERROR_ALREADY_CREATED) {
+        if (createStatus == MH_OK && origPtr) {
+            // Store trampoline BEFORE MH_EnableHook so concurrent callers never observe nullptr.
+            g_Original_ffxFsr2ContextDispatch.store(
+                reinterpret_cast<PFN_ffxFsr2ContextDispatch>(origPtr), std::memory_order_release);
+        }
+        g_fsr2DispatchTarget = dispatchAddr; // remember before enable for retryability
         if (MH_EnableHook(dispatchAddr) == MH_OK) {
-            g_fsr2DispatchTarget = dispatchAddr;
             g_fsr2HookInstalled.store(true, std::memory_order_release);
             CBR_LOG_INFO("MinHook: Detoured ffxFsr2ContextDispatch at %p (Pre-Tonemap 1x Temporal ready).", dispatchAddr);
             return true;
         }
-        g_Original_ffxFsr2ContextDispatch.store(nullptr, std::memory_order_release);
-        MH_RemoveHook(dispatchAddr);
+        if (MH_RemoveHook(dispatchAddr) == MH_OK) {
+            g_Original_ffxFsr2ContextDispatch.store(nullptr, std::memory_order_release);
+            g_fsr2DispatchTarget = nullptr;
+        } else {
+            CBR_LOG_WARN("InstallFsr2Hooks: enable failed and remove failed; hook stays created-but-disabled for retry.");
+        }
     }
 #endif
     return false;

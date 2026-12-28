@@ -37,7 +37,11 @@ vec3 FetchMapped(ivec2 p, uint frameParity, out bool isActive) {
         isActive = false;
     }
     ivec2 quarter = ivec2(clamp(qx, 0, qMax.x), min(p.y >> 1, qMax.y));
-    return texelFetch(u_QuarterColorMSAA, quarter, 1 - yBit).rgb;
+    vec3 fetched = texelFetch(u_QuarterColorMSAA, quarter, 1 - yBit).rgb;
+    // One non-finite sample must not black out every reconstructed pixel
+    // that averages it (resolve-simple NaN blackout).
+    if (any(isnan(fetched)) || any(isinf(fetched))) fetched = vec3(0.0);
+    return fetched;
 }
 
 void main() {

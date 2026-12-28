@@ -91,6 +91,8 @@ void JitterManager::Update(uint32_t frameIndex) {
         m_cachedProjectionOffsetDx[0] = { 0.0f, 0.0f };
         m_cachedProjectionOffsetVk[1] = { 0.0f, 0.0f };
         m_cachedProjectionOffsetDx[1] = { 0.0f, 0.0f };
+        m_previousJitter.x = 0.0f; // A->B switch: no phantom delta on the next frame
+        m_previousJitter.y = 0.0f;
         m_currentJitter.x = 0.0f;
         m_currentJitter.y = 0.0f;
         return;
@@ -137,7 +139,7 @@ std::pair<float, float> JitterManager::ComputeProjectionOffset(const JitterOffse
     return ComputeOffsetWithSign(jitter, isVulkan, config.projectionJitterSign);
 }
 
-void JitterManager::ApplyJitterToProjection(float* projMatrix4x4, bool isVulkan) const {
+void JitterManager::ApplyJitterToProjection(float* projMatrix4x4, bool isVulkan, uint32_t frameIndex) const {
     if (!projMatrix4x4 || !std::isfinite(projMatrix4x4[8]) || !std::isfinite(projMatrix4x4[9])) return;
 
     const float cur0 = projMatrix4x4[0];
@@ -160,7 +162,8 @@ void JitterManager::ApplyJitterToProjection(float* projMatrix4x4, bool isVulkan)
         m_lastProj0 = cur0;
         m_lastProj0Matrix = projMatrix4x4;
 
-        const uint32_t phase = (m_currentJitter.x != 0.0f) ? 1u : 0u;
+        const uint32_t phase = (frameIndex != 0xFFFFFFFFu) ? (frameIndex & 1u)
+                             : ((m_currentJitter.x != 0.0f) ? 1u : 0u);
         const auto offset = isVulkan ? m_cachedProjectionOffsetVk[phase] : m_cachedProjectionOffsetDx[phase];
 
         const bool sameTrackedPtr = m_hasAppliedToTracked && (m_trackedProjMatrix == projMatrix4x4);
@@ -248,7 +251,7 @@ bool JitterManager::IsProjectionJitterApplied(const float* projMatrix4x4, uint32
     if (m_hasUpdatedFrame && (m_lastUpdatedFrame != frameIndex || m_lastAppliedFrame != frameIndex)) {
         return false;
     }
-    const uint32_t phase = (m_currentJitter.x != 0.0f) ? 1u : 0u;
+    const uint32_t phase = (frameIndex & 1u); // caller-supplied frame, never stale m_currentJitter
     const auto expectedOffset = isVulkan ? m_cachedProjectionOffsetVk[phase] : m_cachedProjectionOffsetDx[phase];
     if ((std::fabs(m_lastAppliedOffset.first - expectedOffset.first) > 1e-7f) ||
         (std::fabs(m_lastAppliedOffset.second - expectedOffset.second) > 1e-7f)) {
@@ -258,7 +261,7 @@ bool JitterManager::IsProjectionJitterApplied(const float* projMatrix4x4, uint32
            (std::fabs(projMatrix4x4[9] - m_expectedJitteredProj.second) <= 1e-6f);
 }
 
-void JitterManager::SetProjectionJitter(float* outMatrix4x4, const float* inUnjitteredMatrix4x4, bool isVulkan) const {
+void JitterManager::SetProjectionJitter(float* outMatrix4x4, const float* inUnjitteredMatrix4x4, bool isVulkan, uint32_t frameIndex) const {
     if (!outMatrix4x4 || !inUnjitteredMatrix4x4) return;
 
     // Defect #43: hold m_mutex across offset selection + copy + modify so a
@@ -267,7 +270,8 @@ void JitterManager::SetProjectionJitter(float* outMatrix4x4, const float* inUnji
     // does not mark applied-state; callers must not feed its output back
     // into ApplyJitterToProjection as a fresh base.)
     std::lock_guard<std::mutex> lock(m_mutex);
-    const uint32_t phase = (m_currentJitter.x != 0.0f) ? 1u : 0u;
+    const uint32_t phase = (frameIndex != 0xFFFFFFFFu) ? (frameIndex & 1u)
+                         : ((m_currentJitter.x != 0.0f) ? 1u : 0u);
     const auto offset = isVulkan ? m_cachedProjectionOffsetVk[phase] : m_cachedProjectionOffsetDx[phase];
 
     if (outMatrix4x4 != inUnjitteredMatrix4x4) {
@@ -276,10 +280,27 @@ void JitterManager::SetProjectionJitter(float* outMatrix4x4, const float* inUnji
         }
     }
 
-    const float baseIn8 = (std::fabs(inUnjitteredMatrix4x4[8]) < 0.015f) ? 0.0f : inUnjitteredMatrix4x4[8];
-    const float baseIn9 = (std::fabs(inUnjitteredMatrix4x4[9]) < 0.015f) ? 0.0f : inUnjitteredMatrix4x4[9];
+    float baseIn8 = (std::fabs(inUnjitteredMatrix4x4[8]) < 0.015f) ? 0.0f : inUnjitteredMatrix4x4[8];
+    float baseIn9 = (std::fabs(inUnjitteredMatrix4x4[9]) < 0.015f) ? 0.0f : inUnjitteredMatrix4x4[9];
+    // Defect #43 (double-apply guard): if the input IS the tracked matrix
+    // and still carries our previously applied jitter, base the result on
+    // the cached unjittered offset instead of adding the new offset on top
+    // of the old one. For in-place calls also refresh the applied-offset
+    // bookkeeping so a later Apply/Remove subtracts the correct offset.
+    bool trackedReapply = false;
+    if (m_hasAppliedToTracked && m_trackedProjMatrix == inUnjitteredMatrix4x4 &&
+        (std::fabs(inUnjitteredMatrix4x4[8] - m_expectedJitteredProj.first) <= 1e-6f) &&
+        (std::fabs(inUnjitteredMatrix4x4[9] - m_expectedJitteredProj.second) <= 1e-6f)) {
+        baseIn8 = m_baseProjOffset.first;
+        baseIn9 = m_baseProjOffset.second;
+        trackedReapply = (outMatrix4x4 == inUnjitteredMatrix4x4);
+    }
     outMatrix4x4[8] = baseIn8 + offset.first;
     outMatrix4x4[9] = baseIn9 + offset.second;
+    if (trackedReapply) {
+        m_lastAppliedOffset = offset;
+        m_expectedJitteredProj = { outMatrix4x4[8], outMatrix4x4[9] };
+    }
 }
 
 } // namespace cbr

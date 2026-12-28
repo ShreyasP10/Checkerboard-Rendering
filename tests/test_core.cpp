@@ -160,7 +160,7 @@ static void TestConfigClampWarnings(const fs::path& dir) {
     Logger::Get().Shutdown();
     const auto& clamped = ConfigManager::Get().GetConfig();
     CHECK(clamped.targetWidth == 720);
-    CHECK(std::fabs(clamped.depthTolerance - 0.0001f) < 1e-6f);
+    CHECK(std::fabs(clamped.depthTolerance - 0.00001f) < 1e-6f); // P2: depth-min aligned to UI setter (1e-5)
     CHECK(clamped.historyWeight == 1.0f);
     const std::string logText = ReadFile(clampLog);
     CHECK(logText.find("Clamped TargetWidth") != std::string::npos);

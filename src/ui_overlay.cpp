@@ -97,6 +97,7 @@ void UIOverlay::SetVisible(bool visible) {
     ConfigManager::Get().Modify([visible](CBRConfig& c) {
         c.showOverlay = visible;
     });
+    ConfigManager::Get().Save(); // persist visibility across restarts
 }
 
 void UIOverlay::ToggleVisibility() {
@@ -114,11 +115,18 @@ void UIOverlay::CheckHotkeys() {
     // Only poll when the game process owns the foreground window, to avoid
     // toggling while the user types in another app and to reduce AV/anti-cheat
     // heuristics around global GetAsyncKeyState polling.
+    // While unfocused, keep the edge trackers synced to the physical key
+    // state so a press made in another app does not fire on refocus.
+    auto syncKeyTrackers = [&]() {
+        m_lastHotkeyDown.store((GetAsyncKeyState(VK_F11) & 0x8000) != 0, std::memory_order_relaxed);
+        m_lastInsertHotkeyDown.store((GetAsyncKeyState(VK_INSERT) & 0x8000) != 0, std::memory_order_relaxed);
+        m_lastDebugHotkeyDown.store((GetAsyncKeyState(VK_F9) & 0x8000) != 0, std::memory_order_relaxed);
+    };
     HWND fg = GetForegroundWindow();
-    if (!fg) return;
+    if (!fg) { syncKeyTrackers(); return; }
     DWORD fgPid = 0;
     GetWindowThreadProcessId(fg, &fgPid);
-    if (fgPid != GetCurrentProcessId()) return;
+    if (fgPid != GetCurrentProcessId()) { syncKeyTrackers(); return; }
 
     // Non-intrusive async key state polling for F11 and Insert (independent edge trackers)
     const bool f11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
@@ -136,7 +144,7 @@ void UIOverlay::CheckHotkeys() {
     // Cycle DebugView (0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 0) on F9 keypress
     const bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
     const bool wasF9Down = m_lastDebugHotkeyDown.load(std::memory_order_relaxed);
-    if (f9Down && !wasF9Down) {
+    if (f9Down && !wasF9Down && CBREngine::Get().IsEnabled()) { // DebugView cycling is inert while CBR is disabled
         uint32_t nextMode = 0u;
         ConfigManager::Get().Modify([&nextMode](CBRConfig& c) {
             nextMode = (c.debugView + 1u) % 8u;
@@ -402,9 +410,10 @@ void UIOverlay::Render() {
     const uint64_t prevNs = m_lastStampNs.exchange(nowNs, std::memory_order_acq_rel);
     if (prevNs != 0u && nowNs > prevNs) {
         const double instMs = static_cast<double>(nowNs - prevNs) * 1e-6;
-        if (instMs > 0.05 && instMs < 2000.0) {
-            const double prevMs = m_smoothedFrameMs.load(std::memory_order_relaxed);
-            m_smoothedFrameMs.store(prevMs * 0.9 + instMs * 0.1, std::memory_order_relaxed);
+        if (instMs > 0.05 && instMs < 100.0) { // ignore pause/load spikes (EMA pollution)
+            double prevMs = m_smoothedFrameMs.load(std::memory_order_relaxed);
+            while (!m_smoothedFrameMs.compare_exchange_weak(prevMs, prevMs * 0.9 + instMs * 0.1, std::memory_order_relaxed)) {
+            }
         }
     }
 
