@@ -8,6 +8,7 @@
 #include <vector>
 #include "cbr/config.h"
 #include "cbr/depth_convention.h"
+#include "cbr/hooks.h"
 #include "cbr/jitter_manager.h"
 #include "cbr/render_target_manager.h"
 #include "cbr/logger.h"
@@ -5927,6 +5928,49 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     auto pfnCopyTexture    = reinterpret_cast<PFN_CopyTextureRegion>(cmdVmt[16]);
     auto pfnResolve        = reinterpret_cast<PFN_ResolveSubresource>(cmdVmt[19]);
 
+    // ---- Lazy zero-clear of history/dummy textures (first dispatch + FSR2 reset) ----
+    // DX12 resources are created uninitialized; without this the first frames
+    // (and dummy-bound frames: velocity/reactive/transparency fallbacks) sample
+    // VRAM garbage. ClearUnorderedAccessViewFloat needs UAV-state resources and
+    // GPU+CPU handles from the dedicated shader-visible clear heap.
+    {
+        const bool needClear = rtm.GetDX12Resources().historyNeedsClear || reset;
+        typedef void (__stdcall *PFN_ClearUAVFloat)(void*, MinimalD3D12GpuDescriptorHandle, MinimalD3D12CpuDescriptorHandle, uint32_t, const void*);
+        auto pfnClearUAV = (cmdVmt[8] != nullptr)
+            ? reinterpret_cast<PFN_ClearUAVFloat>(cmdVmt[8]) : nullptr;
+        if (needClear && pfnClearUAV && dx12.clearHeap) {
+            const float zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            auto clearOne = [&](void* res, uint32_t slot) {
+                if (!res) return;
+                const uint32_t cur = rtm.GetDX12ResourceState(res);
+                if (cur != dx12_state::kUnorderedAccess) {
+                    MinimalD3D12ResourceBarrier b{};
+                    b.Type = 0;
+                    b.Transition.pResource = res;
+                    b.Transition.Subresource = kDx12AllSubresources;
+                    b.Transition.StateBefore = cur;
+                    b.Transition.StateAfter = dx12_state::kUnorderedAccess;
+                    pfnBarrier(d3d12CommandList, 1, &b);
+                    rtm.SetDX12ResourceState(res, dx12_state::kUnorderedAccess);
+                }
+                const MinimalD3D12CpuDescriptorHandle cpuH{
+                    dx12.clearCpuBase + static_cast<uint64_t>(slot) * dx12.clearDescriptorIncrement };
+                const MinimalD3D12GpuDescriptorHandle gpuH{
+                    dx12.clearGpuBase + static_cast<uint64_t>(slot) * dx12.clearDescriptorIncrement };
+                pfnClearUAV(d3d12CommandList, gpuH, cpuH, 0u, zero4);
+            };
+            clearOne(dx12.historyColor[0].resource, 0u);
+            clearOne(dx12.historyColor[1].resource, 1u);
+            clearOne(dx12.historyDepth[0].resource, 2u);
+            clearOne(dx12.historyDepth[1].resource, 3u);
+            clearOne(dx12.dummyFloat.resource, 4u);
+            clearOne(dx12.dummyFloat2.resource, 5u);
+            // History now reads as zeros; force-history-reset via reservedPad
+            // (reset path) already prevents stale-history blending this frame.
+            rtm.GetDX12ResourcesMutable().historyNeedsClear = false;
+        }
+    }
+
     struct BarrierStep { void* res; uint32_t before; uint32_t after; bool own; };
     auto emitBarriers = [&](const BarrierStep* steps, uint32_t count) {
         if (count == 0u) return;
@@ -6150,6 +6194,12 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         addStep(restoreSteps, restoreCount, copyDstResource, dx12_state::kCopyDest, prevCopyDst, false);
         emitBarriers(restoreSteps, restoreCount);
     }
+
+    // Restore the host game's command-list bindings (heaps/PSO/root state/
+    // viewports) overwritten above. Covers BOTH paths: the MSAA hook path
+    // restores again via OnScenePassEnd (idempotent), the FSR2 path had no
+    // restore at all before this.
+    RestoreDX12GameCommandListState(d3d12CommandList);
 
     m_dx12ZeroCopyActive.store(true, std::memory_order_release);
     return true;

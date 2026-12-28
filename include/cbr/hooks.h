@@ -35,6 +35,13 @@ private:
     std::atomic<bool> m_dx12Hooked{ false };
 };
 
+// Rebinds the host game's tracked command-list state (heaps, PSO, root
+// signatures, root tables/constants/CBV, viewports/scissors) recorded by the
+// DX12 tracking hooks. Called by ReconstructionPass after DX12 dispatch so
+// subsequent host recording on the same list inherits clean bindings.
+// No-op when DX12 hooks are not installed / slot unknown.
+void RestoreDX12GameCommandListState(void* commandList);
+
 // Read-only lookup of tracked VkImage metadata (true VkFormat/samples/usage as
 // created through the hooks). Used by hooks_fsr2.cpp to avoid guessing Vulkan
 // formats from FfxSurfaceFormat (e.g. D32_SFLOAT_S8_UINT=130 vs R32_FLOAT=126).
