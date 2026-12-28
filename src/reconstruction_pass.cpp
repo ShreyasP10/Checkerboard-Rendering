@@ -6364,6 +6364,9 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         auto pfnClearUAV = (cmdVmt[8] != nullptr)
             ? reinterpret_cast<PFN_ClearUAVFloat>(cmdVmt[8]) : nullptr;
         if (needClear && pfnClearUAV && dx12.clearHeap) {
+            // ClearUnorderedAccessViewFloat requires its heap bound on the list.
+            void* clearHeapsArr[1] = { dx12.clearHeap };
+            pfnSetHeaps(d3d12CommandList, 1, clearHeapsArr);
             const float zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             auto clearOne = [&](void* res, uint32_t slot) {
                 if (!res) return;

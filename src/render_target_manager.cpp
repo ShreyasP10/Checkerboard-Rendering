@@ -1088,10 +1088,10 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
                    1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateUAV,
                    m_dx12Resources.historyDepth[1]) ||
         !createTex(1, 1, kDxgiFormatR32Float,
-                   1, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
+                   1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV,
                    m_dx12Resources.dummyFloat) ||
         !createTex(1, 1, kDxgiFormatR16G16Float,
-                   1, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
+                   1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV,
                    m_dx12Resources.dummyFloat2)) {
         // Item M-06: Auxiliary output storage color and depth omitted; direct ping-pong to history saves ~95 MiB at 4K.
         CBR_LOG_ERROR("CreateDX12Resources: failed to allocate one or more D3D12 textures.");
