@@ -6360,7 +6360,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     // GPU+CPU handles from the dedicated shader-visible clear heap.
     {
         const bool needClear = rtm.GetDX12Resources().historyNeedsClear || reset;
-        typedef void (__stdcall *PFN_ClearUAVFloat)(void*, MinimalD3D12GpuDescriptorHandle, MinimalD3D12CpuDescriptorHandle, uint32_t, const void*);
+        typedef void (__stdcall *PFN_ClearUAVFloat)(void*, MinimalD3D12GpuDescriptorHandle, MinimalD3D12CpuDescriptorHandle, void*, uint32_t, const void*, const float*);
         auto pfnClearUAV = (cmdVmt[8] != nullptr)
             ? reinterpret_cast<PFN_ClearUAVFloat>(cmdVmt[8]) : nullptr;
         if (needClear && pfnClearUAV && dx12.clearHeap) {
@@ -6382,7 +6382,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
                     dx12.clearCpuBase + static_cast<uint64_t>(slot) * dx12.clearDescriptorIncrement };
                 const MinimalD3D12GpuDescriptorHandle gpuH{
                     dx12.clearGpuBase + static_cast<uint64_t>(slot) * dx12.clearDescriptorIncrement };
-                pfnClearUAV(d3d12CommandList, gpuH, cpuH, 0u, zero4);
+                pfnClearUAV(d3d12CommandList, gpuH, cpuH, res, 0u, nullptr, zero4);
             };
             clearOne(dx12.historyColor[0].resource, 0u);
             clearOne(dx12.historyColor[1].resource, 1u);
