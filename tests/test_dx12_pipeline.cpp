@@ -927,10 +927,10 @@ void TestClearPattern(Fixture& fx) {
     }
     const float zero4[4] = { 0.f, 0.f, 0.f, 0.f };
     fx.Transition(hist.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    fx.cmdList->ClearUnorderedAccessViewFloat(gpuAt(0), cpuAt(0), hist.Get(), 0, nullptr, zero4);
+    fx.cmdList->ClearUnorderedAccessViewFloat(gpuAt(0), cpuAt(0), hist.Get(), zero4, 0, nullptr);
     if (dummy) {
         fx.Transition(dummy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        fx.cmdList->ClearUnorderedAccessViewFloat(gpuAt(1), cpuAt(1), dummy.Get(), 0, nullptr, zero4);
+        fx.cmdList->ClearUnorderedAccessViewFloat(gpuAt(1), cpuAt(1), dummy.Get(), zero4, 0, nullptr);
         fx.Transition(dummy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     fx.Transition(hist.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
