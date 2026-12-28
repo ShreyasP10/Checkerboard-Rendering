@@ -1161,6 +1161,8 @@ void TestSwapchainResize(Fixture& fx) {
 } // namespace
 
 int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
     std::printf("=== cbr_dx12_warp: D3D12 WARP pipeline test (debug layer, 0 errors required) ===\n");
     TestFormatMapping();
 
