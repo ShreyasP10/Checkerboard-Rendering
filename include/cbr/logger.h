@@ -15,8 +15,6 @@
 #include <type_traits>
 #include <vector>
 
-namespace cbr {
-
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -26,6 +24,8 @@ namespace cbr {
 #endif
 #include <windows.h>
 #endif
+
+namespace cbr {
 
 // No-throw path formatting for log calls: std::filesystem::path::string()
 // can throw (or mangle) on non-ASCII paths on Windows; format as UTF-8.

@@ -17,6 +17,7 @@
 // (workflow-compiled into shaders/).
 #include <windows.h>
 #include <d3d12.h>
+#include <d3d12sdklayers.h> // ID3D12InfoQueue/ID3D12Debug (MinGW splits these out of d3d12.h)
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
@@ -337,7 +338,10 @@ struct Fixture {
             upload->Unmap(0, nullptr);
         }
         Transition(dst, D3D12_RESOURCE_STATE_COPY_DEST);
-        D3D12_TEXTURE_COPY_LOCATION dstLoc{ dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, 0 };
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+        dstLoc.pResource = dst;
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dstLoc.PlacedFootprint.Offset = 0;
         D3D12_TEXTURE_COPY_LOCATION srcLoc{};
         srcLoc.pResource = upload.Get();
         srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -382,7 +386,10 @@ struct Fixture {
         dstLoc.PlacedFootprint.Footprint.Height = h;
         dstLoc.PlacedFootprint.Footprint.Depth = 1;
         dstLoc.PlacedFootprint.Footprint.RowPitch = rowPitch;
-        D3D12_TEXTURE_COPY_LOCATION srcLoc{ src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, 0 };
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+        srcLoc.pResource = src;
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        srcLoc.PlacedFootprint.Offset = 0;
         cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
         Transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         ExecuteAndWait();

@@ -3593,11 +3593,14 @@ bool ReconstructionPass::UpdateVulkanPingPongDescriptors(void* quarterColorView,
         RenderTargetManager::Get().AreVulkanResourcesCreated()) {
         const auto& rtmRes = RenderTargetManager::Get().GetVulkanResources();
         if (rtmRes.swapchainGuide.view && rtmRes.presentOut.view) {
-            const bool isQuarterMsaa2x = (RenderTargetManager::Get().GetDimensions().msaaSamples == 2u);
-            void* stage2QuarterColorA = isQuarterMsaa2x ? historyColorViewA : quarterColorView;
-            void* stage2QuarterDepthA = isQuarterMsaa2x ? historyDepthViewA : quarterDepthView;
-            void* stage2QuarterColorB = isQuarterMsaa2x ? historyColorViewB : quarterColorView;
-            void* stage2QuarterDepthB = isQuarterMsaa2x ? historyDepthViewB : quarterDepthView;
+            // MSAA mode is msaaSamples >= 2 (RTM may fall back 2->4 when the
+            // device lacks 2-bit; history targets stay 1-sample for the
+            // sampler2D bindings, quarter targets carry the MSAA count).
+            const bool isQuarterMsaa = (RenderTargetManager::Get().GetDimensions().msaaSamples >= 2u);
+            void* stage2QuarterColorA = isQuarterMsaa ? historyColorViewA : quarterColorView;
+            void* stage2QuarterDepthA = isQuarterMsaa ? historyDepthViewA : quarterDepthView;
+            void* stage2QuarterColorB = isQuarterMsaa ? historyColorViewB : quarterColorView;
+            void* stage2QuarterDepthB = isQuarterMsaa ? historyDepthViewB : quarterDepthView;
             void* colorSampler = linearSampler ? linearSampler : pointSampler;
             MinimalVkDescriptorImageInfo pInfos0[7]{
                 { colorSampler, stage2QuarterColorA, kVkImageLayoutShaderReadOnlyOptimal },
@@ -5381,7 +5384,7 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     const auto& res = RenderTargetManager::Get().GetVulkanResources();
     const auto dims = RenderTargetManager::Get().GetDimensions();
     if (!res.quarterColor.image || !res.quarterDepth.image || !res.velocity.image || !res.presentOut.image ||
-        !m_presentDescriptorSets[0][0] || dims.msaaSamples != 2u ||
+        !m_presentDescriptorSets[0][0] || dims.msaaSamples < 2u || // MSAA guided path (incl. 4x fallback; sample mismatches vs game fail open below)
         dims.quarterWidth == 0u || dims.quarterHeight == 0u || dims.fullWidth == 0u || dims.fullHeight == 0u) {
         return false;
     }

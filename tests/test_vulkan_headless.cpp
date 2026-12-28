@@ -2404,12 +2404,18 @@ int main() {
         pfnDeviceWaitIdle(device);
         pass.Shutdown();
         rtm.DestroyVulkanResources();
-        if (fCol) pfnDestroyImage(device, fCol, nullptr); if (fColM) pfnFreeMem(device, fColM, nullptr);
-        if (fDep) pfnDestroyImage(device, fDep, nullptr); if (fDepM) pfnFreeMem(device, fDepM, nullptr);
-        if (fVel) pfnDestroyImage(device, fVel, nullptr); if (fVelM) pfnFreeMem(device, fVelM, nullptr);
-        if (fReact) pfnDestroyImage(device, fReact, nullptr); if (fReactM) pfnFreeMem(device, fReactM, nullptr);
-        if (fTrans) pfnDestroyImage(device, fTrans, nullptr); if (fTransM) pfnFreeMem(device, fTransM, nullptr);
-        if (fOut) pfnDestroyImage(device, fOut, nullptr); if (fOutM) pfnFreeMem(device, fOutM, nullptr);
+        if (fCol) pfnDestroyImage(device, fCol, nullptr);
+        if (fColM) pfnFreeMem(device, fColM, nullptr);
+        if (fDep) pfnDestroyImage(device, fDep, nullptr);
+        if (fDepM) pfnFreeMem(device, fDepM, nullptr);
+        if (fVel) pfnDestroyImage(device, fVel, nullptr);
+        if (fVelM) pfnFreeMem(device, fVelM, nullptr);
+        if (fReact) pfnDestroyImage(device, fReact, nullptr);
+        if (fReactM) pfnFreeMem(device, fReactM, nullptr);
+        if (fTrans) pfnDestroyImage(device, fTrans, nullptr);
+        if (fTransM) pfnFreeMem(device, fTransM, nullptr);
+        if (fOut) pfnDestroyImage(device, fOut, nullptr);
+        if (fOutM) pfnFreeMem(device, fOutM, nullptr);
     }
 
     // Right-side HUD Overlay subtest (cbr_hud_overlay.spv; leaves left half untouched)
