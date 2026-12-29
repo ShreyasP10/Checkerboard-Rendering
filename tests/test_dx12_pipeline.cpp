@@ -947,6 +947,7 @@ void TestClearPattern(Fixture& fx) {
     }
     std::printf("  [clear] clears recorded\n");
     fx.Transition(hist.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    std::printf("  [clear] final transition recorded, executing...\n");
     fx.ExecuteAndWait();
     std::printf("  [clear] executed\n");
 
