@@ -1101,11 +1101,18 @@ static void TestPatternScanner() {
     const uint8_t* foundPrefixReject = PatternScanner::FindIdaPattern(largeMemory, sizeof(largeMemory), "48 8B 05 ? ? ? ? 48 8B 48 08");
     CHECK(foundPrefixReject == largeMemory + 73);
 
-    // 4. RIP-relative resolution: instruction address + instruction length + displacement
-    // Instruction starts at mockMemory + 3, length is 7 bytes (48 8B 05 12 34 00 00), displacement is 0x00003412
-    const uint8_t* ripTarget = PatternScanner::ResolveRipRelative(mockMemory + 3, 7, 3);
-    const int32_t expectedDisplacement = 0x00003412;
-    const uintptr_t expectedAddr = reinterpret_cast<uintptr_t>(mockMemory) + 3u + 7u + static_cast<uintptr_t>(expectedDisplacement);
+    // 4. RIP-relative resolution: instruction address + instruction length + displacement.
+    // ResolveRipRelative requires BOTH instruction and target inside a loaded
+    // module (GetModuleHandleExA containment), so use static storage inside this
+    // test module with a small in-image displacement (+8) instead of stack memory.
+    static const uint8_t ripBlock[32] = {
+        0x48, 0x8B, 0x05, 0x08, 0x00, 0x00, 0x00, 0xC3,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+    const uint8_t* ripTarget = PatternScanner::ResolveRipRelative(ripBlock, 7, 3);
+    const uintptr_t expectedAddr = reinterpret_cast<uintptr_t>(ripBlock) + 7u + 8u;
     CHECK(reinterpret_cast<uintptr_t>(ripTarget) == expectedAddr);
 
     // 5. Malformed/empty patterns, buffer-too-short bounds, and wildcard-leading pattern fallback
