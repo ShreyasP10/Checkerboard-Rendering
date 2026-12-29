@@ -254,8 +254,10 @@ struct Fixture {
             RecycleList();
             return;
         }
+        std::printf("  [exec] closing ok, executing...\n");
         ID3D12CommandList* lists[] = { cmdList.Get() };
         queue->ExecuteCommandLists(1, lists);
+        std::printf("  [exec] submitted\n");
         const uint64_t value = ++fenceValue;
         queue->Signal(fence.Get(), value);
         // Poll the fence value directly: event-based waits can miss completion
