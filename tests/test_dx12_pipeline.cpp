@@ -254,8 +254,10 @@ struct Fixture {
             RecycleList();
             return;
         }
+        std::printf("  [exec] closing ok, executing...\n");
         ID3D12CommandList* lists[] = { cmdList.Get() };
         queue->ExecuteCommandLists(1, lists);
+        std::printf("  [exec] submitted\n");
         const uint64_t value = ++fenceValue;
         queue->Signal(fence.Get(), value);
         // Poll the fence value directly: event-based waits can miss completion
@@ -893,6 +895,113 @@ void RunMsaaDispatch(Fixture& fx, ID3D12PipelineState* pso, ID3D12RootSignature*
     fx.Transition(histDepths[readIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 }
 
+// Validates the production lazy-clear pattern: a dedicated shader-visible UAV
+// heap + ClearUnorderedAccessViewFloat zeroes history/dummy textures so the
+// first temporal frames (or dummy-bound frames) never sample VRAM garbage.
+void TestClearPattern(Fixture& fx) {
+    std::printf("[test] clear-staging UAV heap zeroes history/dummy textures\n");
+    // Dedicated shader-visible clear heap (mirrors RTM clearHeap layout).
+    D3D12_DESCRIPTOR_HEAP_DESC chd{};
+    chd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    chd.NumDescriptors = 2;
+    chd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    ComPtr<ID3D12DescriptorHeap> clearHeap;
+    if (FAILED(fx.device->CreateDescriptorHeap(&chd, IID_PPV_ARGS(&clearHeap)))) {
+        CHECK(false, "clear heap creation failed");
+        return;
+    }
+    // CPU handles for clears must come from a non-shader-visible heap.
+    D3D12_DESCRIPTOR_HEAP_DESC chdCpu{};
+    chdCpu.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    chdCpu.NumDescriptors = 2;
+    chdCpu.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    ComPtr<ID3D12DescriptorHeap> clearCpuHeap;
+    if (FAILED(fx.device->CreateDescriptorHeap(&chdCpu, IID_PPV_ARGS(&clearCpuHeap)))) {
+        CHECK(false, "clear CPU heap creation failed");
+        return;
+    }
+    const uint32_t inc = fx.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto cpuAt = [&](uint32_t i) {
+        auto h = clearCpuHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(i) * inc;
+        return h;
+    };
+    auto gpuAt = [&](uint32_t i) {
+        auto h = clearHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<UINT64>(i) * inc;
+        return h;
+    };
+    std::printf("  [clear] heaps ok\n");
+    auto hist = fx.CreateTex(64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT, 1,
+                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto dummy = fx.CreateTex(1, 1, DXGI_FORMAT_R32_FLOAT, 1,
+                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (!hist) { CHECK(false, "clear-pattern history allocation failed"); return; }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    uav.Texture2D.MipSlice = 0;
+    std::printf("  [clear] textures ok hist=%p dummy=%p\n", (void*)hist.Get(), (void*)dummy.Get());
+    // Views must exist in BOTH heaps: GPU handles read the shader-visible heap,
+    // CPU handles read the non-visible heap (mirrors production RTM wiring).
+    auto gpuCpuAt = [&](uint32_t i) {
+        auto h = clearHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(i) * inc;
+        return h;
+    };
+    fx.device->CreateUnorderedAccessView(hist.Get(), nullptr, &uav, cpuAt(0));
+    fx.device->CreateUnorderedAccessView(hist.Get(), nullptr, &uav, gpuCpuAt(0));
+    if (dummy) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC du{};
+        du.Format = DXGI_FORMAT_R32_FLOAT;
+        du.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        du.Texture2D.MipSlice = 0;
+        fx.device->CreateUnorderedAccessView(dummy.Get(), nullptr, &du, cpuAt(1));
+        fx.device->CreateUnorderedAccessView(dummy.Get(), nullptr, &du, gpuCpuAt(1));
+    }
+    // Dirty both textures first so the zero check is meaningful.
+    if (dummy) {
+        std::vector<float> ones(1, 12345.0f);
+        fx.UploadPixels(dummy.Get(), DXGI_FORMAT_R32_FLOAT, 1, 1, ones.data(), 4);
+    }
+    std::printf("  [clear] UAVs created + dummy dirtied\n");
+    const float zero4[4] = { 0.f, 0.f, 0.f, 0.f };
+    // ClearUnorderedAccessViewFloat requires its heap bound on the list.
+    ID3D12DescriptorHeap* clearHeaps[] = { clearHeap.Get() };
+    fx.cmdList->SetDescriptorHeaps(1, clearHeaps);
+    fx.Transition(hist.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    fx.cmdList->ClearUnorderedAccessViewFloat(gpuAt(0), cpuAt(0), hist.Get(), zero4, 0, nullptr);
+    if (dummy) {
+        fx.Transition(dummy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        fx.cmdList->ClearUnorderedAccessViewFloat(gpuAt(1), cpuAt(1), dummy.Get(), zero4, 0, nullptr);
+        fx.Transition(dummy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    std::printf("  [clear] clears recorded\n");
+    fx.Transition(hist.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    std::printf("  [clear] final transition recorded, executing...\n");
+    fx.ExecuteAndWait();
+    std::printf("  [clear] executed\n");
+
+    const auto histBytes = fx.Readback(hist.Get(), 64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT, 8);
+    CHECK(!histBytes.empty(), "clear-pattern history readback must succeed");
+    if (!histBytes.empty()) {
+        bool allZero = true;
+        for (uint8_t b : histBytes) if (b != 0) { allZero = false; break; }
+        CHECK(allZero, "history texture must read back all zeros after clear");
+    }
+    if (dummy) {
+        const auto dummyBytes = fx.Readback(dummy.Get(), 1, 1, DXGI_FORMAT_R32_FLOAT, 4);
+        CHECK(!dummyBytes.empty(), "clear-pattern dummy readback must succeed");
+        if (!dummyBytes.empty()) {
+            bool allZero = true;
+            for (uint8_t b : dummyBytes) if (b != 0) { allZero = false; break; }
+            CHECK(allZero, "dummy texture must read back all zeros after clear");
+        }
+    }
+    fx.CountValidationErrors("clear-pattern");
+}
+
 void TestMsaaReconstruct(Fixture& fx) {
     std::printf("[test] cbr_reconstruct 2x MSAA Texture2DMS dispatch\n");
     const std::vector<uint8_t> dxil = LoadShaderDxil("cbr_reconstruct.dxil");
@@ -1361,6 +1470,8 @@ void TestSwapchainResize(Fixture& fx) {
 } // namespace
 
 int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
     std::printf("=== cbr_dx12_warp: D3D12 WARP pipeline test (debug layer, 0 errors required) ===\n");
     TestFormatMapping();
 
@@ -1372,6 +1483,7 @@ int main() {
     std::printf("WARP device ready (feature level check via PSO creation in subtests)\n");
 
     TestTypelessDepthAndBarriers(fx);
+    TestClearPattern(fx);
     TestTemporalDispatch(fx);
     TestMsaaReconstruct(fx);
     TestProductionDx12Dispatch(fx);

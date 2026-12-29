@@ -242,6 +242,7 @@ constexpr uint32_t kD3D12ResourceStateNonPixelSRV   = 0x40;
 constexpr uint32_t kD3D12ResourceStateUAV           = 0x8;
 constexpr uint32_t kD3D12DescriptorHeapTypeCbvSrvUav = 0;
 constexpr uint32_t kD3D12DescriptorHeapTypeSampler   = 1;
+constexpr uint32_t kD3D12DescriptorHeapFlagNone = 0x0;
 constexpr uint32_t kD3D12DescriptorHeapFlagShaderVisible = 0x1;
 constexpr uint32_t kD3D12FilterMinMagMipPoint       = 0x0;
 constexpr uint32_t kD3D12FilterMinMagMipLinear      = 0x15;
@@ -1088,10 +1089,10 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
                    1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateUAV,
                    m_dx12Resources.historyDepth[1]) ||
         !createTex(1, 1, kDxgiFormatR32Float,
-                   1, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
+                   1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV,
                    m_dx12Resources.dummyFloat) ||
         !createTex(1, 1, kDxgiFormatR16G16Float,
-                   1, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
+                   1, kD3D12ResourceFlagAllowUAV, kD3D12ResourceStateNonPixelSRV,
                    m_dx12Resources.dummyFloat2)) {
         // Item M-06: Auxiliary output storage color and depth omitted; direct ping-pong to history saves ~95 MiB at 4K.
         CBR_LOG_ERROR("CreateDX12Resources: failed to allocate one or more D3D12 textures.");
@@ -1239,6 +1240,77 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
     pfnCreateSampler(d3d12Device, &pointSamp, { sampCpuStart.ptr + sampInc });
 
     m_dx12Resources.samplerGpuHandle = sampGpuStart.ptr;
+
+    // Shader-visible UAV heap dedicated to ClearUnorderedAccessViewFloat
+    // (history/dummy zeroing; cleared depth 0.0 linearizes safely downstream).
+    {
+        MinimalD3D12DescriptorHeapDesc clearHeapDesc{};
+        clearHeapDesc.Type = kD3D12DescriptorHeapTypeCbvSrvUav;
+        clearHeapDesc.NumDescriptors = 6;
+        clearHeapDesc.Flags = kD3D12DescriptorHeapFlagShaderVisible;
+        if (pfnCreateHeap(d3d12Device, &clearHeapDesc, &kIID_ID3D12DescriptorHeap, &m_dx12Resources.clearHeap) < 0 ||
+            !m_dx12Resources.clearHeap) {
+            CBR_LOG_ERROR("CreateDX12Resources: failed to create clear UAV heap.");
+            DestroyDX12Resources();
+            return false;
+        }
+        void** clearHeapVmt = *reinterpret_cast<void***>(m_dx12Resources.clearHeap);
+        if (!clearHeapVmt || !clearHeapVmt[9]) {
+            DestroyDX12Resources();
+            return false;
+        }
+        MinimalD3D12CpuDescriptorHandle clearCpuStart{};
+        MinimalD3D12GpuDescriptorHandle clearGpuStart{};
+        reinterpret_cast<PFN_GetCpuStart>(clearHeapVmt[9])(m_dx12Resources.clearHeap, &clearCpuStart);
+        reinterpret_cast<PFN_GetGpuStart>(clearHeapVmt[10])(m_dx12Resources.clearHeap, &clearGpuStart);
+        m_dx12Resources.clearCpuBase = clearCpuStart.ptr;
+        m_dx12Resources.clearGpuBase = clearGpuStart.ptr;
+        m_dx12Resources.clearDescriptorIncrement = pfnGetIncSize(d3d12Device, kD3D12DescriptorHeapTypeCbvSrvUav);
+        auto clearCpuAt = [&clearCpuStart, this](uint32_t slot) -> MinimalD3D12CpuDescriptorHandle {
+            return { clearCpuStart.ptr + static_cast<size_t>(slot) *
+                      m_dx12Resources.clearDescriptorIncrement };
+        };
+        pfnCreateUAV(d3d12Device, m_dx12Resources.historyColor[0].resource, nullptr, nullptr, clearCpuAt(0));
+        pfnCreateUAV(d3d12Device, m_dx12Resources.historyColor[1].resource, nullptr, nullptr, clearCpuAt(1));
+        pfnCreateUAV(d3d12Device, m_dx12Resources.historyDepth[0].resource, nullptr, nullptr, clearCpuAt(2));
+        pfnCreateUAV(d3d12Device, m_dx12Resources.historyDepth[1].resource, nullptr, nullptr, clearCpuAt(3));
+        pfnCreateUAV(d3d12Device, m_dx12Resources.dummyFloat.resource, nullptr, nullptr, clearCpuAt(4));
+        pfnCreateUAV(d3d12Device, m_dx12Resources.dummyFloat2.resource, nullptr, nullptr, clearCpuAt(5));
+
+        // Mirror heap (non-shader-visible) supplying the CPU handles.
+        {
+            MinimalD3D12DescriptorHeapDesc cpuHeapDesc{};
+            cpuHeapDesc.Type = kD3D12DescriptorHeapTypeCbvSrvUav;
+            cpuHeapDesc.NumDescriptors = 6;
+            cpuHeapDesc.Flags = kD3D12DescriptorHeapFlagNone;
+            if (pfnCreateHeap(d3d12Device, &cpuHeapDesc, &kIID_ID3D12DescriptorHeap, &m_dx12Resources.clearCpuHeap) < 0 ||
+                !m_dx12Resources.clearCpuHeap) {
+                CBR_LOG_ERROR("CreateDX12Resources: failed to create clear CPU UAV heap.");
+                DestroyDX12Resources();
+                return false;
+            }
+            void** cpuHeapVmt = *reinterpret_cast<void***>(m_dx12Resources.clearCpuHeap);
+            if (!cpuHeapVmt || !cpuHeapVmt[9]) {
+                DestroyDX12Resources();
+                return false;
+            }
+            MinimalD3D12CpuDescriptorHandle cpuHeapStart{};
+            reinterpret_cast<PFN_GetCpuStart>(cpuHeapVmt[9])(m_dx12Resources.clearCpuHeap, &cpuHeapStart);
+            m_dx12Resources.clearCpuBase = cpuHeapStart.ptr;
+            auto cpuMirrorAt = [&cpuHeapStart, this](uint32_t slot) -> MinimalD3D12CpuDescriptorHandle {
+                return { cpuHeapStart.ptr + static_cast<size_t>(slot) *
+                          m_dx12Resources.clearDescriptorIncrement };
+            };
+            pfnCreateUAV(d3d12Device, m_dx12Resources.historyColor[0].resource, nullptr, nullptr, cpuMirrorAt(0));
+            pfnCreateUAV(d3d12Device, m_dx12Resources.historyColor[1].resource, nullptr, nullptr, cpuMirrorAt(1));
+            pfnCreateUAV(d3d12Device, m_dx12Resources.historyDepth[0].resource, nullptr, nullptr, cpuMirrorAt(2));
+            pfnCreateUAV(d3d12Device, m_dx12Resources.historyDepth[1].resource, nullptr, nullptr, cpuMirrorAt(3));
+            pfnCreateUAV(d3d12Device, m_dx12Resources.dummyFloat.resource, nullptr, nullptr, cpuMirrorAt(4));
+            pfnCreateUAV(d3d12Device, m_dx12Resources.dummyFloat2.resource, nullptr, nullptr, cpuMirrorAt(5));
+        }
+        m_dx12Resources.historyNeedsClear = true;
+    }
+
     m_dx12ResourcesCreated.store(true);
     CBR_LOG_INFO("DX12 device-local render targets & ping-pong descriptor heaps created (%ux%u).", dims.fullWidth, dims.fullHeight);
     return true;
