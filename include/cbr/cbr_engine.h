@@ -4,6 +4,7 @@
 #include <atomic>
 #include <filesystem>
 #include <mutex>
+#include <shared_mutex>
 #include "cbr/config.h"
 
 namespace cbr {
@@ -19,8 +20,16 @@ public:
     bool TryInstallHooks();
     void Shutdown(bool isProcessExit = false);
 
-    void SetModuleDirectory(const std::filesystem::path& dir) { m_moduleDirectory = dir; }
-    const std::filesystem::path& GetModuleDirectory() const { return m_moduleDirectory; }
+    void SetModuleDirectory(const std::filesystem::path& dir) {
+        std::lock_guard<std::mutex> lock(m_moduleDirMutex);
+        m_moduleDirectory = dir;
+    }
+    // Returns by value (Defect #61): a reference would race with a concurrent
+    // SetModuleDirectory from the plugin-init thread.
+    std::filesystem::path GetModuleDirectory() const {
+        std::lock_guard<std::mutex> lock(m_moduleDirMutex);
+        return m_moduleDirectory;
+    }
 
     // Frame lifecycle callbacks
     void OnBeginFrame();
@@ -49,7 +58,20 @@ public:
 
     uint32_t    GetCurrentFrameIndex() const { return m_frameIndex.load(); }
     bool        IsEnabled() const { return m_enabled.load(); }
-    void        SetEnabled(bool enabled) { m_enabled.store(enabled); }
+    // P0-7: m_antiCheatBlocked is a one-way latch for the process lifetime.
+    // Once latched, SetEnabled(true) is refused so a hotkey/config reload
+    // can never re-enable CBR while anti-cheat/online modules are present.
+    void        SetEnabled(bool enabled) {
+        if (enabled && m_antiCheatBlocked.load(std::memory_order_acquire)) {
+            m_enabled.store(false, std::memory_order_release);
+            return;
+        }
+        m_enabled.store(enabled, std::memory_order_release);
+    }
+    void        MarkAntiCheatBlocked() {
+        m_antiCheatBlocked.store(true, std::memory_order_release);
+        m_enabled.store(false, std::memory_order_release);
+    }
     GraphicsApi GetActiveApi() const { return m_activeApi.load(); }
     void        SetActiveApi(GraphicsApi api) { m_activeApi.store(api); }
 
@@ -58,8 +80,18 @@ public:
                m_frameIndex.load(std::memory_order_acquire);
     }
     bool TryClaimFrameDispatch() {
-        const uint32_t cur = m_frameIndex.load(std::memory_order_acquire);
-        return m_lastDispatchedFrame.exchange(cur, std::memory_order_acq_rel) != cur;
+        // CAS loop (Defect #21): a plain load+exchange could overwrite a
+        // concurrent claim/frame advance with a stale frame value.
+        while (true) {
+            const uint32_t cur = m_frameIndex.load(std::memory_order_acquire);
+            uint32_t expected = m_lastDispatchedFrame.load(std::memory_order_acquire);
+            if (expected == cur) return false; // already claimed for this frame
+            if (m_lastDispatchedFrame.compare_exchange_weak(expected, cur,
+                                                            std::memory_order_acq_rel,
+                                                            std::memory_order_acquire)) {
+                return true;
+            }
+        }
     }
 
     // Performance metrics
@@ -82,8 +114,13 @@ private:
     CBREngine() = default;
     ~CBREngine() = default;
 
-    std::once_flag             m_initOnce;
+    std::mutex                 m_initMutex; // Defect #22: resettable init guard (call_once could never re-init)
+    bool                       m_initDone{ false };
     std::mutex                 m_hookMutex; // serializes TryInstallHooks (init thread vs CBR_PluginInit)
+    // P0-6: render callbacks hold a shared lock; Shutdown() takes it
+    // exclusively so teardown never destroys passes/GPU state mid-callback.
+    mutable std::shared_mutex  m_renderMutex;
+    std::atomic<bool>          m_shuttingDown{ false };
     std::atomic<bool>          m_initialized{ false };
     std::atomic<bool>          m_enabled{ true };
     std::atomic<uint32_t>      m_frameIndex{ 0 };
@@ -103,6 +140,7 @@ private:
     std::atomic<float>         m_lastStage1DurationMs{ 0.0f };
     std::atomic<float>         m_lastStage2DurationMs{ 0.0f };
     std::atomic<GraphicsApi>   m_activeApi{ GraphicsApi::Vulkan };
+    mutable std::mutex         m_moduleDirMutex;
     std::filesystem::path      m_moduleDirectory;
     mutable std::mutex         m_frameConfigMutex;
     CBRConfig                  m_cachedFrameConfig;

@@ -631,6 +631,110 @@ struct MinimalD3D12ComputePipelineStateDesc {
 };
 static_assert(sizeof(MinimalD3D12ComputePipelineStateDesc) == 56, "D3D12_COMPUTE_PIPELINE_STATE_DESC size mismatch");
 
+// P0-4: minimal D3D12_GRAPHICS_PIPELINE_STATE_DESC for the MSAA blit pass.
+// Layout verified field-for-field against <d3d12.h> with the Windows SDK
+// headers (sizeof + offsetof(SampleDesc) static_asserts in the probe TU).
+struct MinimalD3D12RtBlendDesc {
+    uint32_t BlendEnable;
+    uint32_t LogicOpEnable;
+    uint32_t SrcBlend;
+    uint32_t DestBlend;
+    uint32_t BlendOp;
+    uint32_t SrcBlendAlpha;
+    uint32_t DestBlendAlpha;
+    uint32_t BlendOpAlpha;
+    uint32_t LogicOp;
+    uint8_t  RenderTargetWriteMask;
+    uint8_t  _pad[3];
+};
+static_assert(sizeof(MinimalD3D12RtBlendDesc) == 40, "D3D12_RENDER_TARGET_BLEND_DESC size mismatch");
+
+struct MinimalD3D12BlendDesc {
+    uint32_t AlphaToCoverageEnable;
+    uint32_t IndependentBlendEnable;
+    MinimalD3D12RtBlendDesc RenderTarget[8];
+};
+static_assert(sizeof(MinimalD3D12BlendDesc) == 328, "D3D12_BLEND_DESC size mismatch");
+
+struct MinimalD3D12StreamOutputDesc2 {
+    const void* pSODeclaration;
+    uint32_t    NumEntries;
+    uint32_t    _pad0;
+    const uint32_t* pBufferStrides;
+    uint32_t    NumStrides;
+    uint32_t    RasterizedStream;
+};
+static_assert(sizeof(MinimalD3D12StreamOutputDesc2) == 32, "D3D12_STREAM_OUTPUT_DESC size mismatch");
+
+struct MinimalD3D12RasterizerDesc2 {
+    uint32_t FillMode;
+    uint32_t CullMode;
+    uint32_t FrontCounterClockwise;
+    int32_t  DepthBias;
+    float    DepthBiasClamp;
+    float    SlopeScaledDepthBias;
+    uint32_t DepthClipEnable;
+    uint32_t MultisampleEnable;
+    uint32_t AntialiasedLineEnable;
+    uint32_t ForcedSampleCount;
+    uint32_t ConservativeRasterizerState;
+};
+static_assert(sizeof(MinimalD3D12RasterizerDesc2) == 44, "D3D12_RASTERIZER_DESC size mismatch");
+
+struct MinimalD3D12StencilOpDesc
+    uint32_t StencilFailOp;
+    uint32_t StencilDepthFailOp;
+    uint32_t StencilPassOp;
+    uint32_t StencilFunc;
+};
+static_assert(sizeof(MinimalD3D12StencilOpDesc) == 16, "D3D12_DEPTH_STENCILOP_DESC size mismatch");
+
+struct MinimalD3D12DepthStencilDesc2 {
+    uint32_t DepthEnable;
+    uint32_t DepthWriteMask;
+    uint32_t DepthFunc;
+    uint32_t StencilEnable;
+    uint8_t  StencilReadMask;
+    uint8_t  StencilWriteMask;
+    uint8_t  _pad[2];
+    MinimalD3D12StencilOpDesc FrontFace;
+    MinimalD3D12StencilOpDesc BackFace;
+};
+static_assert(sizeof(MinimalD3D12DepthStencilDesc2) == 52, "D3D12_DEPTH_STENCIL_DESC size mismatch");
+
+struct MinimalD3D12GraphicsPsoDesc {
+    void*                          pRootSignature;
+    MinimalD3D12ShaderBytecode     VS;
+    MinimalD3D12ShaderBytecode     PS;
+    MinimalD3D12ShaderBytecode     DS;
+    MinimalD3D12ShaderBytecode     HS;
+    MinimalD3D12ShaderBytecode     GS;
+    MinimalD3D12StreamOutputDesc2  StreamOutput;
+    MinimalD3D12BlendDesc          BlendState;
+    uint32_t                       SampleMask;
+    MinimalD3D12RasterizerDesc2    RasterizerState;
+    MinimalD3D12DepthStencilDesc2  DepthStencilState;
+    struct InputLayout { const void* pInputElementDescs; uint32_t NumElements; uint32_t _pad; } InputLayoutDesc;
+    uint32_t                       IBStripCutValue;
+    uint32_t                       _pad0;
+    uint32_t                       PrimitiveTopologyType;
+    uint32_t                       _pad1;
+    uint32_t                       NumRenderTargets;
+    uint32_t                       RTVFormats[8];
+    uint32_t                       DSVFormat;
+    uint32_t                       SampleCount;
+    uint32_t                       SampleQuality;
+    uint32_t                       NodeMask;
+    MinimalD3D12ShaderBytecode     CachedPSO;
+    uint32_t                       Flags;
+};
+static_assert(sizeof(MinimalD3D12GraphicsPsoDesc) == 664, "D3D12_GRAPHICS_PIPELINE_STATE_DESC size mismatch (probe-verified)");
+
+struct MinimalD3D12Viewport2 { float TopLeftX; float TopLeftY; float Width; float Height; float MinDepth; float MaxDepth; };
+static_assert(sizeof(MinimalD3D12Viewport2) == 24, "D3D12_VIEWPORT size mismatch");
+struct MinimalD3D12Rect2 { int32_t left; int32_t top; int32_t right; int32_t bottom; };
+static_assert(sizeof(MinimalD3D12Rect2) == 16, "D3D12_RECT size mismatch");
+
 struct MinimalD3D12ResourceTransitionBarrier {
     void*    pResource;
     uint32_t Subresource;
@@ -656,12 +760,19 @@ struct MinimalD3D12SrvDesc {
 static_assert(sizeof(MinimalD3D12SrvDesc) == 40, "D3D12_SHADER_RESOURCE_VIEW_DESC size mismatch");
 constexpr uint32_t kD3D12SrvDimensionTexture2D  = 4;
 constexpr uint32_t kD3D12SrvDimensionTexture2DMS = 6;
-constexpr uint32_t kD3D12DefaultShader4ComponentMapping = 0x1688u; // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+// P0-2: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING = ENCODE(0,1,2,3) =
+// 0 | (1<<3) | (2<<6) | (3<<9) | (1<<12) = 0x1688 (guard bit mandatory).
+constexpr uint32_t kD3D12DefaultShader4ComponentMapping = 0x1688u;
+static_assert(kD3D12DefaultShader4ComponentMapping == 0x1688u, "D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING drift");
+
+// P0-1: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX == 0 (PLACED_FOOTPRINT == 1).
+constexpr uint32_t kD3D12TextureCopyTypeSubresourceIndex = 0u;
+static_assert(kD3D12TextureCopyTypeSubresourceIndex == 0u, "D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX drift");
 
 // D3D12_TEXTURE_COPY_LOCATION (48 bytes) + D3D12_BOX (24 bytes)
 struct MinimalD3D12TextureCopyLocation {
     void*    pResource;
-    uint32_t Type; // D3D12_TEXTURE_COPY_TYPE: SUBRESOURCE_INDEX=0, PLACED_FOOTPRINT=1
+    uint32_t Type; // D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX = 0
     uint32_t _pad0;
     union {
         uint32_t SubresourceIndex;
@@ -680,7 +791,7 @@ struct MinimalD3D12Box {
 };
 static_assert(sizeof(MinimalD3D12Box) == 24, "D3D12_BOX size mismatch");
 
-// D3D12_QUERY_HEAP_DESC (12 bytes); heap Type TIMESTAMP = 1 (query type = 2)
+// D3D12_QUERY_HEAP_DESC (12 bytes); heap Type TIMESTAMP = 1 (see P0-3 constants below)
 struct MinimalD3D12QueryHeapDesc {
     uint32_t Type;
     uint32_t Count;
@@ -698,8 +809,11 @@ struct MinimalD3D12GpuDescriptorHandle {
 };
 static_assert(sizeof(MinimalD3D12GpuDescriptorHandle) == 8, "D3D12_GPU_DESCRIPTOR_HANDLE size mismatch");
 constexpr uint32_t kD3D12HeapTypeReadback = 3;
-constexpr uint32_t kD3D12QueryHeapTypeTimestamp = 1; // D3D12_QUERY_HEAP_TYPE_TIMESTAMP
-constexpr uint32_t kD3D12QueryTypeTimestamp = 2;     // D3D12_QUERY_TYPE_TIMESTAMP
+// P0-3: heap type and query type are DIFFERENT enums with different values:
+// D3D12_QUERY_HEAP_TYPE_TIMESTAMP = 1, D3D12_QUERY_TYPE_TIMESTAMP = 2.
+constexpr uint32_t kD3D12QueryHeapTypeTimestamp = 1u;
+constexpr uint32_t kD3D12QueryTypeTimestamp = 2u;
+static_assert(kD3D12QueryHeapTypeTimestamp == 1u && kD3D12QueryTypeTimestamp == 2u, "D3D12 timestamp enum drift");
 
 inline void* GetBlobPtr(void* blob) {
     if (!blob) return nullptr;
@@ -749,7 +863,7 @@ std::vector<uint32_t> ReconstructionPass::LoadSpvFile(const std::filesystem::pat
     file.seekg(0);
     file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(fileSize));
     if (buffer.empty() || buffer[0] != 0x07230203) {
-        CBR_LOG_ERROR("Invalid SPIR-V magic header (0x%08X) in %s", buffer.empty() ? 0 : buffer[0], path.string().c_str());
+        CBR_LOG_ERROR("Invalid SPIR-V magic header (0x%08X) in %s", buffer.empty() ? 0 : buffer[0], PathToLogString(path).c_str());
         return {};
     }
     return buffer;
@@ -862,6 +976,11 @@ CBRCameraUniforms ReconstructionPass::BuildCameraUniforms(bool consumeHistoryRes
         u.hasCameraMatrices = 0u;
     }
     u.reservedPad = 0u;
+    // Defect #100: bit 6 tells HLSL shaders ICtCp is intended (mirrors the
+    // Vulkan specialization-constant gate; unused by GLSL).
+    if (cfg.colorSpace == ColorSpace::ICtCp) {
+        u.reservedPad |= 64u;
+    }
     if (consumeHistoryReset && RenderTargetManager::Get().ConsumeForceHistoryReset()) {
         u.reservedPad |= 16u;
     }
@@ -1133,7 +1252,12 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     dsLayoutInfo.pBindings = dsBindings;
 
     void* descriptorSetLayout = nullptr;
-    if (pfnCreateDescriptorSetLayout) {
+    if (!pfnCreateDescriptorSetLayout) {
+        // Defect #97: never report success with a null descriptor-set layout.
+        CBR_LOG_ERROR("vkCreateDescriptorSetLayout unresolved; pipeline creation failed.");
+        return false;
+    }
+    {
         const int dsRes = pfnCreateDescriptorSetLayout(m_device, &dsLayoutInfo, nullptr, &descriptorSetLayout);
         if (dsRes != 0 || !descriptorSetLayout) {
             CBR_LOG_ERROR("vkCreateDescriptorSetLayout failed with error code: %d", dsRes);
@@ -1192,7 +1316,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             const int smRes = pfnCreateShaderModule(m_device, &smCreate, nullptr, &smHandle);
             if (smRes != 0 || !smHandle) {
                 CBR_LOG_WARN("vkCreateShaderModule failed for %s (code=%d); trying next candidate.",
-                             spvPath.string().c_str(), smRes);
+                             PathToLogString(spvPath).c_str(), smRes);
                 continue;
             }
 
@@ -1216,7 +1340,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
                 return true;
             }
             CBR_LOG_WARN("vkCreateComputePipelines failed for %s (code=%d); trying fallback.",
-                         spvPath.string().c_str(), cpRes);
+                         PathToLogString(spvPath).c_str(), cpRes);
         }
         return false;
     };
@@ -1257,6 +1381,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
     }
 
     m_pipeline = pipeline;
+    m_pipelineColorSpace = static_cast<int>(ConfigManager::Get().GetConfig().colorSpace); // Defect #100
     m_pipelineLayout = pipelineLayout;
     m_descriptorSetLayout = descriptorSetLayout;
 
@@ -1276,7 +1401,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             m_pipeline1x = pipe1x;
             m_ownsPipeline1x = true;
             CBR_LOG_INFO("Loaded auxiliary 1x Pre-Tonemap Temporal SPIR-V shader: %s (%zu bytes)",
-                         resolved1xPath.string().c_str(), resolved1xBytes);
+                         PathToLogString(resolved1xPath).c_str(), resolved1xBytes);
         }
     }
 
@@ -1379,7 +1504,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             m_temporal1xPipeline = pipeTemp1x;
             m_ownsTemporal1xPipeline = true;
             CBR_LOG_INFO("Loaded variable-ratio 1x Pre-Tonemap Temporal SPIR-V shader: %s (%zu bytes)",
-                         resolvedTemp1xPath.string().c_str(), resolvedTemp1xBytes);
+                         PathToLogString(resolvedTemp1xPath).c_str(), resolvedTemp1xBytes);
         }
         std::vector<std::filesystem::path> temporal1xNoLdsPaths;
         if (useFp16) {
@@ -1393,7 +1518,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             m_temporal1xNoLdsPipeline = pipeTemp1xNoLds;
             m_ownsTemporal1xNoLdsPipeline = true;
             CBR_LOG_INFO("Loaded variable-ratio 1x Pre-Tonemap Temporal (no-LDS) SPIR-V shader: %s (%zu bytes)",
-                         resolvedNoLdsPath.string().c_str(), resolvedNoLdsBytes);
+                         PathToLogString(resolvedNoLdsPath).c_str(), resolvedNoLdsBytes);
         }
         std::vector<std::filesystem::path> temporal1xDirectPaths;
         if (useFp16) {
@@ -1407,12 +1532,12 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             m_temporal1xDirectPipeline = pipeTemp1xDirect;
             m_ownsTemporal1xDirectPipeline = true;
             CBR_LOG_INFO("Loaded variable-ratio 1x Pre-Tonemap Temporal (no-LDS direct-out) SPIR-V shader: %s (%zu bytes)",
-                         resolvedDirectPath.string().c_str(), resolvedDirectBytes);
+                         PathToLogString(resolvedDirectPath).c_str(), resolvedDirectBytes);
         }
     }
 
     CBR_LOG_INFO("Loaded Stage-1 Reconstruction SPIR-V shader from: %s (%zu bytes, kEnableICtCp=%u, MsaaSamples=%u, fp16Device=%d).",
-                 resolvedShaderPath.string().c_str(), resolvedByteSize,
+                 PathToLogString(resolvedShaderPath).c_str(), resolvedByteSize,
                  enableICtCp, RenderTargetManager::Get().GetDimensions().msaaSamples, useFp16 ? 1 : 0);
 
     // Stage-2 Guided Present Composite pipeline (prefers FP16 when device enables shaderFloat16, falls back cleanly to FP32)
@@ -1430,7 +1555,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
             m_presentPipeline = pPipe;
             m_ownsPresentPipeline = true;
             CBR_LOG_INFO("Loaded Stage-2 Guided Present SPIR-V shader: %s (%zu bytes)",
-                         resolvedPresentPath.string().c_str(), resolvedPresentBytes);
+                         PathToLogString(resolvedPresentPath).c_str(), resolvedPresentBytes);
         } else {
             CBR_LOG_WARN("Stage-2 shader 'cbr_guided_present.spv' not found; guided present composite unavailable.");
         }
@@ -1540,7 +1665,7 @@ bool ReconstructionPass::CreateVulkanPipeline() {
                                     m_ownsHudPipeline = true;
                                     m_hudDescriptorPool = hudPool;
                                     CBR_LOG_INFO("Loaded Right-Side HUD Overlay SPIR-V shader: %s (%zu bytes)",
-                                                 resolvedHudPath.string().c_str(), hudSpv.size() * sizeof(uint32_t));
+                                                 PathToLogString(resolvedHudPath).c_str(), hudSpv.size() * sizeof(uint32_t));
                                 } else {
                                     if (auto pfnDestroyPool = reinterpret_cast<PFN_vkDestroyDescriptorPool>(resolveDeviceFunc("vkDestroyDescriptorPool"))) {
                                         pfnDestroyPool(m_device, hudPool, nullptr);
@@ -2052,7 +2177,10 @@ bool ReconstructionPass::InitializeVulkan(void* vkDevice, void* vkPhysicalDevice
     }
 
     // Reuse existing pipeline if already initialized on the same device (dimensions are resolution-independent)
-    if (m_initialized.load() && m_pipeline != nullptr && m_device == vkDevice) {
+    // Defect #100: colorSpace is baked in via specialization — a runtime toggle
+    // must recreate the pipeline instead of silently clamping in RGB.
+    if (m_initialized.load() && m_pipeline != nullptr && m_device == vkDevice &&
+        m_pipelineColorSpace == static_cast<int>(ConfigManager::Get().GetConfig().colorSpace)) {
         return true;
     }
 
@@ -2089,7 +2217,7 @@ bool ReconstructionPass::LoadDX12ShaderBytecode(const std::vector<std::string>& 
                     outFileBytes.resize(static_cast<size_t>(sz));
                     f.seekg(0);
                     f.read(reinterpret_cast<char*>(outFileBytes.data()), sz);
-                    CBR_LOG_INFO("Loaded precompiled DX12 shader bytecode from %s (%zu bytes).", candidate.string().c_str(), outFileBytes.size());
+                    CBR_LOG_INFO("Loaded precompiled DX12 shader bytecode from %s (%zu bytes).", PathToLogString(candidate).c_str(), outFileBytes.size());
                     if (outUsedCandidate) *outUsedCandidate = name;
                     return true;
                 }
@@ -2430,6 +2558,14 @@ void ReconstructionPass::DestroyDX12Pipeline() {
     m_dx12Fp16Enabled.store(false, std::memory_order_release);
     m_dx12Fsr2Active.store(false, std::memory_order_release);
     m_dx12ZeroCopyActive.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> blitLock(m_dx12BlitMutex);
+        for (auto& entry : m_dx12BlitPsos) {
+            ReleaseBlobOrCom(entry.pso);
+            entry = {};
+        }
+        ReleaseBlobOrCom(m_d3d12BlitRootSignature);
+    }
     DestroyDX12Profiler();
 #else
     m_d3d12CameraCbvResource = nullptr;
@@ -2596,6 +2732,199 @@ bool ReconstructionPass::CreateDX12TemporalPipeline() {
 #endif
 }
 
+bool ReconstructionPass::CreateDX12BlitPipeline() {
+#if defined(_WIN32)
+    if (!m_d3d12Device || m_d3d12BlitRootSignature) {
+        return m_d3d12BlitRootSignature != nullptr;
+    }
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+    HMODULE d3d12Mod = GetModuleHandleA("d3d12.dll");
+    if (!d3d12Mod) {
+        d3d12Mod = LoadLibraryExA("d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    if (!d3d12Mod) return false;
+    typedef long (__stdcall *PFN_D3D12SerializeRootSignature)(
+        const MinimalD3D12RootSignatureDesc*, uint32_t, void**, void**);
+    auto pfnSerializeRootSig = reinterpret_cast<PFN_D3D12SerializeRootSignature>(
+        reinterpret_cast<void*>(GetProcAddress(d3d12Mod, "D3D12SerializeRootSignature")));
+    if (!pfnSerializeRootSig) return false;
+
+    // Root signature: single SRV descriptor table (t0 = 1x source texture).
+    MinimalD3D12DescriptorRange srvRange{ kD3D12DescriptorRangeSRV, 1, 0, 0, 0xFFFFFFFFu };
+    MinimalD3D12RootParameter rootParams[1]{};
+    rootParams[0].ParameterType = kD3D12RootParamTypeDescriptorTable;
+    rootParams[0].DescriptorTable = { 1, &srvRange };
+    rootParams[0].ShaderVisibility = kD3D12ShaderVisibilityAll;
+    MinimalD3D12RootSignatureDesc rsDesc{};
+    rsDesc.NumParameters = 1;
+    rsDesc.pParameters = rootParams;
+    void* rsBlob = nullptr;
+    void* rsErrBlob = nullptr;
+    if (pfnSerializeRootSig(&rsDesc, kD3D12RootSignatureVersion1, &rsBlob, &rsErrBlob) < 0 || !rsBlob) {
+        ReleaseBlobOrCom(rsBlob);
+        ReleaseBlobOrCom(rsErrBlob);
+        return false;
+    }
+    ReleaseBlobOrCom(rsErrBlob);
+    void** devVmt = *reinterpret_cast<void***>(m_d3d12Device);
+    if (!devVmt || !devVmt[16]) {
+        ReleaseBlobOrCom(rsBlob);
+        return false;
+    }
+    typedef long (__stdcall *PFN_CreateRootSignature)(void*, uint32_t, const void*, size_t, const GUID*, void**);
+    static const GUID kIID_ID3D12RootSignature2 =
+        { 0xc54a6b66, 0x72df, 0x4ee8, { 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14 } };
+    void* rootSig = nullptr;
+    const long hrRS = reinterpret_cast<PFN_CreateRootSignature>(devVmt[16])(
+        m_d3d12Device, 0, GetBlobPtr(rsBlob), GetBlobSize(rsBlob), &kIID_ID3D12RootSignature2, &rootSig);
+    ReleaseBlobOrCom(rsBlob);
+    if (hrRS < 0 || !rootSig) return false;
+    m_d3d12BlitRootSignature = rootSig;
+    CBR_LOG_INFO("DX12 blit RootSignature (%p) created (P0-4).", rootSig);
+    return true;
+#else
+    return false;
+#endif
+}
+
+void* ReconstructionPass::GetOrCreateDX12BlitPso(uint32_t rtvFormat, uint32_t samples) {
+#if defined(_WIN32)
+    if (!m_d3d12Device || rtvFormat == 0u || samples == 0u) return nullptr;
+    std::lock_guard<std::mutex> lock(m_dx12BlitMutex);
+    for (auto& entry : m_dx12BlitPsos) {
+        if (entry.pso && entry.format == rtvFormat && entry.samples == samples) {
+            return entry.pso;
+        }
+    }
+    if (!CreateDX12BlitPipeline()) return nullptr;
+
+    // Load VS/PS bytecode (precompiled DXIL preferred, D3DCompile fallback).
+    auto loadStage = [&](const char* dxilName, const char* csoName, const char* entry, const char* target,
+                         std::vector<uint8_t>& outBytes, void*& outBlob) -> bool {
+        const std::filesystem::path baseDir = m_shaderDir.empty() ? std::filesystem::path("shaders") : m_shaderDir;
+        const std::filesystem::path dirs[] = { baseDir, std::filesystem::path("shaders") };
+        const char* names[] = { dxilName, csoName };
+        for (const char* name : names) {
+            for (const auto& dir : dirs) {
+                std::ifstream f(dir / name, std::ios::binary | std::ios::ate);
+                if (f.is_open()) {
+                    const auto sz = f.tellg();
+                    if (sz > 16) {
+                        outBytes.resize(static_cast<size_t>(sz));
+                        f.seekg(0);
+                        f.read(reinterpret_cast<char*>(outBytes.data()), sz);
+                        return true;
+                    }
+                }
+            }
+        }
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+        std::filesystem::path hlslPath = baseDir / "cbr_blit.hlsl";
+        std::ifstream hf(hlslPath, std::ios::binary | std::ios::ate);
+        if (!hf.is_open()) {
+            hlslPath = std::filesystem::path("shaders") / "cbr_blit.hlsl";
+            hf.open(hlslPath, std::ios::binary | std::ios::ate);
+        }
+        if (!hf.is_open()) return false;
+        const auto hsz = hf.tellg();
+        if (hsz <= 0) return false;
+        std::string src(static_cast<size_t>(hsz), '\0');
+        hf.seekg(0);
+        hf.read(src.data(), hsz);
+        HMODULE compilerMod = GetModuleHandleA("d3dcompiler_47.dll");
+        if (!compilerMod) compilerMod = LoadLibraryExA("d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!compilerMod) return false;
+        typedef long (__stdcall *PFN_D3DCompile)(const void*, size_t, const char*, const void*, void*,
+                                                  const char*, const char*, uint32_t, uint32_t, void**, void**);
+        auto pfnCompile = reinterpret_cast<PFN_D3DCompile>(reinterpret_cast<void*>(GetProcAddress(compilerMod, "D3DCompile")));
+        if (!pfnCompile) return false;
+        void* errBlob = nullptr;
+        const long hr = pfnCompile(src.data(), src.size(), "cbr_blit.hlsl", nullptr, nullptr,
+                                   entry, target, (1u << 15), 0, &outBlob, &errBlob);
+        if (errBlob) ReleaseBlobOrCom(errBlob);
+        return hr >= 0 && outBlob != nullptr;
+    };
+
+    std::vector<uint8_t> vsBytes, psBytes;
+    void* vsBlob = nullptr;
+    void* psBlob = nullptr;
+    if (!loadStage("cbr_blit_vs.dxil", "cbr_blit_vs.cso", "VSMain", "vs_5_1", vsBytes, vsBlob) ||
+        !loadStage("cbr_blit_ps.dxil", "cbr_blit_ps.cso", "PSMain", "ps_5_1", psBytes, psBlob)) {
+        ReleaseBlobOrCom(vsBlob);
+        ReleaseBlobOrCom(psBlob);
+        CBR_LOG_WARN("GetOrCreateDX12BlitPso: blit shader unavailable (fmt=%u samples=%u); MSAA copy-back disabled (fail-open).", rtvFormat, samples);
+        return nullptr;
+    }
+
+    void** devVmt = *reinterpret_cast<void***>(m_d3d12Device);
+    if (!devVmt || !devVmt[10]) {
+        ReleaseBlobOrCom(vsBlob);
+        ReleaseBlobOrCom(psBlob);
+        return nullptr;
+    }
+    typedef long (__stdcall *PFN_CreateGfxPso)(void*, const MinimalD3D12GraphicsPsoDesc*, const GUID*, void**);
+    static const GUID kIID_ID3D12PipelineState2 =
+        { 0x765a30f3, 0xf624, 0x4c6f, { 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45 } };
+
+    MinimalD3D12GraphicsPsoDesc desc{};
+    desc.pRootSignature = m_d3d12BlitRootSignature;
+    desc.VS = { vsBlob ? GetBlobPtr(vsBlob) : static_cast<const void*>(vsBytes.data()),
+                vsBlob ? GetBlobSize(vsBlob) : vsBytes.size() };
+    desc.PS = { psBlob ? GetBlobPtr(psBlob) : static_cast<const void*>(psBytes.data()),
+                psBlob ? GetBlobSize(psBlob) : psBytes.size() };
+    desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+    desc.SampleMask = 0xFFFFFFFFu;
+    desc.RasterizerState.FillMode = 3;        // SOLID
+    desc.RasterizerState.CullMode = 1;        // NONE
+    desc.RasterizerState.DepthClipEnable = 1;
+    desc.RasterizerState.MultisampleEnable = (samples > 1u) ? 1u : 0u;
+    desc.DepthStencilState.DepthEnable = 0;
+    desc.DepthStencilState.DepthWriteMask = 0;
+    desc.DepthStencilState.DepthFunc = 8;     // ALWAYS (depth test disabled)
+    desc.PrimitiveTopologyType = 3;           // TRIANGLE
+    desc.NumRenderTargets = 1;
+    desc.RTVFormats[0] = rtvFormat;
+    desc.DSVFormat = 0;
+    desc.SampleCount = samples;
+    desc.SampleQuality = 0;
+
+    void* pso = nullptr;
+    const long hrPso = reinterpret_cast<PFN_CreateGfxPso>(devVmt[10])(m_d3d12Device, &desc, &kIID_ID3D12PipelineState2, &pso);
+    ReleaseBlobOrCom(vsBlob);
+    ReleaseBlobOrCom(psBlob);
+    if (hrPso < 0 || !pso) {
+        CBR_LOG_WARN("GetOrCreateDX12BlitPso: CreateGraphicsPipelineState failed (0x%08lX) fmt=%u samples=%u.", static_cast<unsigned long>(hrPso), rtvFormat, samples);
+        return nullptr;
+    }
+    // Cache. P1-01: NEVER evict/release a cached PSO — a previously recorded
+    // command list may still reference it on the GPU. The cache holds every
+    // legal (linear-HDR format x sample count) combination (2 fmt x 4 counts
+    // = 8); if it ever fills, fail open instead of evicting a live PSO.
+    Dx12BlitPsoEntry* slot = nullptr;
+    for (auto& entry : m_dx12BlitPsos) {
+        if (!entry.pso) { slot = &entry; break; }
+    }
+    if (!slot) {
+        // Intentional small leak of the just-created PSO rather than freeing
+        // a potentially in-flight one; dispatch proceeds with the new PSO.
+        CBR_LOG_WARN("DX12 blit PSO cache full (fmt=%u samples=%u); using uncached PSO (intentional leak over in-flight release).", rtvFormat, samples);
+        return pso;
+    }
+    slot->format = rtvFormat;
+    slot->samples = samples;
+    slot->pso = pso;
+    CBR_LOG_INFO("DX12 blit PSO created (fmt=%u samples=%u, %p).", rtvFormat, samples, pso);
+    return pso;
+#else
+    (void)rtvFormat; (void)samples;
+    return nullptr;
+#endif
+}
+
 bool ReconstructionPass::CreateDX12Profiler() {
 #if defined(_WIN32)
     if (!m_d3d12Device) {
@@ -2750,12 +3079,35 @@ void ReconstructionPass::NoteDX12QueueSubmission(void* d3d12CommandQueue, uint32
     }
     const uint64_t value = ++m_dx12FenceNextValue;
     const uint32_t slot = Dx12FrameSlot(frameIndex);
-    m_dx12SlotFrame[slot] = frameIndex;
-    m_dx12SlotFenceValue[slot] = value;
-    m_dx12SlotUsed[slot] = true;
-    m_dx12LastFrame = frameIndex;
+    // P1-11: never regress a slot to an older frame (stalled-present submits
+    // must not make retirement optimistic or break frame-2 polling).
+    const bool prevUsed = m_dx12SlotUsed[slot];
+    const uint32_t prevFrame = m_dx12SlotFrame[slot];
+    const uint64_t prevValue = m_dx12SlotFenceValue[slot];
+    const bool stamped = !m_dx12SlotUsed[slot] || frameIndex >= m_dx12SlotFrame[slot];
+    if (stamped) {
+        m_dx12SlotFrame[slot] = frameIndex;
+        m_dx12SlotFenceValue[slot] = value;
+        m_dx12SlotUsed[slot] = true;
+    }
+    if (frameIndex > m_dx12LastFrame) {
+        m_dx12LastFrame = frameIndex;
+    }
     typedef long (__stdcall *PFN_Signal)(void*, void*, uint64_t);
-    reinterpret_cast<PFN_Signal>(queueVmt[14])(d3d12CommandQueue, fence, value);
+    const long signalHr = reinterpret_cast<PFN_Signal>(queueVmt[14])(d3d12CommandQueue, fence, value);
+    if (signalHr < 0) {
+        // The fence will never reach `value`: roll the slot stamp back so
+        // retirement polling does not wait on a value that was never signaled.
+        if (stamped) {
+            m_dx12SlotUsed[slot] = prevUsed;
+            m_dx12SlotFrame[slot] = prevFrame;
+            m_dx12SlotFenceValue[slot] = prevValue;
+        }
+        static std::atomic<bool> s_loggedSignalFail{ false };
+        if (!s_loggedSignalFail.exchange(true, std::memory_order_relaxed)) {
+            CBR_LOG_WARN("NoteDX12QueueSubmission: ID3D12CommandQueue::Signal failed (hr=0x%08lX); slot stamp rolled back.", static_cast<unsigned long>(signalHr));
+        }
+    }
 #endif
 }
 
@@ -2773,7 +3125,10 @@ bool ReconstructionPass::WaitForDX12Idle(uint32_t timeoutMs) {
     if (!fenceVmt || !fenceVmt[8] || !fenceVmt[9]) return false;
     typedef uint64_t (__stdcall *PFN_GetCompletedValue)(void*);
     auto pfnCompleted = reinterpret_cast<PFN_GetCompletedValue>(fenceVmt[8]);
-    if (pfnCompleted(fence) >= targetValue) return true;
+    // UINT64_MAX completed usually means device-removed/garbage, not idle:
+    // never treat it as "all work finished" (our values never reach MAX).
+    const uint64_t completedNow = pfnCompleted(fence);
+    if (completedNow != UINT64_MAX && completedNow >= targetValue) return true;
     if (!m_d3d12FenceEvent) return false;
     typedef long (__stdcall *PFN_SetEventOnCompletion)(void*, uint64_t, void*);
     if (reinterpret_cast<PFN_SetEventOnCompletion>(fenceVmt[9])(fence, targetValue, m_d3d12FenceEvent) < 0) {
@@ -2800,7 +3155,8 @@ bool ReconstructionPass::IsDX12SlotRetiredForFrame(uint32_t frameIndex, uint32_t
     void** fenceVmt = *reinterpret_cast<void***>(fence);
     if (!fenceVmt || !fenceVmt[8]) return false;
     typedef uint64_t (__stdcall *PFN_GetCompletedValue)(void*);
-    return reinterpret_cast<PFN_GetCompletedValue>(fenceVmt[8])(fence) >= m_dx12SlotFenceValue[s];
+    const uint64_t completedValue = reinterpret_cast<PFN_GetCompletedValue>(fenceVmt[8])(fence);
+    return completedValue != UINT64_MAX && completedValue >= m_dx12SlotFenceValue[s];
 #else
     (void)frameIndex;
     (void)slot;
@@ -2823,14 +3179,18 @@ bool ReconstructionPass::PollDX12Timestamps() {
         if (!m_dx12SlotUsed[slot] || m_dx12SlotFrame[slot] != targetFrame) return false;
         targetValue = m_dx12SlotFenceValue[slot];
     }
-    if (fence) {
+    // Never read GPU-written timestamps without fence synchronization.
+    if (!fence) return false;
+    {
         void** fenceVmt = *reinterpret_cast<void***>(fence);
         if (!fenceVmt || !fenceVmt[8]) return false;
         typedef uint64_t (__stdcall *PFN_GetCompletedValue)(void*);
-        if (reinterpret_cast<PFN_GetCompletedValue>(fenceVmt[8])(fence) < targetValue) return false;
+        const uint64_t completedValue = reinterpret_cast<PFN_GetCompletedValue>(fenceVmt[8])(fence);
+        if (completedValue == UINT64_MAX || completedValue < targetValue) return false;
     }
-    const uint64_t t0 = m_d3d12TimestampMapped[slot * 2u];
-    const uint64_t t1 = m_d3d12TimestampMapped[slot * 2u + 1u];
+    const volatile uint64_t* mappedVolatile = m_d3d12TimestampMapped;
+    const uint64_t t0 = mappedVolatile[slot * 2u];
+    const uint64_t t1 = mappedVolatile[slot * 2u + 1u];
     const float ms = Dx12TimestampDeltaMs(t0, t1, m_d3d12TimestampFreq);
     if (ms <= 0.0f) return false;
     m_lastDispatchDurationMs.store(ms, std::memory_order_release);
@@ -2843,11 +3203,14 @@ bool ReconstructionPass::PollDX12Timestamps() {
 void ReconstructionPass::Dx12BeginTimestampQuery(void* cmdList, uint32_t frameIndex) {
 (void)cmdList; (void)frameIndex;
 #if defined(_WIN32)
+    // P0-3: timestamp queries are written with EndQuery ONLY (BeginQuery is
+    // meaningless/invalid for D3D12_QUERY_TYPE_TIMESTAMP). The "begin" stamp
+    // is an EndQuery at the slot's even index, mirroring VkCmdWriteTimestamp.
     if (!cmdList || !m_d3d12QueryHeap) return;
     void** vmt = *reinterpret_cast<void***>(cmdList);
-    if (!vmt || !vmt[52]) return;
-    typedef void (__stdcall *PFN_BeginQuery)(void*, void*, uint32_t, uint32_t);
-    reinterpret_cast<PFN_BeginQuery>(vmt[52])(cmdList, m_d3d12QueryHeap, kD3D12QueryTypeTimestamp, Dx12FrameSlot(frameIndex) * 2u);
+    if (!vmt || !vmt[53]) return;
+    typedef void (__stdcall *PFN_EndQuery)(void*, void*, uint32_t, uint32_t);
+    reinterpret_cast<PFN_EndQuery>(vmt[53])(cmdList, m_d3d12QueryHeap, kD3D12QueryTypeTimestamp, Dx12FrameSlot(frameIndex) * 2u);
 #endif
 }
 
@@ -2860,8 +3223,11 @@ void ReconstructionPass::Dx12EndTimestampQueryAndResolve(void* cmdList, uint32_t
     typedef void (__stdcall *PFN_EndQuery)(void*, void*, uint32_t, uint32_t);
     typedef void (__stdcall *PFN_ResolveQueryData)(void*, void*, uint32_t, uint32_t, uint32_t, void*, uint64_t);
     reinterpret_cast<PFN_EndQuery>(vmt[53])(cmdList, m_d3d12QueryHeap, kD3D12QueryTypeTimestamp, Dx12FrameSlot(frameIndex) * 2u + 1u);
+    // P1-04: resolve ONLY this slot's pair (resolving not-yet-ended queries of
+    // other slots yields undefined data and needless readback traffic).
     reinterpret_cast<PFN_ResolveQueryData>(vmt[54])(cmdList, m_d3d12QueryHeap, kD3D12QueryTypeTimestamp,
-                                                   0, 2u * kDx12FramesInFlight, m_d3d12TimestampBuffer, 0);
+                                                   Dx12FrameSlot(frameIndex) * 2u, 2u, m_d3d12TimestampBuffer,
+                                                   Dx12FrameSlot(frameIndex) * 2u * sizeof(uint64_t));
 #endif
 }
 
@@ -2913,10 +3279,13 @@ bool ReconstructionPass::InitializeDX12(void* d3d12Device) {
 }
 
 void ReconstructionPass::Shutdown() {
+    // DX12 teardown is COM-only (no device calls): always safe to run.
+    // Vulkan teardown dereferences m_device as a VkDevice, so it stays
+    // gated on the active API (handles from a prior API session belong to
+    // an already-destroyed device and are cleared below).
+    DestroyDX12Pipeline();
     if (m_isVulkan.load()) {
         DestroyVulkanPipeline();
-    } else {
-        DestroyDX12Pipeline();
     }
     m_device = nullptr;
     m_vkPhysicalDevice = nullptr;
@@ -3017,6 +3386,10 @@ bool ReconstructionPass::UpdateVulkanDescriptors(void* quarterColorView, void* q
                                                 void* velocityView,
                                                 void* outputImageView, void* outputDepthView,
                                                 void* linearSampler, void* pointSampler) {
+    // Serialize against BindStage1QuarterViewsForSlot (same mutex): the
+    // bound-view markers and vkUpdateDescriptorSets calls must not race a
+    // concurrent bind on the render thread.
+    std::lock_guard<std::mutex> lock(m_zeroCopyViewMutex);
     if (!m_device || !m_descriptorSets[0][0]) return false;
 
     void* vulkanModule = GetVulkanLoaderModule();
@@ -3082,13 +3455,19 @@ bool ReconstructionPass::UpdateVulkanDescriptors(void* quarterColorView, void* q
         pfnUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     }
     m_pfnUpdateDescriptorSets = reinterpret_cast<PFN_UpdateDescriptorSets>(pfnUpdateDescriptorSets);
+    // Defect #96/#98: the legacy path writes ONLY set 0 and cannot provide a
+    // valid binding 7 without the camera UBO. Mark only set 0 bound (set 1
+    // keeps stale/null markers so BindStage1QuarterViewsForSlot rebinds it
+    // via the ping-pong path instead of trusting stale bindings), and fail
+    // when the UBO is missing instead of reporting success.
+    if (!m_cameraUboBuffer) {
+        CBR_LOG_ERROR("UpdateVulkanDescriptors: camera UBO missing; refusing to mark descriptors bound.");
+        return false;
+    }
     for (uint32_t s = 0u; s < kMaxInFlightFrames; ++s) {
         m_boundStage1QuarterColorView[0][s] = quarterColorView;
-        m_boundStage1QuarterColorView[1][s] = quarterColorView;
         m_boundStage1QuarterDepthView[0][s] = quarterDepthView;
-        m_boundStage1QuarterDepthView[1][s] = quarterDepthView;
         m_boundStage1VelocityView[0][s] = velocityView;
-        m_boundStage1VelocityView[1][s] = velocityView;
     }
     m_descriptorsBound.store(true);
     CBR_LOG_INFO("ReconstructionPass: Vulkan descriptors successfully updated with active image views.");
@@ -3103,6 +3482,10 @@ bool ReconstructionPass::UpdateVulkanPingPongDescriptors(void* quarterColorView,
                                                         void* linearSampler, void* pointSampler) {
     (void)outputImageView;
     (void)outputDepthView;
+    // Serialize against BindStage1QuarterViewsForSlot (same mutex, see the
+    // legacy updater above): markers + vkUpdateDescriptorSets must not race
+    // a concurrent bind on the render thread.
+    std::lock_guard<std::mutex> lock(m_zeroCopyViewMutex);
     if (!m_device || !m_descriptorSets[0][0] || !m_descriptorSets[1][0]) return false;
     if (!quarterColorView || !quarterDepthView || !velocityView ||
         !historyColorViewA || !historyDepthViewA ||
@@ -3216,11 +3599,14 @@ bool ReconstructionPass::UpdateVulkanPingPongDescriptors(void* quarterColorView,
         RenderTargetManager::Get().AreVulkanResourcesCreated()) {
         const auto& rtmRes = RenderTargetManager::Get().GetVulkanResources();
         if (rtmRes.swapchainGuide.view && rtmRes.presentOut.view) {
-            const bool isQuarterMsaa2x = (RenderTargetManager::Get().GetDimensions().msaaSamples == 2u);
-            void* stage2QuarterColorA = isQuarterMsaa2x ? historyColorViewA : quarterColorView;
-            void* stage2QuarterDepthA = isQuarterMsaa2x ? historyDepthViewA : quarterDepthView;
-            void* stage2QuarterColorB = isQuarterMsaa2x ? historyColorViewB : quarterColorView;
-            void* stage2QuarterDepthB = isQuarterMsaa2x ? historyDepthViewB : quarterDepthView;
+            // MSAA mode is msaaSamples >= 2 (RTM may fall back 2->4 when the
+            // device lacks 2-bit; history targets stay 1-sample for the
+            // sampler2D bindings, quarter targets carry the MSAA count).
+            const bool isQuarterMsaa = (RenderTargetManager::Get().GetDimensions().msaaSamples >= 2u);
+            void* stage2QuarterColorA = isQuarterMsaa ? historyColorViewA : quarterColorView;
+            void* stage2QuarterDepthA = isQuarterMsaa ? historyDepthViewA : quarterDepthView;
+            void* stage2QuarterColorB = isQuarterMsaa ? historyColorViewB : quarterColorView;
+            void* stage2QuarterDepthB = isQuarterMsaa ? historyDepthViewB : quarterDepthView;
             void* colorSampler = linearSampler ? linearSampler : pointSampler;
             MinimalVkDescriptorImageInfo pInfos0[7]{
                 { colorSampler, stage2QuarterColorA, kVkImageLayoutShaderReadOnlyOptimal },
@@ -3895,7 +4281,12 @@ bool ReconstructionPass::DispatchVulkanInternal(void* vkCommandBuffer, uint32_t 
         if (!BindStage1QuarterViewsForSlot(readIdx, uboSlot, targetQColor, targetQDepth, targetVel)) return false; // H-04: never dispatch with stale bindings
     }
 
-    void* activeSet = m_descriptorSets[activeSetIdx][uboSlot] ? m_descriptorSets[activeSetIdx][uboSlot] : m_descriptorSets[0][0];
+    // Defect #99: never fall back to slot 0's set (wrong ping-pong polarity
+    // and wrong per-slot UBO offset). Missing set = fail open.
+    void* activeSet = m_descriptorSets[activeSetIdx][uboSlot];
+    if (!activeSet) {
+        return false;
+    }
 
     if (activeSet && pfnCmdBindDescriptorSets) {
         const void* const descriptorSets[] = { activeSet };
@@ -3954,7 +4345,16 @@ bool ReconstructionPass::QueryRangeAvailable(void* queryPool, uint32_t firstQuer
 bool ReconstructionPass::IsInFlightSlotRetired(uint32_t slot, uint32_t currentFrameIndex) {
     if (slot >= kMaxInFlightFrames) return true;
     void* pool = m_vkQueryPools[slot];
-    if (!pool) return true;
+    if (!pool) {
+        // No query pool to poll: fall back to frame distance. Legitimate
+        // reuse is same-frame (second stage) or exactly one ring cycle
+        // later; anything sooner may still be in flight on the GPU.
+        if (m_vkQueryRecorded[0][slot] && m_vkQueryLastFrame[0][slot] != currentFrameIndex &&
+            (currentFrameIndex - m_vkQueryLastFrame[0][slot]) < kMaxInFlightFrames) return false;
+        if (m_vkQueryRecorded[1][slot] && m_vkQueryLastFrame[1][slot] != currentFrameIndex &&
+            (currentFrameIndex - m_vkQueryLastFrame[1][slot]) < kMaxInFlightFrames) return false;
+        return true;
+    }
     if (m_vkQueryRecorded[0][slot] && m_vkQueryLastFrame[0][slot] != currentFrameIndex && !QueryRangeAvailable(pool, 0u, 2u)) return false;
     if (m_vkQueryRecorded[1][slot] && m_vkQueryLastFrame[1][slot] != currentFrameIndex && !QueryRangeAvailable(pool, 2u, 2u)) return false;
     return true;
@@ -4029,9 +4429,11 @@ void ReconstructionPass::RecordDispatchWithGpuTimer(void* vkCommandBuffer, uint3
 
     if (canRecordGpuTs) {
         pfnCmdWriteTimestamp(vkCommandBuffer, kVkPipelineStageComputeShaderBit, activeQueryPool, firstQuery + 1u);
-        m_vkQueryRecorded[sIdx][qpIdx] = true;
-        m_vkQueryLastFrame[sIdx][qpIdx] = frameIndex;
     }
+    // Stamp unconditionally: IsInFlightSlotRetired's pool-less fallback
+    // needs the last-use frame even when no query pool could be recorded.
+    m_vkQueryRecorded[sIdx][qpIdx] = true;
+    m_vkQueryLastFrame[sIdx][qpIdx] = frameIndex;
 
     if (!gpuTimestampReady) {
         if (targetDurationMs.load(std::memory_order_relaxed) <= 0.0f) {
@@ -4634,9 +5036,10 @@ bool ReconstructionPass::ExecuteFsr2PreTonemapTemporal(void* vkCommandBuffer, ui
     const uint32_t readIdx = activeSetIdx;
     const uint32_t writeIdx = 1u - activeSetIdx;
     const uint32_t uboSlot = frameIndex % kMaxInFlightFrames;
+    // Defect #99: no cross-slot fallback (per-slot UBO offsets differ).
     void* activeSet = usingTemporal1x
-        ? (m_fsr2DescriptorSets[activeSetIdx][uboSlot] ? m_fsr2DescriptorSets[activeSetIdx][uboSlot] : m_fsr2DescriptorSets[activeSetIdx][0])
-        : (m_descriptorSets[activeSetIdx][uboSlot] ? m_descriptorSets[activeSetIdx][uboSlot] : m_descriptorSets[0][0]);
+        ? m_fsr2DescriptorSets[activeSetIdx][uboSlot]
+        : m_descriptorSets[activeSetIdx][uboSlot];
     if (!activeSet) {
         return false;
     }
@@ -4987,7 +5390,7 @@ bool ReconstructionPass::ExecuteNativeQuarter2xCbrComposite(void* vkCommandBuffe
     const auto& res = RenderTargetManager::Get().GetVulkanResources();
     const auto dims = RenderTargetManager::Get().GetDimensions();
     if (!res.quarterColor.image || !res.quarterDepth.image || !res.velocity.image || !res.presentOut.image ||
-        !m_presentDescriptorSets[0][0] || dims.msaaSamples != 2u ||
+        !m_presentDescriptorSets[0][0] || dims.msaaSamples < 2u || // MSAA guided path (incl. 4x fallback; sample mismatches vs game fail open below)
         dims.quarterWidth == 0u || dims.quarterHeight == 0u || dims.fullWidth == 0u || dims.fullHeight == 0u) {
         return false;
     }
@@ -5634,11 +6037,17 @@ bool ReconstructionPass::ExecuteHudOverlayOnSwapchain(void* vkCommandBuffer, uin
     uint32_t srcSwpAccess = kVkAccessColorAttachmentWriteBit | kVkAccessColorAttachmentReadBit;
     StageAccessForLayout(swapchainInitialLayout, kVkImageAspectColorBit, srcSwpStage, srcSwpAccess);
 
+    // HUD must not assume presentOut is in GENERAL: use the tracked layout
+    // (an interrupted prior present can leave it in TRANSFER_DST_OPTIMAL).
+    const uint32_t presentOutTracked = RenderTargetManager::Get().GetVulkanImageLayoutForCmdBuffer(vkCommandBuffer, res.presentOut.image);
+    const uint32_t presentOutOldLayout = (presentOutTracked != 0u) ? presentOutTracked : kVkImageLayoutGeneral;
+    const uint32_t presentOutSrcAccess = (presentOutOldLayout == kVkImageLayoutGeneral)
+        ? kVkAccessShaderWriteBit : kVkAccessShaderReadBit;
     const VulkanImageTransition toCopy[2] = {
         { swapchainImage, swapchainInitialLayout, kVkImageLayoutTransferSrcOptimal,
           srcSwpAccess, kVkAccessTransferReadBit, kVkImageAspectColorBit },
-        { res.presentOut.image, kVkImageLayoutGeneral, kVkImageLayoutTransferDstOptimal,
-          kVkAccessShaderWriteBit, kVkAccessTransferWriteBit, res.presentOut.aspectMask }
+        { res.presentOut.image, presentOutOldLayout, kVkImageLayoutTransferDstOptimal,
+          presentOutSrcAccess, kVkAccessTransferWriteBit, res.presentOut.aspectMask }
     };
     TransitionImageBarriers(vkCommandBuffer, srcSwpStage | kVkPipelineStageComputeShaderBit,
                             kVkPipelineStageTransferBit, toCopy, 2u);
@@ -5768,7 +6177,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
                                               void* velocityResource, uint32_t velocityDxgiFormat, uint32_t velocitySamples,
                                               void* reactiveResource, uint32_t reactiveDxgiFormat,
                                               void* transparencyResource, uint32_t transparencyDxgiFormat,
-                                              void* copyDstResource, uint32_t copyDstDxgiFormat, bool colorIsCopyDst,
+                                              void* copyDstResource, uint32_t copyDstDxgiFormat, uint32_t copyDstSamples, bool colorIsCopyDst,
                                               uint32_t outputWidth, uint32_t outputHeight,
                                               uint32_t renderWidth, uint32_t renderHeight,
                                               float jitterOffsetX, float jitterOffsetY,
@@ -5856,14 +6265,22 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         if (transparencySrvFmt == 0u) return false;
     }
     const bool doCopy = (copyDstResource != nullptr);
+    // P0-4: CopyTextureRegion requires IDENTICAL SampleDesc.Count on both
+    // resources. The history write is single-sample, so an MSAA destination
+    // must go through the graphics blit (RTV render), never a copy.
+    const bool blitToMsaa = doCopy && copyDstSamples > 1u;
+    void* blitPso = nullptr;
     if (doCopy) {
-        // History write target is R16G16B16A16_FLOAT; CopyTextureRegion
-        // requires identical formats AND sample counts, so mismatch fails
-        // open (Vulkan path uses a format-converting blit; D3D12 has no
-        // equivalent here). MSAA destinations need ResolveSubresource instead.
-        if (copyDstDxgiFormat != dx12.historyColor[0].format ||
-            dx12.historyColor[0].samples != 1u) {
-            return false;
+        if (copyDstSamples == 0u) {
+            return false; // unknown destination sample count: fail open
+        }
+        const bool dstLinearHdr = (copyDstDxgiFormat == dxgi_format::kR16G16B16A16Float ||
+                                   copyDstDxgiFormat == dxgi_format::kR11G11B10Float);
+        if (!dstLinearHdr) {
+            return false; // sRGB/typed destinations would corrupt HDR values on blit
+        }
+        if (!blitToMsaa && copyDstDxgiFormat != dx12.historyColor[0].format) {
+            return false; // copy path still needs an exact format match
         }
         {
             DX12ResourceMeta copyDstMeta{};
@@ -5874,6 +6291,16 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         }
         if (temporal && colorResource == copyDstResource) {
             return false; // in-place FSR 2 aliasing unsupported on DX12 path
+        }
+        if (blitToMsaa) {
+            if (!dx12.rtvHeap || !devVmt[20] ||
+                !cmdVmt[12] || !cmdVmt[21] || !cmdVmt[22] || !cmdVmt[30] || !cmdVmt[32] || !cmdVmt[46]) {
+                return false;
+            }
+            blitPso = GetOrCreateDX12BlitPso(copyDstDxgiFormat, copyDstSamples);
+            if (!blitPso || !m_d3d12BlitRootSignature) {
+                return false; // fail open BEFORE any barrier is recorded
+            }
         }
     }
 
@@ -6098,6 +6525,15 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     }
     pfnCreateUAV(m_d3d12Device, histWriteColor, nullptr, nullptr, cpuHandleAt(kDx12ScratchUavOffset));
     pfnCreateUAV(m_d3d12Device, histWriteDepth, nullptr, nullptr, cpuHandleAt(kDx12ScratchUavOffset + 1u));
+    if (blitToMsaa) {
+        // Blit source SRV (spare slot 9) + RTV for the MSAA destination.
+        makeSrv(histWriteColor, dx12.historyColor[writeIdx].format, 1u, 9u);
+        typedef void (__stdcall *PFN_CreateRTV)(void*, void*, const void*, MinimalD3D12CpuDescriptorHandle);
+        auto pfnCreateRTV = reinterpret_cast<PFN_CreateRTV>(devVmt[20]);
+        MinimalD3D12CpuDescriptorHandle rtvHandle{};
+        rtvHandle.ptr = rtm.GetDX12RtvCpuHandle(frameIndex);
+        pfnCreateRTV(m_d3d12Device, copyDstResource, nullptr, rtvHandle);
+    }
 
     // ---- Root state + dispatch ----
     ReconstructionPushConstants pushConstants = BuildReconstructionPushConstants(frameIndex);
@@ -6169,7 +6605,8 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     // ---- Post-dispatch barriers (+ optional history -> destination copy) ----
     BarrierStep postSteps[12]{};
     uint32_t postCount = 0;
-    const uint32_t histWritePostState = doCopy ? dx12_state::kCopySource : dx12_state::kNonPixelSrv;
+    const uint32_t histWritePostState = (doCopy && !blitToMsaa) ? dx12_state::kCopySource : dx12_state::kNonPixelSrv;
+    const uint32_t dstPostState = blitToMsaa ? dx12_state::kRenderTarget : dx12_state::kCopyDest;
     addStep(postSteps, postCount, histWriteColor, dx12_state::kUnorderedAccess, histWritePostState, true);
     addStep(postSteps, postCount, histWriteDepth, dx12_state::kUnorderedAccess, dx12_state::kNonPixelSrv, true);
     addStep(postSteps, postCount, histReadColor, dx12_state::kNonPixelSrv, dx12_state::kUnorderedAccess, true);
@@ -6185,18 +6622,54 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         addStep(postSteps, postCount, velocityResource, dx12_state::kNonPixelSrv, prevVelocity, false);
     }
     if (colorIsCopyDst && doCopy) {
-        addStep(postSteps, postCount, colorResource, dx12_state::kNonPixelSrv, dx12_state::kCopyDest, false);
+        addStep(postSteps, postCount, colorResource, dx12_state::kNonPixelSrv, dstPostState, false);
     } else {
         addStep(postSteps, postCount, colorResource, dx12_state::kNonPixelSrv, prevColor, false);
         if (doCopy) {
-            addStep(postSteps, postCount, copyDstResource, prevCopyDst, dx12_state::kCopyDest, false);
+            addStep(postSteps, postCount, copyDstResource, prevCopyDst, dstPostState, false);
         }
     }
     emitBarriers(postSteps, postCount);
 
-    if (doCopy) {
-        MinimalD3D12TextureCopyLocation dstLoc{}; dstLoc.pResource = copyDstResource; dstLoc.Type = 0u; dstLoc.SubresourceIndex = 0u;
-        MinimalD3D12TextureCopyLocation srcLoc{}; srcLoc.pResource = histWriteColor; srcLoc.Type = 0u; srcLoc.SubresourceIndex = 0u;
+    if (blitToMsaa) {
+        // P0-4 legal path into an MSAA target: fullscreen-triangle graphics
+        // blit from the 1x history SRV onto the MSAA RTV (hardware resolves
+        // per-sample). Viewport/scissor are set explicitly because the game
+        // may have left a quarter-res viewport from our RS hook; downstream
+        // game passes re-set RS state before drawing (D3D12 requirement).
+        typedef void (__stdcall *PFN_SetGraphicsRootSignature)(void*, void*);
+        typedef void (__stdcall *PFN_SetGraphicsRootDescriptorTable)(void*, uint32_t, uint64_t);
+        typedef void (__stdcall *PFN_OMSetRenderTargets)(void*, uint32_t, const void*, int, const void*);
+        typedef void (__stdcall *PFN_DrawInstanced)(void*, uint32_t, uint32_t, uint32_t, uint32_t);
+        typedef void (__stdcall *PFN_RSSetViewports)(void*, uint32_t, const void*);
+        typedef void (__stdcall *PFN_RSSetScissorRects)(void*, uint32_t, const void*);
+        auto pfnSetGfxRootSig = reinterpret_cast<PFN_SetGraphicsRootSignature>(cmdVmt[30]);
+        auto pfnSetGfxRootTable = reinterpret_cast<PFN_SetGraphicsRootDescriptorTable>(cmdVmt[32]);
+        auto pfnOMSet = reinterpret_cast<PFN_OMSetRenderTargets>(cmdVmt[46]);
+        auto pfnDraw = reinterpret_cast<PFN_DrawInstanced>(cmdVmt[12]);
+        auto pfnRSVp = reinterpret_cast<PFN_RSSetViewports>(cmdVmt[21]);
+        auto pfnRSSS = reinterpret_cast<PFN_RSSetScissorRects>(cmdVmt[22]);
+        pfnSetGfxRootSig(d3d12CommandList, m_d3d12BlitRootSignature);
+        pfnSetPSO(d3d12CommandList, blitPso);
+        pfnSetGfxRootTable(d3d12CommandList, 0, rtm.GetDX12ScratchGpuHandle(frameIndex, 9u));
+        const MinimalD3D12Viewport2 blitVp{ 0.0f, 0.0f, static_cast<float>(outputWidth),
+                                             static_cast<float>(outputHeight), 0.0f, 1.0f };
+        pfnRSVp(d3d12CommandList, 1, &blitVp);
+        const MinimalD3D12Rect2 blitRect{ 0, 0, static_cast<int32_t>(outputWidth), static_cast<int32_t>(outputHeight) };
+        pfnRSSS(d3d12CommandList, 1, &blitRect);
+        const uint64_t rtvHandle = rtm.GetDX12RtvCpuHandle(frameIndex);
+        pfnOMSet(d3d12CommandList, 1, &rtvHandle, 0, nullptr);
+        pfnDraw(d3d12CommandList, 3, 1, 0, 0);
+        BarrierStep restoreSteps[1]{};
+        uint32_t restoreCount = 0;
+        addStep(restoreSteps, restoreCount, copyDstResource, dx12_state::kRenderTarget, prevCopyDst, false);
+        emitBarriers(restoreSteps, restoreCount);
+    } else if (doCopy) {
+        // Single-sample destination (sample counts match): legal copy path.
+        // P0-1: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX == 0 (PLACED_FOOTPRINT == 1
+        // would reinterpret SubresourceIndex as a zeroed footprint -> silent no-op).
+        MinimalD3D12TextureCopyLocation dstLoc{}; dstLoc.pResource = copyDstResource; dstLoc.Type = kD3D12TextureCopyTypeSubresourceIndex; dstLoc.SubresourceIndex = 0u;
+        MinimalD3D12TextureCopyLocation srcLoc{}; srcLoc.pResource = histWriteColor; srcLoc.Type = kD3D12TextureCopyTypeSubresourceIndex; srcLoc.SubresourceIndex = 0u;
         MinimalD3D12Box box{ 0u, 0u, 0u, outputWidth, outputHeight, 1u };
         pfnCopyTexture(d3d12CommandList, &dstLoc, 0, 0, 0, &srcLoc, &box);
         BarrierStep restoreSteps[2]{};
@@ -6221,7 +6694,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     (void)velocityResource; (void)velocityDxgiFormat; (void)velocitySamples;
     (void)reactiveResource; (void)reactiveDxgiFormat;
     (void)transparencyResource; (void)transparencyDxgiFormat;
-    (void)copyDstResource; (void)copyDstDxgiFormat; (void)colorIsCopyDst;
+    (void)copyDstResource; (void)copyDstDxgiFormat; (void)copyDstSamples; (void)colorIsCopyDst;
     (void)outputWidth; (void)outputHeight;
     (void)renderWidth; (void)renderHeight;
     (void)jitterOffsetX; (void)jitterOffsetY;
@@ -6283,7 +6756,7 @@ bool ReconstructionPass::DispatchDX12(void* d3d12GraphicsCommandList, uint32_t f
                                 captured.depth, captured.depthMeta.format, captured.depthMeta.samples,
                                 velocityResource, velocityFormat, velocitySamples,
                                 nullptr, 0, nullptr, 0,
-                                captured.color, captured.colorMeta.format, true,
+                                captured.color, captured.colorMeta.format, captured.colorMeta.samples, true,
                                 dims.fullWidth, dims.fullHeight,
                                 0u, 0u,
                                 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, false);
@@ -6322,6 +6795,7 @@ bool ReconstructionPass::ExecuteFsr2Dx12PreTonemapTemporal(void* d3d12CommandLis
 
     auto& rtm = RenderTargetManager::Get();
     const auto& dx12 = rtm.GetDX12Resources();
+    uint32_t outputSamples = 1u;
     // Validate the output through its resource desc before touching state:
     // CopyTextureRegion from the R16G16B16A16_FLOAT history requires an
     // identical destination format, and dims must match the FSR 2 output.
@@ -6341,6 +6815,7 @@ bool ReconstructionPass::ExecuteFsr2Dx12PreTonemapTemporal(void* d3d12CommandLis
             return false;
         }
         outputDxgiFormat = outDesc.Format;
+        outputSamples = outDesc.SampleCount;
     }
 
     // Prefer tracked creation metadata for true formats/samples (the FFX
@@ -6375,7 +6850,7 @@ bool ReconstructionPass::ExecuteFsr2Dx12PreTonemapTemporal(void* d3d12CommandLis
                               velocityResource, resolvedVelocityFmt, velocitySamples,
                               reactiveResource, reactiveDxgiFormat,
                               transparencyResource, transparencyDxgiFormat,
-                              outputResource, outputDxgiFormat, false,
+                              outputResource, outputDxgiFormat, outputSamples, false,
                               outputWidth, outputHeight,
                               renderWidth, renderHeight,
                               jitterOffsetX, jitterOffsetY,

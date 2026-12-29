@@ -133,14 +133,14 @@ CBR_F16V3 ToClampSpace16(float3 rgb)
 {
     CBR_F16V3 c16 = ClampColorF16(rgb);
     if (g_ColorSpace == 0u) return RGBtoYCoCg16(c16);
-    if (g_ColorSpace == 2u) return ClampColorF16(RGBtoICtCp(rgb));
+    if (g_ColorSpace == 2u && (g_CameraReserved & 64u) != 0u) return ClampColorF16(RGBtoICtCp(rgb)); // Defect #100
     return c16;
 }
 
 float3 FromClampSpace16(CBR_F16V3 c)
 {
     if (g_ColorSpace == 0u) return YCoCgtoRGB16(c);
-    if (g_ColorSpace == 2u) return ICtCptoRGB(float3(c));
+    if (g_ColorSpace == 2u && (g_CameraReserved & 64u) != 0u) return ICtCptoRGB(float3(c)); // Defect #100
     return max(float3(0.0f, 0.0f, 0.0f), float3(c));
 }
 

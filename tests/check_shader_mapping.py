@@ -9,9 +9,12 @@ Verifies that:
    synchronized mapping logic.
 """
 
+import shutil
+import subprocess
 import sys
 import os
 import re
+import tempfile
 from typing import Dict
 
 def _check_coords(x: int, y: int, target_w: int, target_h: int) -> None:
@@ -281,7 +284,7 @@ def test_source_code_consistency():
     assert "mediump vec3 RGBtoYCoCg" not in comp_src and "mediump vec3 YCoCgtoRGB" not in comp_src, "YCoCg transforms must remain FP32 to avoid HDR variance overflow"
     assert "if (!useRcas && !hasGuide)" in guided_src and "if (!useRcas)" in guided_src, "Fast zero-apron Stage-2 path missing in cbr_guided_present.comp"
     assert "(ly - 1) * 18 + lx" in guided_src, "18x18 apron RCAS indexing missing in cbr_guided_present.comp"
-    assert "pc.u_DebugView != 0u && hasCbrHistory" in guided_src, "DebugView passthrough missing in cbr_guided_present.comp"
+    assert "pc.u_DebugView != 0u && pc.u_DebugView != 6u && hasCbrHistory" in guided_src, "DebugView passthrough missing in cbr_guided_present.comp"
     assert "pc.u_DebugView == 5u" in guided_src, "DebugView == 5 Filmic tonemap missing in cbr_guided_present.comp"
     assert "rawRatio" in guided_src and "chromaDelta" in guided_src and "addContrast" in guided_src, (
         "Guided HDR-to-SDR ratio, contrast & chroma transfer missing in cbr_guided_present.comp"
@@ -435,6 +438,61 @@ def test_ring_buffer_and_depth_invariants():
     assert abs(z_near - 0.1) < 1e-6
     print("[PASS] Verified 4-slot ring-buffer parity & Reversed-Z depth linearization invariants.")
 
+def test_cpp_execution():
+    """Defect #17: execute the PRODUCTION C++ MapPixelToSample (compiled from
+    checkerboard_mapping.h) and compare against the Python model, instead of
+    only comparing Python reimplementations against each other."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.abspath(os.path.join(script_dir, ".."))
+    include_dir = os.path.join(repo_root, "include")
+    compiler = os.environ.get("CXX") or shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+    assert compiler, "No C++ compiler available to execute production MapPixelToSample (required by Defect #17 fix)"
+    probe_src = r"""
+#include "cbr/checkerboard_mapping.h"
+#include <iostream>
+int main() {
+    long long x, y, parity, shift, tw;
+    while (std::cin >> x >> y >> parity >> shift >> tw) {
+        const cbr::CheckerboardSample s = cbr::MapPixelToSample(
+            static_cast<int32_t>(x), static_cast<int32_t>(y),
+            static_cast<uint32_t>(parity), static_cast<int32_t>(shift),
+            static_cast<int32_t>(tw));
+        std::cout << (s.active ? 1 : 0) << ' ' << s.quarterX << ' ' << s.quarterY << ' ' << s.sample << '\n';
+    }
+    return 0;
+}
+"""
+    tw = 3840
+    cases = []
+    for shift_dir in [1, -1, 0]:
+        for frame_parity in [0, 1]:
+            x_samples = list(range(0, 32)) + list(range(tw // 2 - 16, tw // 2 + 16)) + list(range(tw - 32, tw))
+            y_samples = list(range(0, 32)) + list(range(2160 // 2 - 16, 2160 // 2 + 16)) + list(range(2160 - 32, 2160))
+            for yy in y_samples:
+                for xx in x_samples:
+                    cases.append((xx, yy, frame_parity, shift_dir, tw))
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "probe.cpp")
+        exe = os.path.join(td, "probe")
+        with open(src, "w") as f:
+            f.write(probe_src)
+        subprocess.run([compiler, "-std=c++20", "-I", include_dir, src, "-o", exe],
+                       check=True, capture_output=True, text=True)
+        inp = "".join(f"{x} {y} {p} {sd} {t}\n" for (x, y, p, sd, t) in cases)
+        proc = subprocess.run([exe], input=inp, check=True, capture_output=True, text=True)
+    out_lines = proc.stdout.strip().splitlines()
+    assert len(out_lines) == len(cases), f"C++ probe produced {len(out_lines)} lines for {len(cases)} cases"
+    for (xx, yy, parity, shift_dir, t), line in zip(cases, out_lines):
+        parts = line.split()
+        assert len(parts) == 4, f"Malformed C++ probe output: {line!r}"
+        exp = cpp_map_pixel_to_sample(xx, yy, parity, shift_dir, target_w=t)
+        assert int(parts[0]) == (1 if exp["active"] else 0), f"C++ active mismatch at ({xx},{yy},p={parity},s={shift_dir})"
+        assert int(parts[1]) == exp["quarterX"], f"C++ quarterX mismatch at ({xx},{yy},p={parity},s={shift_dir})"
+        assert int(parts[2]) == exp["quarterY"], f"C++ quarterY mismatch at ({xx},{yy},p={parity},s={shift_dir})"
+        assert int(parts[3]) == exp["sample"], f"C++ sample mismatch at ({xx},{yy},p={parity},s={shift_dir})"
+    print(f"[PASS] Executed production C++ MapPixelToSample across {len(cases)} cases (Defect #17).")
+
+
 def main():
     test_mapping_equivalence()
     test_strategy_a_viewport_sign()
@@ -442,6 +500,7 @@ def main():
     test_two_frame_coverage()
     test_velocity_coord_mapping()
     test_ring_buffer_and_depth_invariants()
+    test_cpp_execution()
     test_source_code_consistency()
     print("All shader-to-C++ mapping equivalence tests passed successfully.")
     return 0

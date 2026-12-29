@@ -275,8 +275,10 @@ public:
     void* GetDescriptorSetLayout() const { return m_descriptorSetLayout; }
     void* GetDescriptorPool() const { return m_descriptorPool; }
     void* GetDescriptorSet(uint32_t index = 0) const {
-        assert(index < 2u);
-        return m_descriptorSets[index < 2u ? index : 0u][0];
+        // Defect #60: out-of-range in release previously aliased set 0
+        // silently (assert-only guard). Return nullptr instead.
+        if (index >= 2u) return nullptr;
+        return m_descriptorSets[index][0];
     }
     void* GetDX12RootSignature() const { return m_d3d12RootSignature; }
     void* GetDX12PipelineState() const { return m_d3d12PipelineState; }
@@ -327,6 +329,8 @@ private:
     bool CreateDX12Pipeline();
     void DestroyDX12Pipeline();
     bool CreateDX12TemporalPipeline();
+    bool CreateDX12BlitPipeline();
+    void* GetOrCreateDX12BlitPso(uint32_t rtvFormat, uint32_t samples);
     bool CreateDX12Profiler();
     void DestroyDX12Profiler();
     bool IsDX12SlotRetired(uint32_t frameIndex);
@@ -350,7 +354,7 @@ private:
                               void* velocityResource, uint32_t velocityDxgiFormat, uint32_t velocitySamples,
                               void* reactiveResource, uint32_t reactiveDxgiFormat,
                               void* transparencyResource, uint32_t transparencyDxgiFormat,
-                              void* copyDstResource, uint32_t copyDstDxgiFormat, bool colorIsCopyDst,
+                              void* copyDstResource, uint32_t copyDstDxgiFormat, uint32_t copyDstSamples, bool colorIsCopyDst,
                               uint32_t outputWidth, uint32_t outputHeight,
                               uint32_t renderWidth, uint32_t renderHeight,
                               float jitterOffsetX, float jitterOffsetY,
@@ -371,6 +375,7 @@ private:
 
     void* m_device{ nullptr };
     void* m_pipeline{ nullptr };
+    int   m_pipelineColorSpace{ -1 }; // Defect #100: colorSpace baked into the pipeline via specialization
     void* m_pipeline1x{ nullptr };
     bool  m_ownsPipeline1x{ false };
     void* m_temporal1xPipeline{ nullptr };
@@ -495,6 +500,11 @@ private:
     std::atomic<void*>        m_d3d12TemporalPipelineState{ nullptr };
     std::atomic<bool>         m_dx12Fp16Enabled{ false };
     std::atomic<bool>         m_dx12Fsr2Active{ false };
+    // P0-4 blit pipeline (1x history -> MSAA target via graphics PSO).
+    void*                     m_d3d12BlitRootSignature{ nullptr };
+    struct Dx12BlitPsoEntry { uint32_t format{ 0 }; uint32_t samples{ 0 }; void* pso{ nullptr }; };
+    Dx12BlitPsoEntry          m_dx12BlitPsos[8]{}; // P1-01: never evicted/released (in-flight cmdlists may reference them)
+    std::mutex                m_dx12BlitMutex;
     std::atomic<bool>         m_dx12ZeroCopyActive{ false };
     // Phase 1/5: internal fence + DIRECT queue + timestamp query ring.
     // CBV upload resource is now a 3-frame ring (256-byte stride per slot).

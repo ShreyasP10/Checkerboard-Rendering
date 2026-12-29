@@ -5,6 +5,7 @@
 #include "cbr/render_target_manager.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -493,11 +494,20 @@ private:
 
 } // namespace
 
+// Defects #9/#10/#12: strict mode (CBR_STRICT_HEADLESS=1, set in CI) turns
+// every provisioning skip into a hard failure so a broken runner cannot go
+// green with zero GPU execution. Local runs without the env keep skip-as-pass.
+static bool StrictHeadless() {
+    const char* v = std::getenv("CBR_STRICT_HEADLESS");
+    return v && v[0] && v[0] != '0';
+}
+
 int main() {
     cbr::Logger::Get().Disable();
 
     DynamicVulkanLoader vk;
     if (!vk.Open()) {
+        if (StrictHeadless()) { std::cerr << "[FAIL] Vulkan loader required in strict headless mode.\n"; return 1; }
         std::cout << "[SKIP] Vulkan loader library not installed on host; skipping headless Vulkan compute test.\n";
         return 0;
     }
@@ -542,12 +552,14 @@ int main() {
 
     auto pfnGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(vk.GetSym("vkGetInstanceProcAddr"));
     if (!pfnGetInstanceProcAddr) {
+        if (StrictHeadless()) { std::cerr << "[FAIL] vkGetInstanceProcAddr unavailable in strict mode.\n"; return 1; }
         std::cout << "[SKIP] vkGetInstanceProcAddr unavailable; skipping headless Vulkan compute test.\n";
         return 0;
     }
 
     auto pfnCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(pfnGetInstanceProcAddr(nullptr, "vkCreateInstance"));
     if (!pfnCreateInstance) {
+        if (StrictHeadless()) { std::cerr << "[FAIL] vkCreateInstance unavailable in strict mode.\n"; return 1; }
         std::cout << "[SKIP] vkCreateInstance unavailable; skipping headless Vulkan compute test.\n";
         return 0;
     }
@@ -621,6 +633,7 @@ int main() {
 
     void* instance = nullptr;
     if (pfnCreateInstance(&instInfo, nullptr, &instance) != 0 || !instance) {
+        if (StrictHeadless()) { std::cerr << "[FAIL] vkCreateInstance failed in strict mode (no ICD).\n"; return 1; }
         std::cout << "[SKIP] No headless Vulkan ICD available on this machine (vkCreateInstance failed).\n";
         return 0;
     }
@@ -647,6 +660,16 @@ int main() {
             std::cout << "[INFO] VK_EXT_debug_utils validation messenger attached.\n";
         }
     }
+    // Defect #12: a requested-but-unattached validation messenger must not
+    // silently assert "0 validation errors" downstream.
+    if (!enabledLayers.empty() && !debugMessenger) {
+        if (StrictHeadless()) {
+            std::cerr << "[FAIL] Validation layer enabled but debug messenger could not be attached in strict mode.\n";
+            if (pfnDestroyDbgMsg && debugMessenger) pfnDestroyDbgMsg(instance, debugMessenger, nullptr);
+            return 1;
+        }
+        std::cout << "[WARN] Validation layer enabled but no debug messenger attached; error count may under-report.\n";
+    }
 
     auto pfnDestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(instSym("vkDestroyInstance"));
     auto pfnEnumPhys = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(instSym("vkEnumeratePhysicalDevices"));
@@ -657,6 +680,7 @@ int main() {
 
     uint32_t physCount = 0;
     if (!pfnEnumPhys || pfnEnumPhys(instance, &physCount, nullptr) != 0 || physCount == 0) {
+        if (StrictHeadless()) { std::cerr << "[FAIL] No Vulkan physical devices in strict mode.\n"; if (pfnDestroyInstance) pfnDestroyInstance(instance, nullptr); return 1; }
         std::cout << "[SKIP] No Vulkan physical devices / ICD available on host.\n";
         if (pfnDestroyInstance) pfnDestroyInstance(instance, nullptr);
         return 0;
@@ -684,6 +708,7 @@ int main() {
         if (foundQueue) break;
     }
     if (!foundQueue || !physDev) {
+        if (StrictHeadless()) { std::cerr << "[FAIL] No graphics+compute queue family in strict mode.\n"; if (pfnDestroyInstance) pfnDestroyInstance(instance, nullptr); return 1; }
         std::cout << "[SKIP] No Vulkan queue family supporting both graphics and compute.\n";
         if (pfnDestroyInstance) pfnDestroyInstance(instance, nullptr);
         return 0;
@@ -707,6 +732,13 @@ int main() {
     devInfo.sType = kVkStructureTypeDeviceCreateInfo;
     devInfo.queueCreateInfoCount = 1;
     devInfo.pQueueCreateInfos = &queueInfo;
+
+    // Defect #11: pfnCreateDevice itself must exist before use.
+    if (!pfnCreateDevice) {
+        std::cerr << "[FAIL] vkCreateDevice unresolved.\n";
+        if (pfnDestroyInstance) pfnDestroyInstance(instance, nullptr);
+        return 1;
+    }
 
     void* device = nullptr;
     if (pfnCreateDevice(physDev, &devInfo, nullptr, &device) != 0 || !device) {
@@ -744,6 +776,18 @@ int main() {
     auto pfnBindBufMem = reinterpret_cast<PFN_vkBindBufferMemory>(vk.GetSym("vkBindBufferMemory"));
     auto pfnMapMem = reinterpret_cast<PFN_vkMapMemory>(vk.GetSym("vkMapMemory"));
     auto pfnUnmapMem = reinterpret_cast<PFN_vkUnmapMemory>(vk.GetSym("vkUnmapMemory"));
+
+    // Defect #11: aggregate null check for device PFNs used unconditionally
+    // below; a missing symbol is a clean failure, not a segfault.
+    if (!pfnGetDeviceQueue || !pfnDestroyDevice || !pfnDeviceWaitIdle || !pfnQueueSubmit || !pfnQueueWaitIdle ||
+        !pfnCreateCommandPool || !pfnDestroyCommandPool || !pfnAllocCmdBufs || !pfnBeginCmdBuf || !pfnEndCmdBuf ||
+        !pfnCreateBuffer || !pfnDestroyBuffer || !pfnGetBufMemReqs || !pfnAllocMem || !pfnFreeMem ||
+        !pfnBindBufMem || !pfnMapMem || !pfnUnmapMem || !pfnCmdCopyImageToBuffer) {
+        std::cerr << "[FAIL] One or more required Vulkan device PFNs unresolved.\n";
+        pfnDestroyDevice(device, nullptr);
+        pfnDestroyInstance(instance, nullptr);
+        return 1;
+    }
 
     void* queue = nullptr;
     pfnGetDeviceQueue(device, chosenQueueFamily, 0, &queue);
@@ -807,12 +851,41 @@ int main() {
         }
     }
     if (spvDir.empty()) {
+        // Defects #9/#10: in strict (CI) mode a missing core shader is a
+        // provisioning failure, never a pass.
+        if (StrictHeadless()) {
+            std::cerr << "[FAIL] Compiled cbr_reconstruct.spv not present on disk (strict headless).\n";
+            rtm.DestroyVulkanResources();
+            pfnDestroyDevice(device, nullptr);
+            pfnDestroyInstance(instance, nullptr);
+            return 1;
+        }
         std::cout << "[SKIP] Compiled cbr_reconstruct.spv not present on disk; skipping GPU dispatch verification.\n";
         rtm.DestroyVulkanResources();
         pfnDestroyDevice(device, nullptr);
         pfnDestroyInstance(instance, nullptr);
         return 0;
     }
+    // Defect #10 (strict mode): required shader variants must exist up front;
+    // silently skipping their subtests would overstate coverage in CI.
+    if (StrictHeadless()) {
+        const char* requiredVariants[] = {
+            "cbr_guided_present.spv",
+            "cbr_temporal_1x.spv",
+            "cbr_reconstruct_1x.spv",
+        };
+        for (const char* reqName : requiredVariants) {
+            std::error_code ecReq;
+            if (!std::filesystem::exists(spvDir / reqName, ecReq)) {
+                std::cerr << "[FAIL] Required shader variant missing in strict mode: " << (spvDir / reqName).string() << "\n";
+                rtm.DestroyVulkanResources();
+                pfnDestroyDevice(device, nullptr);
+                pfnDestroyInstance(instance, nullptr);
+                return 1;
+            }
+        }
+    }
+
     pass.SetShaderDirectory(spvDir);
 
     if (!pass.InitializeVulkan(device, physDev) || !pass.GetPipeline()) {
@@ -1158,6 +1231,7 @@ int main() {
             void* mapped2xS2 = nullptr;
             if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mapped2xS2) == 0 && mapped2xS2) {
                 size_t valid2xS2 = 0;
+                double sumMaxS2 = 0.0; // Defect #13: mean-brightness sanity beyond per-pixel validity
                 for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
                     float px[4];
                     LoadPresentPixel(mapped2xS2, i, px);
@@ -1168,9 +1242,15 @@ int main() {
                     if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
                         (r > 0.05f || g > 0.05f || b > 0.05f) && std::fabs(a - 1.0f) < 1e-2f) {
                         ++valid2xS2;
+                        sumMaxS2 += std::max(r, std::max(g, b));
                     }
                 }
                 pfnUnmapMem(device, stagingMem);
+                const double meanMaxS2 = sumMaxS2 / static_cast<double>(kTargetW * kTargetH);
+                if (meanMaxS2 < 0.05 || meanMaxS2 > 0.98) {
+                    std::cerr << "[FAIL] Stage-2 mean brightness out of range: " << meanMaxS2 << "\n";
+                    failed = true;
+                }
                 std::cout << "[INFO] 2x MSAA Stage 1 + Stage 2 subtest (sharp=" << sharpVal
                           << ", cbr_guided_present.spv): "
                           << valid2xS2 << "/" << (kTargetW * kTargetH) << " valid non-zero pixels.\n";
@@ -1232,6 +1312,7 @@ int main() {
             void* mappedGuide = nullptr;
             if (pfnMapMem(device, stagingMem, 0, kStagingSize, 0, &mappedGuide) == 0 && mappedGuide) {
                 size_t validGuide = 0;
+                double sumMaxGuide = 0.0; // Defect #13
                 for (uint32_t i = 0; i < kTargetW * kTargetH; ++i) {
                     float px[4];
                     LoadPresentPixel(mappedGuide, i, px);
@@ -1242,9 +1323,15 @@ int main() {
                     if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
                         (r > 0.05f || g > 0.05f || b > 0.05f) && std::fabs(a - 1.0f) < 1e-2f) {
                         ++validGuide;
+                        sumMaxGuide += std::max(r, std::max(g, b));
                     }
                 }
                 pfnUnmapMem(device, stagingMem);
+                const double meanMaxGuide = sumMaxGuide / static_cast<double>(kTargetW * kTargetH);
+                if (meanMaxGuide < 0.05 || meanMaxGuide > 0.98) {
+                    std::cerr << "[FAIL] Guided Stage-2 mean brightness out of range: " << meanMaxGuide << "\n";
+                    failed = true;
+                }
                 std::cout << "[INFO] 2x MSAA Stage 2 Guided composite subtest (hasGuide=1, sharp=" << sharpVal
                           << ", frame=" << s2GuideFrameIdx << "): "
                           << validGuide << "/" << (kTargetW * kTargetH) << " valid pixels.\n";
@@ -2317,12 +2404,18 @@ int main() {
         pfnDeviceWaitIdle(device);
         pass.Shutdown();
         rtm.DestroyVulkanResources();
-        if (fCol) pfnDestroyImage(device, fCol, nullptr); if (fColM) pfnFreeMem(device, fColM, nullptr);
-        if (fDep) pfnDestroyImage(device, fDep, nullptr); if (fDepM) pfnFreeMem(device, fDepM, nullptr);
-        if (fVel) pfnDestroyImage(device, fVel, nullptr); if (fVelM) pfnFreeMem(device, fVelM, nullptr);
-        if (fReact) pfnDestroyImage(device, fReact, nullptr); if (fReactM) pfnFreeMem(device, fReactM, nullptr);
-        if (fTrans) pfnDestroyImage(device, fTrans, nullptr); if (fTransM) pfnFreeMem(device, fTransM, nullptr);
-        if (fOut) pfnDestroyImage(device, fOut, nullptr); if (fOutM) pfnFreeMem(device, fOutM, nullptr);
+        if (fCol) pfnDestroyImage(device, fCol, nullptr);
+        if (fColM) pfnFreeMem(device, fColM, nullptr);
+        if (fDep) pfnDestroyImage(device, fDep, nullptr);
+        if (fDepM) pfnFreeMem(device, fDepM, nullptr);
+        if (fVel) pfnDestroyImage(device, fVel, nullptr);
+        if (fVelM) pfnFreeMem(device, fVelM, nullptr);
+        if (fReact) pfnDestroyImage(device, fReact, nullptr);
+        if (fReactM) pfnFreeMem(device, fReactM, nullptr);
+        if (fTrans) pfnDestroyImage(device, fTrans, nullptr);
+        if (fTransM) pfnFreeMem(device, fTransM, nullptr);
+        if (fOut) pfnDestroyImage(device, fOut, nullptr);
+        if (fOutM) pfnFreeMem(device, fOutM, nullptr);
     }
 
     // Right-side HUD Overlay subtest (cbr_hud_overlay.spv; leaves left half untouched)

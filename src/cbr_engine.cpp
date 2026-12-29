@@ -148,10 +148,20 @@ CBREngine& CBREngine::Get() {
 }
 
 bool CBREngine::Initialize() {
-    std::call_once(m_initOnce, [this]() {
+    // Defect #22: mutex+flag instead of call_once so Shutdown() can reset
+    // and a later Initialize() genuinely re-runs setup.
+    std::lock_guard<std::mutex> initLock(m_initMutex);
+    if (m_initDone) {
+        return m_initialized.load();
+    }
+    {
+        [&]() {
         // 1. Load configuration first. Messages logged while loading are buffered by the
         //    Logger and flushed (or discarded) once the log destination is known.
         const std::filesystem::path baseDir = m_moduleDirectory; // empty => current directory
+        if (baseDir.empty()) {
+            CBR_LOG_WARN("CBREngine: module directory unknown; resolving cbr.ini/cbr.log against the process CWD (Defect #30).");
+        }
         ConfigManager::Get().Load(baseDir / "cbr.ini");
         const auto config = ConfigManager::Get().GetConfig();
 
@@ -171,6 +181,9 @@ bool CBREngine::Initialize() {
         m_startupAntiCheatChecked.store(true, std::memory_order_release);
         if (blocked) {
             CBR_LOG_ERROR("CRITICAL: CBREngine initialization refused due to detected anti-cheat / online security modules.");
+            // Defect #23: leave no threads/state behind on the refused path.
+            m_enabled.store(false, std::memory_order_release);
+            Logger::Get().Shutdown();
             m_initialized.store(false);
             return;
         }
@@ -209,15 +222,22 @@ bool CBREngine::Initialize() {
         if (!baseDir.empty()) {
             ReconstructionPass::Get().SetShaderDirectory(baseDir / "shaders");
         }
-        HookManager::Get().Initialize();
+        // Defect #24: surface subsystem init failures instead of discarding them.
+        if (!HookManager::Get().Initialize()) {
+            CBR_LOG_ERROR("CBREngine: HookManager::Initialize failed; hook installation will retry/fail visibly.");
+        }
         if (api == GraphicsApi::Vulkan) {
-            ReconstructionPass::Get().InitializeVulkan(nullptr, nullptr);
+            if (!ReconstructionPass::Get().InitializeVulkan(nullptr, nullptr)) {
+                CBR_LOG_WARN("CBREngine: ReconstructionPass::InitializeVulkan deferred (device not yet available).");
+            }
         } else {
             // DX12 backend: hooks arm fail-open and the FSR 2 temporal /
             // 2x MSAA capture paths activate at runtime once resources are
             // identified. Until then the game renders natively.
             CBR_LOG_INFO("PreferredApi=D3D12 selected; DX12 backend hooks will arm fail-open (FSR 2 temporal + 2x MSAA capture pending resource identification).");
-            ReconstructionPass::Get().InitializeDX12(nullptr);
+            if (!ReconstructionPass::Get().InitializeDX12(nullptr)) {
+                CBR_LOG_WARN("CBREngine: ReconstructionPass::InitializeDX12 deferred (device not yet available).");
+            }
         }
 
         if (config.msaaSamples == 1u && !config.interceptFsr2) {
@@ -228,18 +248,21 @@ bool CBREngine::Initialize() {
 #endif
 
         m_initialized.store(true);
+        m_initDone = true;
         CBR_LOG_INFO("CBREngine initialized successfully. Waiting for graphics hooks.");
-    });
+    }();
+    }
 
     return m_initialized.load();
 }
 
 bool CBREngine::TryInstallHooks() {
     if (!m_initialized.load()) return false;
+    if (m_shuttingDown.load(std::memory_order_acquire)) return false; // P0-6: no installs during teardown
 
     const uint32_t attempt = m_pollAttempt.fetch_add(1, std::memory_order_relaxed) + 1u;
     if (m_antiCheatBlocked.load(std::memory_order_acquire)) {
-        m_enabled.store(false);
+        MarkAntiCheatBlocked(); // P0-7: keep the one-way latch enforced
         return false;
     }
 
@@ -248,8 +271,7 @@ bool CBREngine::TryInstallHooks() {
     if (!m_startupAntiCheatChecked.exchange(true, std::memory_order_acq_rel) || (attempt % 40u) == 0u) {
         if (CheckAntiCheatModules()) {
             CBR_LOG_ERROR("CRITICAL: Refusing to install graphics hooks due to detected anti-cheat / online security modules.");
-            m_antiCheatBlocked.store(true, std::memory_order_release);
-            m_enabled.store(false);
+            MarkAntiCheatBlocked(); // P0-7: latch + disable together
             return false;
         }
     }
@@ -297,15 +319,27 @@ bool CBREngine::TryInstallHooks() {
 
 void CBREngine::Shutdown(bool isProcessExit) {
     if (!m_initialized.exchange(false, std::memory_order_acq_rel)) return;
+    m_shuttingDown.store(true, std::memory_order_release);
 
     if (!isProcessExit) {
-        CBR_LOG_INFO("Shutting down CBREngine cleanly...");
+        // P0-6: drain render callbacks before destroying passes/GPU state.
+        // The unique lock waits for every shared-lock holder
+        // (OnPrePresent/OnPostPresent/OnScenePassEnd) to exit.
+        std::unique_lock<std::shared_mutex> drainLock(m_renderMutex);
+        CBR_LOG_INFO("Shutting down CBREngine cleanly (render callbacks drained)...");
         CrashHandler::Get().Uninstall();
         HookManager::Get().Shutdown();
+        if (m_activeApi.load(std::memory_order_acquire) == GraphicsApi::D3D12) {
+            ReconstructionPass::Get().WaitForDX12Idle(2000u);
+        }
         ReconstructionPass::Get().Shutdown();
         UIOverlay::Get().Shutdown();
         RenderTargetManager::Get().Shutdown();
         Logger::Get().Shutdown();
+        {
+            std::lock_guard<std::mutex> initLock(m_initMutex);
+            m_initDone = false; // Defect #22: allow a later Initialize() to re-run
+        }
     }
 }
 
@@ -349,6 +383,8 @@ void CBREngine::OnPostRender() {
 }
 
 bool CBREngine::OnScenePassEnd(void* cmdBufferOrContext) {
+    std::shared_lock<std::shared_mutex> renderLock(m_renderMutex); // P0-6 drain coordination
+    if (m_shuttingDown.load(std::memory_order_acquire)) return false;
     if (!m_enabled.load()) return false;
 
     // At most one reconstruction attempt per frame (TryClaimFrameDispatch prevents duplicate dispatches).
@@ -390,6 +426,9 @@ bool CBREngine::OnScenePassEnd(void* cmdBufferOrContext) {
 }
 
 void CBREngine::OnPrePresent(void* queueOrSwapchain, const void* /*presentInfo*/) {
+    std::shared_lock<std::shared_mutex> renderLock(m_renderMutex); // P0-6 drain coordination
+    if (m_shuttingDown.load(std::memory_order_acquire)) return;
+    if (!queueOrSwapchain) return; // Defect #26 (null-target guard, mirrors OnPostPresent)
     // Only the main output may handle presentation callbacks
     void* mainTarget = m_mainPresentTarget.load();
     if (mainTarget != nullptr && queueOrSwapchain != mainTarget) return;
@@ -405,6 +444,9 @@ void CBREngine::OnPrePresent(void* queueOrSwapchain, const void* /*presentInfo*/
 }
 
 void CBREngine::OnPostPresent(void* presentTarget) {
+    std::shared_lock<std::shared_mutex> renderLock(m_renderMutex); // P0-6 drain coordination
+    if (m_shuttingDown.load(std::memory_order_acquire)) return;
+    if (!presentTarget) return; // Defect #26: a null target must never become "main" via CAS(nullptr)
     // Intentional: frame parity advances even while disabled so that re-enabling
     // resumes on a fresh frame (OnScenePassEnd is gated on m_enabled and will
     // dispatch exactly once for the new frame). Do not gate this on m_enabled.
@@ -426,7 +468,7 @@ void CBREngine::OnPostPresent(void* presentTarget) {
         if ((currentFrame % 300u) == 0u && m_enabled.load()) {
             if (CheckAntiCheatModules()) {
                 CBR_LOG_ERROR("CRITICAL: Late-loaded anti-cheat / online security module detected during gameplay! Self-disabling CBR immediately to protect account standing.");
-                m_enabled.store(false);
+                MarkAntiCheatBlocked(); // P0-7: one-way latch (SetEnabled(true) can no longer bypass)
                 RenderTargetManager::Get().ResetHistory();
                 return;
             }
@@ -437,6 +479,12 @@ void CBREngine::OnPostPresent(void* presentTarget) {
 }
 
 void CBREngine::OnSwapchainRecreated(uint32_t width, uint32_t height) {
+    // Defect #27: recreation is rare, so take the render mutex EXCLUSIVELY.
+    // In-flight OnScenePassEnd dispatches (shared holders) drain first, so
+    // RTM/Jitter re-initialization can never resize buffers under a live
+    // dispatch. If shutdown already ran, do not resurrect subsystems.
+    std::unique_lock<std::shared_mutex> renderLock(m_renderMutex);
+    if (m_shuttingDown.load(std::memory_order_acquire)) return;
     CrashHandler::RefreshModuleCache(); // H-09: snapshot here (rare), not on the present path
     m_mainPresentTarget.store(nullptr);
     m_activeCandidateCmdBuffer.store(nullptr);

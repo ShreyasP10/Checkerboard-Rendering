@@ -12,6 +12,10 @@ class PatternScanner {
 public:
     // Core scan method across any raw memory buffer.
     // 'signature' is raw bytes, 'mask' contains 'x' for exact match and '?' for wildcard.
+    // The length-explicit overload is the safe entry point (Defect #44):
+    // signatureLength < mask length returns nullptr instead of reading past
+    // the signature buffer (which may contain embedded 0x00 bytes).
+    static const uint8_t* FindPattern(const uint8_t* base, size_t size, const char* signature, const char* mask, size_t signatureLength);
     static const uint8_t* FindPattern(const uint8_t* base, size_t size, const char* signature, const char* mask);
 
     // Parses IDA-style pattern string (e.g. "48 8B 05 ? ? ? ? 48 8B 48 08")
