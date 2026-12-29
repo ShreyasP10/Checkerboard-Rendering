@@ -290,7 +290,9 @@ void main() {
     // DebugView passthrough (uniform across all threads — safe before barrier()):
     //   1..5: Stage 1 debug views (mask, disocclusion, motion, quarter raw, spatial baseline)
     //   6:    Raw Stage 1 full-res HDR via simple Filmic tonemap (no Stage 2 guide composite)
-    if (pc.u_DebugView != 0u && hasCbrHistory) {
+    // View 6 is raw quarter HDR: exclude it from the history passthrough so
+    // it falls through to the raw-quarter branch below (history exclusion).
+    if (pc.u_DebugView != 0u && pc.u_DebugView != 6u && hasCbrHistory) {
         if (!oob) {
             vec3 dbg = max(texelFetch(u_HistoryColor, pixelCoord, 0).rgb, vec3(0.0));
             if (any(isnan(dbg)) || any(isinf(dbg))) {

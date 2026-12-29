@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -14,7 +15,34 @@
 #include <type_traits>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace cbr {
+
+// No-throw path formatting for log calls: std::filesystem::path::string()
+// can throw (or mangle) on non-ASCII paths on Windows; format as UTF-8.
+inline std::string PathToLogString(const std::filesystem::path& p) {
+#if defined(_WIN32)
+    const std::wstring wide = p.wstring();
+    if (wide.empty()) return {};
+    const int len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, out.data(), len, nullptr, nullptr);
+    return out;
+#else
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+#endif
+}
 
 enum class LogLevel {
     Debug,
@@ -67,27 +95,35 @@ private:
     Logger(const Logger&) = delete;
     Logger& operator=(const Logger&) = delete;
 
-    void WorkerThread();
+    // P0-6: all worker-touched state lives in a heap State captured BY VALUE
+    // (shared_ptr) by the worker thread. Teardown signals stop + detaches;
+    // the mutex/CVs/queue/file stay alive until the worker actually exits,
+    // even if the Logger object itself is destroyed first.
+    struct State {
+        std::ofstream            logFile;
+        std::mutex               mutex;
+        std::condition_variable  cv;
+        std::condition_variable  flushCv;
+        std::atomic<bool>        running{ false };
+        std::atomic<bool>        flushRequested{ false };
+        uint64_t                 flushSeq{ 0 };
+        uint64_t                 flushCompletedSeq{ 0 };
+        bool                     initialized{ false };
+        bool                     disabled{ false };
+        std::vector<std::string> pending;
+        std::vector<std::string> queue;
+        size_t                   droppedPending{ 0 };
+        size_t                   droppedQueue{ 0 };
+    };
+
+    static void WorkerLoop(std::shared_ptr<State> state);
 
     static constexpr size_t kMaxPendingMessages = 256;
     static constexpr size_t kMaxQueueMessages = 2048;
 
-    std::ofstream            m_logFile;
-    std::mutex               m_mutex;
-    std::condition_variable  m_cv;
-    std::condition_variable  m_flushCv;
+    std::shared_ptr<State>   m_state{ std::make_shared<State>() };
     std::thread              m_workerThread;
-    std::atomic<bool>        m_running{ false };
-    std::atomic<bool>        m_flushRequested{ false };
-    uint64_t                 m_flushSeq{ 0 };
-    uint64_t                 m_flushCompletedSeq{ 0 };
-    bool                     m_initialized{ false };
-    bool                     m_disabled{ false };
     std::atomic<LogLevel>    m_minLevel{ LogLevel::Info }; // M-10: lock-free level check on hot path
-    std::vector<std::string> m_pending; // messages logged before Initialize()/Disable()
-    std::vector<std::string> m_queue;   // asynchronous background worker queue
-    size_t                   m_droppedPending{ 0 }; // buffered messages dropped beyond cap
-    size_t                   m_droppedQueue{ 0 };   // queue messages dropped under extreme load
 };
 
 } // namespace cbr

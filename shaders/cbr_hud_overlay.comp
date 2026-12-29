@@ -30,7 +30,7 @@ layout(std140, set = 0, binding = 1) uniform HudUniforms {
 // Word 0 holds rows 0..3 (bytes 0..3); Word 1 holds rows 4..6 (bytes 0..2).
 const uvec2 kFont5x7[64] = uvec2[](
     uvec2(0x00000000u, 0x00000000u), // 32 ' '
-    uvec2(0x00040404u, 0x00040004u), // 33 '!'
+    uvec2(0x04040404u, 0x00040004u), // 33 '!' (row 3 bar pixel was missing)
     uvec2(0x00000A0Au, 0x00000000u), // 34 '"'
     uvec2(0x0A1F0A0Au, 0x000A1F0Au), // 35 '#'
     uvec2(0x0E140F04u, 0x00041E05u), // 36 '$'

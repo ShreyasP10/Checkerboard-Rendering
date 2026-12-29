@@ -8,21 +8,25 @@
 namespace cbr {
 
 Logger& Logger::Get() {
-    static Logger instance;
-    return instance;
+    // Intentionally leaked (Defect #34): the worker may still be draining at
+    // static-teardown time; a leaked instance's members are never destroyed
+    // under the detached worker. Orderly teardown goes through Shutdown().
+    static Logger* instance = new Logger();
+    return *instance;
 }
 
 Logger::~Logger() {
+    State& state = *m_state; // P0-6: worker holds its own shared_ptr copy; safe to signal+detach
 #if defined(_WIN32)
     // During DLL_PROCESS_DETACH / static teardown, joining m_workerThread under the OS loader lock
     // can deadlock if background threads have already been terminated on process exit.
     if (m_workerThread.joinable()) {
-        m_running.store(false);
-        m_cv.notify_all();
-        m_flushCv.notify_all();
+        state.running.store(false);
+        state.cv.notify_all();
+        state.flushCv.notify_all();
         m_workerThread.detach();
-        // Do NOT touch m_logFile/m_initialized here: the detached worker may still
-        // be writing via m_queue/m_logFile. The OS closes handles at process exit;
+        // Do NOT touch state.logFile/state.initialized here: the detached worker may still
+        // be writing via state.queue/state.logFile. The OS closes handles at process exit;
         // orderly teardown must go through Logger::Shutdown() (which joins).
     } else {
         Shutdown();
@@ -33,56 +37,82 @@ Logger::~Logger() {
 }
 
 void Logger::Initialize(const std::filesystem::path& logFilePath) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_initialized) {
+    State& state = *m_state;
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.initialized) {
+        // Re-enable after Disable(): previously this early-returned with
+        // disabled=true forever, making Disable() a one-way kill switch.
+        state.disabled = false;
         return;
     }
 
-    m_disabled = false;
-    m_logFile.open(logFilePath, std::ios::out | std::ios::trunc);
-    m_initialized = m_logFile.is_open();
-
-    if (m_initialized) {
-        m_logFile << "=================================================================\n";
-        m_logFile << " Checkerboard Rendering (CBR) Log Initialized           \n";
-        m_logFile << " Maintainer: Shreyas Pawar                                       \n";
-        m_logFile << " Target: NVIDIA GeForce GTX 1070 Ti & Vulkan / DX12              \n";
-        m_logFile << "=================================================================\n";
-        for (const auto& line : m_pending) {
-            m_logFile << line;
+    state.disabled = false;
+    {
+        // Security: never truncate through a symlinked log path (the file
+        // would silently overwrite the link target).
+        std::error_code ec;
+        if (std::filesystem::is_symlink(logFilePath, ec)) {
+            std::fprintf(stderr, "CBR Logger: refusing to truncate symlinked log path '%s'.\n",
+                         PathToLogString(logFilePath).c_str());
+            return; // stay uninitialized; messages buffer (capped) instead
         }
-        if (m_droppedPending > 0) {
-            m_logFile << "[WARN] " << m_droppedPending << " early log message(s) dropped (buffer cap "
+    }
+    state.logFile.open(logFilePath, std::ios::out | std::ios::trunc);
+    state.initialized = state.logFile.is_open();
+
+    if (state.initialized) {
+        state.logFile << "=================================================================\n";
+        state.logFile << " Checkerboard Rendering (CBR) Log Initialized           \n";
+        state.logFile << " Maintainer: Shreyas Pawar                                       \n";
+        state.logFile << " Target: NVIDIA GeForce GTX 1070 Ti & Vulkan / DX12              \n";
+        state.logFile << "=================================================================\n";
+        for (const auto& line : state.pending) {
+            state.logFile << line;
+        }
+        if (state.droppedPending > 0) {
+            state.logFile << "[WARN] " << state.droppedPending << " early log message(s) dropped (buffer cap "
                       << kMaxPendingMessages << ").\n";
         }
-        m_logFile.flush();
+        state.logFile.flush();
 
-        // Start asynchronous background writer thread
-        m_running.store(true);
-        m_workerThread = std::thread(&Logger::WorkerThread, this);
+        // Start asynchronous background writer thread (Defect #32: a throw
+        // here must not escape Initialize() with state.running=true and no worker;
+        // Log() falls back to direct writes when initialized && !running).
+        state.running.store(true);
+        try {
+            m_workerThread = std::thread([statePtr = m_state]() { WorkerLoop(statePtr); });
+        } catch (...) {
+            state.running.store(false);
+        }
     }
-    m_pending.clear();
-    m_droppedPending = 0;
+    state.pending.clear();
+    state.droppedPending = 0;
 }
 
 void Logger::Disable() {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_disabled = true;
-    m_pending.clear();
-    m_queue.clear();
-    m_droppedPending = 0;
-    m_droppedQueue = 0;
+    State& state = *m_state;
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.droppedQueue > 0 && state.initialized && state.logFile.is_open()) {
+        state.logFile << "[WARN] " << state.droppedQueue << " log message(s) dropped (queue cap).\n";
+        state.logFile.flush();
+    }
+    state.disabled = true;
+    state.pending.clear();
+    state.queue.clear();
+    state.droppedPending = 0;
+    state.droppedQueue = 0;
 }
 
 void Logger::Shutdown() {
+    State& state = *m_state;
     std::thread worker;
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_initialized && !m_running.load() && !m_workerThread.joinable()) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (!state.initialized && !state.running.load() && !m_workerThread.joinable()) {
             return;
         }
-        m_running.store(false);
-        m_cv.notify_all();
+        state.running.store(false);
+        state.cv.notify_all();
         if (m_workerThread.joinable()) {
             worker = std::move(m_workerThread);
         }
@@ -92,18 +122,21 @@ void Logger::Shutdown() {
         worker.join();
     }
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_initialized && m_logFile.is_open()) {
-        m_logFile << "[INFO] Logger shutting down.\n";
-        m_logFile.flush();
-        m_logFile.close();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.initialized && state.logFile.is_open()) {
+        if (state.droppedQueue > 0) {
+            state.logFile << "[WARN] " << state.droppedQueue << " log message(s) dropped (queue cap).\n";
+        }
+        state.logFile << "[INFO] Logger shutting down.\n";
+        state.logFile.flush();
+        state.logFile.close();
     }
-    m_initialized = false;
-    m_disabled = true;
-    m_pending.clear();
-    m_queue.clear();
-    m_droppedPending = 0;
-    m_droppedQueue = 0;
+    state.initialized = false;
+    state.disabled = true;
+    state.pending.clear();
+    state.queue.clear();
+    state.droppedPending = 0;
+    state.droppedQueue = 0;
 }
 
 void Logger::SetMinLevel(LogLevel level) {
@@ -111,23 +144,25 @@ void Logger::SetMinLevel(LogLevel level) {
 }
 
 void Logger::Flush() {
-    if (m_running.load()) {
-        std::unique_lock<std::mutex> lock(m_mutex);
-        const uint64_t targetSeq = ++m_flushSeq;
-        m_flushRequested.store(true);
-        m_cv.notify_one();
-        m_flushCv.wait_for(lock, std::chrono::milliseconds(100), [this, targetSeq]() {
-            return m_flushCompletedSeq >= targetSeq || !m_running.load();
+    State& state = *m_state;
+    if (state.running.load()) {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        const uint64_t targetSeq = ++state.flushSeq;
+        state.flushRequested.store(true);
+        state.cv.notify_one();
+        state.flushCv.wait_for(lock, std::chrono::milliseconds(100), [&state, targetSeq]() {
+            return state.flushCompletedSeq >= targetSeq || !state.running.load();
         });
     } else {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_initialized && m_logFile.is_open()) {
-            m_logFile.flush();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (state.initialized && state.logFile.is_open()) {
+            state.logFile.flush();
         }
     }
 }
 
-void Logger::WorkerThread() {
+void Logger::WorkerLoop(std::shared_ptr<State> statePtr) {
+    State& state = *statePtr;
     auto lastFlushTime = std::chrono::steady_clock::now();
     while (true) {
         std::vector<std::string> batch;
@@ -135,49 +170,54 @@ void Logger::WorkerThread() {
         uint64_t targetFlushSeq = 0;
 
         {
-            std::unique_lock<std::mutex> lock(m_mutex);
-            m_cv.wait_for(lock, std::chrono::seconds(1), [this]() {
-                return !m_running.load() || !m_queue.empty() || m_flushRequested.load();
+            std::unique_lock<std::mutex> lock(state.mutex);
+            state.cv.wait_for(lock, std::chrono::seconds(1), [&state]() {
+                return !state.running.load() || !state.queue.empty() || state.flushRequested.load();
             });
 
-            if (!m_running.load() && m_queue.empty()) {
-                if (m_flushRequested.exchange(false)) {
-                    m_flushCompletedSeq = m_flushSeq;
-                    m_flushCv.notify_all();
+            if (!state.running.load() && state.queue.empty()) {
+                if (state.flushRequested.exchange(false)) {
+                    state.flushCompletedSeq = state.flushSeq;
+                    state.flushCv.notify_all();
                 }
                 break;
             }
 
-            batch.swap(m_queue);
-            doFlush = m_flushRequested.exchange(false);
-            targetFlushSeq = m_flushSeq;
+            batch.swap(state.queue);
+            if (state.droppedQueue > 0) {
+                batch.push_back("[WARN] " + std::to_string(state.droppedQueue) + " log message(s) dropped (queue cap).\n");
+                state.droppedQueue = 0;
+            }
+            doFlush = state.flushRequested.exchange(false);
+            targetFlushSeq = state.flushSeq;
         }
 
         const auto now = std::chrono::steady_clock::now();
         const bool periodicFlush = (now - lastFlushTime >= std::chrono::seconds(1));
 
         // Perform disk I/O on background thread outside mutex lock
-        if (m_logFile.is_open()) {
+        if (state.logFile.is_open()) {
             for (const auto& msg : batch) {
-                m_logFile << msg;
+                state.logFile << msg;
             }
-            if (doFlush || periodicFlush || !m_running.load()) {
-                m_logFile.flush();
+            if (doFlush || periodicFlush || !state.running.load()) {
+                state.logFile.flush();
                 lastFlushTime = now;
             }
         }
 
         if (doFlush) {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (targetFlushSeq > m_flushCompletedSeq) {
-                m_flushCompletedSeq = targetFlushSeq;
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (targetFlushSeq > state.flushCompletedSeq) {
+                state.flushCompletedSeq = targetFlushSeq;
             }
-            m_flushCv.notify_all();
+            state.flushCv.notify_all();
         }
     }
 }
 
 void Logger::Log(LogLevel level, const std::string& message) {
+    State& state = *m_state;
     if (level < m_minLevel.load(std::memory_order_acquire)) return; // M-10: no lock on the level check
 
     const char* levelStr = "INFO";
@@ -211,29 +251,38 @@ void Logger::Log(LogLevel level, const std::string& message) {
     formatted.append(message);
     formatted.push_back('\n');
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_initialized && m_running.load()) {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.disabled) {
+        return; // Defect #31: Disable() must drop instead of queueing/writing.
+    }
+    if (state.initialized && !state.running.load()) {
+        // No worker (thread-start failure fallback, Defect #32): write directly.
+        state.logFile << formatted;
+        if (level >= LogLevel::Warning) state.logFile.flush();
+        return;
+    }
+    if (state.initialized && state.running.load()) {
         // Enqueue to background writer (bounded ring/queue to avoid runaway memory)
-        if (m_queue.size() < kMaxQueueMessages) {
-            m_queue.push_back(std::move(formatted));
+        if (state.queue.size() < kMaxQueueMessages) {
+            state.queue.push_back(std::move(formatted));
         } else {
             // Saturating increment to prevent drop counter overflow (Item 88)
-            if (m_droppedQueue < std::numeric_limits<size_t>::max()) {
-                ++m_droppedQueue;
+            if (state.droppedQueue < std::numeric_limits<size_t>::max()) {
+                ++state.droppedQueue;
             }
         }
 
         if (level >= LogLevel::Warning) {
-            m_flushRequested.store(true);
+            state.flushRequested.store(true);
         }
-        m_cv.notify_one();
-    } else if (!m_initialized && !m_disabled) {
-        if (m_pending.size() < kMaxPendingMessages) {
-            m_pending.push_back(formatted);
+        state.cv.notify_one();
+    } else if (!state.initialized && !state.disabled) {
+        if (state.pending.size() < kMaxPendingMessages) {
+            state.pending.push_back(formatted);
         } else {
             // Saturating increment to prevent drop counter overflow (Item 88)
-            if (m_droppedPending < std::numeric_limits<size_t>::max()) {
-                ++m_droppedPending;
+            if (state.droppedPending < std::numeric_limits<size_t>::max()) {
+                ++state.droppedPending;
             }
         }
     }

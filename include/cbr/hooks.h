@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include "cbr/config.h"
 
 namespace cbr {
@@ -23,6 +24,11 @@ public:
     void UninstallVulkanHooks();
     void UninstallDX12Hooks();
 
+    // P1-03: restores the game's slot-tracked descriptor heaps/root
+    // signatures/PSO on a DX12 command list after an interception dispatch
+    // (no-op when the list is untracked). Used by the FSR 2 DX12 path.
+    void RestoreDX12CmdListState(void* commandList);
+
     bool IsVulkanHooked() const { return m_vulkanHooked.load(); }
     bool IsDX12Hooked() const { return m_dx12Hooked.load(); }
 
@@ -30,6 +36,9 @@ private:
     HookManager() = default;
     ~HookManager() = default;
 
+    // P0-6/#54: serializes MinHook lifecycle (Initialize/Install/Uninstall/
+    // Shutdown) so MH_Uninitialize can never race MH_CreateHook/EnableHook.
+    mutable std::mutex m_lifecycleMutex;
     std::atomic<bool> m_ownsMinHook{ false };
     std::atomic<bool> m_vulkanHooked{ false };
     std::atomic<bool> m_dx12Hooked{ false };

@@ -130,14 +130,14 @@ float3 ICtCptoRGB(float3 ictcp)
 float3 ToClampSpace(float3 rgb)
 {
     if (g_ColorSpace == 0u) return RGBtoYCoCg(rgb);
-    if (g_ColorSpace == 2u) return RGBtoICtCp(rgb);
+    if (g_ColorSpace == 2u && (g_CameraReserved & 64u) != 0u) return RGBtoICtCp(rgb); // Defect #100: ICtCp only when host enables it (bit 6)
     return rgb;
 }
 
 float3 FromClampSpace(float3 c)
 {
     if (g_ColorSpace == 0u) return YCoCgtoRGB(c);
-    if (g_ColorSpace == 2u) return ICtCptoRGB(c);
+    if (g_ColorSpace == 2u && (g_CameraReserved & 64u) != 0u) return ICtCptoRGB(c); // Defect #100
     return c;
 }
 
@@ -449,8 +449,8 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
     bool needVarianceClamp = (g_DebugView == 0u) && !isDisoccluded && (g_EnableColorClamping != 0u) &&
                              (!isCurrentSampleActive || (isStatic && g_HistoryWeight > 0.0f));
     if (needVarianceClamp) {
-        float3 colorMin = float3(1e6f, 1e6f, 1e6f);
-        float3 colorMax = float3(-1e6f, -1e6f, -1e6f);
+        float3 colorMin = float3(65000.0f, 65000.0f, 65000.0f);
+        float3 colorMax = float3(-65000.0f, -65000.0f, -65000.0f);
         float3 m1 = float3(0.0f, 0.0f, 0.0f);
         float3 m2 = float3(0.0f, 0.0f, 0.0f);
         float n = 0.0f;
@@ -544,8 +544,8 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
                 float vertGrad  = dot(vertDiff,  float3(0.299f, 0.587f, 0.114f));
                 float depthGradH = abs(cardinalLinear[0] - cardinalLinear[1]) / max(min(cardinalLinear[0], cardinalLinear[1]), 1e-5f);
                 float depthGradV = abs(cardinalLinear[2] - cardinalLinear[3]) / max(min(cardinalLinear[2], cardinalLinear[3]), 1e-5f);
-                float horizEdge = horizGrad + clamp(depthGradH, 0.0f, 2.0f);
-                float vertEdge  = vertGrad  + clamp(depthGradV, 0.0f, 2.0f);
+                float horizEdge = min(horizGrad + clamp(depthGradH, 0.0f, 2.0f), 31.0f);
+                float vertEdge  = min(vertGrad  + clamp(depthGradV, 0.0f, 2.0f), 31.0f);
                 float wH = 1.0f / (1.0f + horizEdge * horizEdge * 64.0f);
                 float wV = 1.0f / (1.0f + vertEdge  * vertEdge  * 64.0f);
                 float dirBias[4] = { wH, wH, wV, wV };
@@ -639,7 +639,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         float3 amp = sqrt(clamp(min(max(mn5, float3(0.0f, 0.0f, 0.0f)), max(mx5 - mn5, float3(0.0f, 0.0f, 0.0f))) / max(mx5, float3(1e-5f, 1e-5f, 1e-5f)),
                                 float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f)));
         float w = max(-0.1875f * clamp(g_SharpeningStrength, 0.0f, 1.0f) * min(amp.r, min(amp.g, amp.b)), -0.1875f);
-        float3 sharpened = max((finalColor + w * (rc0 + rc1 + rc2 + rc3)) / max(1.0f + 4.0f * w, 1e-4f), float3(0.0f, 0.0f, 0.0f));
+        float3 sharpened = max((finalColor + w * (rc0 + rc1 + rc2 + rc3)) / max(1.0f + 4.0f * w, 1e-3f), float3(0.0f, 0.0f, 0.0f));
         if (!any(isnan(sharpened)) && !any(isinf(sharpened))) {
             finalColor = sharpened;
         }

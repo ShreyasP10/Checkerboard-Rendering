@@ -6,7 +6,6 @@
 #include "cbr/reconstruction_pass.h"
 #include "cbr/render_target_manager.h"
 
-#include <MinHook.h>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -15,6 +14,7 @@
 #include <thread>
 
 #if defined(_WIN32)
+#include <MinHook.h> // Defect #55: MinHook headers are Windows-only; keep the TU portable
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -136,6 +136,10 @@ using PFN_ffxFsr2ContextDispatch = int32_t (*)(void* context, const FfxFsr2Dispa
 std::atomic<PFN_ffxFsr2ContextDispatch> g_Original_ffxFsr2ContextDispatch{ nullptr };
 void* g_fsr2DispatchTarget = nullptr;
 std::atomic<bool> g_fsr2HookInstalled{ false };
+// Defect #54 residual: once removed, never reinstall — closes the window
+// where a late InstallFsr2Hooks (queue/present retry threads) races
+// MH_Uninitialize in HookManager::Shutdown.
+std::atomic<bool> g_fsr2Removed{ false };
 std::atomic<uint32_t> g_fsr2InFlight{ 0u };
 std::mutex g_fsr2HookMutex;
 std::mutex g_fsr2DispatchMutex;
@@ -248,6 +252,9 @@ int32_t Hooked_ffxFsr2ContextDispatch(void* context, const FfxFsr2DispatchDescri
                     desc->motionVectorScale.x, desc->motionVectorScale.y,
                     desc->cameraNear, desc->cameraFar, desc->reset);
             if (dx12Dispatched) {
+                // P1-03: restore the game's tracked heaps/root state the same
+                // way the OMSet/Close interception paths do after dispatch.
+                HookManager::Get().RestoreDX12CmdListState(desc->commandList);
                 CBREngine::Get().TryClaimFrameDispatch();
                 CBREngine::Get().SetLastStageDurationsMs(
                     ReconstructionPass::Get().GetLastDispatchDurationMs(), 0.0f);
@@ -368,6 +375,9 @@ bool InstallFsr2Hooks() {
     if (g_fsr2HookInstalled.load(std::memory_order_acquire)) {
         return true;
     }
+    if (g_fsr2Removed.load(std::memory_order_acquire)) {
+        return false; // Defect #54: teardown already ran; do not recreate hooks
+    }
 #if defined(_WIN32)
     HMODULE fsr2Core  = GetModuleHandleA("ffx_fsr2_api_x64.dll");
     HMODULE fsr2Vk    = GetModuleHandleA("ffx_fsr2_api_vk_x64.dll");
@@ -387,20 +397,29 @@ bool InstallFsr2Hooks() {
         return false;
     }
     void* origPtr = nullptr;
-    if (MH_CreateHook(dispatchAddr,
+    const MH_STATUS createStatus = MH_CreateHook(dispatchAddr,
                       reinterpret_cast<void*>(&Hooked_ffxFsr2ContextDispatch),
-                      &origPtr) == MH_OK) {
-        // Store trampoline BEFORE MH_EnableHook so concurrent callers never observe nullptr.
-        g_Original_ffxFsr2ContextDispatch.store(
-            reinterpret_cast<PFN_ffxFsr2ContextDispatch>(origPtr), std::memory_order_release);
+                      &origPtr);
+    // ALREADY_CREATED on retry means a previous attempt created (but failed
+    // to enable/remove) the hook: re-enable it instead of dying forever.
+    if (createStatus == MH_OK || createStatus == MH_ERROR_ALREADY_CREATED) {
+        if (createStatus == MH_OK && origPtr) {
+            // Store trampoline BEFORE MH_EnableHook so concurrent callers never observe nullptr.
+            g_Original_ffxFsr2ContextDispatch.store(
+                reinterpret_cast<PFN_ffxFsr2ContextDispatch>(origPtr), std::memory_order_release);
+        }
+        g_fsr2DispatchTarget = dispatchAddr; // remember before enable for retryability
         if (MH_EnableHook(dispatchAddr) == MH_OK) {
-            g_fsr2DispatchTarget = dispatchAddr;
             g_fsr2HookInstalled.store(true, std::memory_order_release);
             CBR_LOG_INFO("MinHook: Detoured ffxFsr2ContextDispatch at %p (Pre-Tonemap 1x Temporal ready).", dispatchAddr);
             return true;
         }
-        g_Original_ffxFsr2ContextDispatch.store(nullptr, std::memory_order_release);
-        MH_RemoveHook(dispatchAddr);
+        if (MH_RemoveHook(dispatchAddr) == MH_OK) {
+            g_Original_ffxFsr2ContextDispatch.store(nullptr, std::memory_order_release);
+            g_fsr2DispatchTarget = nullptr;
+        } else {
+            CBR_LOG_WARN("InstallFsr2Hooks: enable failed and remove failed; hook stays created-but-disabled for retry.");
+        }
     }
 #endif
     return false;
@@ -408,16 +427,30 @@ bool InstallFsr2Hooks() {
 
 void RemoveFsr2Hooks() {
     std::lock_guard<std::mutex> lock(g_fsr2HookMutex);
+    g_fsr2Removed.store(true, std::memory_order_release); // Defect #54 latch (under the same mutex as install)
 #if defined(_WIN32)
     if (g_fsr2HookInstalled.exchange(false, std::memory_order_acq_rel) && g_fsr2DispatchTarget) {
         void* target = g_fsr2DispatchTarget;
         g_fsr2DispatchTarget = nullptr;
+        // P0-6 order: disable first (no new detour entries), drain in-flight
+        // detours, and only then remove the trampoline / null the original.
+        // Nulling the original BEFORE the drain let a thread that loaded it
+        // afterwards drop the game's FSR 2 call (returned -1).
         MH_DisableHook(target);
-        g_Original_ffxFsr2ContextDispatch.store(nullptr, std::memory_order_release);
-        for (int spin = 0; spin < 200 && g_fsr2InFlight.load(std::memory_order_acquire) != 0u; ++spin) {
+        bool drained = false;
+        for (int spin = 0; spin < 2000; ++spin) {
+            if (g_fsr2InFlight.load(std::memory_order_acquire) == 0u) { drained = true; break; }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        MH_RemoveHook(target);
+        if (drained) {
+            MH_RemoveHook(target);
+            g_Original_ffxFsr2ContextDispatch.store(nullptr, std::memory_order_release);
+        } else {
+            // Forced-exit path: leave the (disabled) trampoline and original
+            // intact rather than freeing them under a live detour thread.
+            CBR_LOG_WARN("RemoveFsr2Hooks: drain timed out (inFlight=%u); leaving disabled trampoline intact.",
+                         g_fsr2InFlight.load(std::memory_order_acquire));
+        }
     }
 #endif
 }

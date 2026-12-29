@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <cstdint>
 #include <shared_mutex>
 #include <unordered_map>
@@ -109,6 +110,11 @@ struct DX12RenderTargetSet {
     // of kDx12ScratchDescriptorsPerFrame descriptors each; a slice is only
     // rewritten once its fence slot has retired (see ReconstructionPass).
     void*               scratchHeap{ nullptr };
+    // Non-shader-visible RTV heap (one descriptor per frame slot) for the
+    // P0-4 graphics blit into MSAA targets.
+    void*               rtvHeap{ nullptr };
+    uint64_t            rtvCpuBase{ 0 };
+    uint32_t            rtvDescriptorIncrement{ 0 };
     uint64_t            scratchGpuBase{ 0 };
     uint64_t            scratchCpuBase{ 0 };
     uint32_t            scratchDescriptorIncrement{ 0 };
@@ -140,7 +146,14 @@ public:
     bool CreateVulkanResources(void* vkDevice, void* vkPhysicalDevice);
     void DestroyVulkanResources();
     [[nodiscard]] void* GetVulkanDevice() const { return m_vkDevice; }
-    [[nodiscard]] const VulkanRenderTargetSet& GetVulkanResources() const { return m_vkResources; }
+    // Defect #62: snapshot by value under the shared lock instead of handing
+    // out a bare reference that construction/destruction can tear. (Writers
+    // serialize through the hook paths; the snapshot closes the torn-read
+    // window for readers.)
+    [[nodiscard]] VulkanRenderTargetSet GetVulkanResources() const {
+        std::shared_lock<std::shared_mutex> lock(m_mutex);
+        return m_vkResources;
+    }
     [[nodiscard]] bool AreVulkanResourcesCreated() const { return m_vkResourcesCreated.load(); }
     void SetVulkanImageLayout(void* vkImage, uint32_t newLayout);
     [[nodiscard]] uint32_t GetVulkanImageLayout(void* vkImage) const;
@@ -185,6 +198,10 @@ public:
                static_cast<uint64_t>(slot * kDx12ScratchDescriptorsPerFrame + index) *
                    m_dx12Resources.scratchDescriptorIncrement;
     }
+    [[nodiscard]] uint64_t GetDX12RtvCpuHandle(uint32_t frameSlot) const {
+        return m_dx12Resources.rtvCpuBase +
+               static_cast<uint64_t>(Dx12FrameSlot(frameSlot)) * m_dx12Resources.rtvDescriptorIncrement;
+    }
     [[nodiscard]] uint64_t GetDX12ScratchCpuHandle(uint32_t frameSlot, uint32_t index) const {
         const uint32_t slot = Dx12FrameSlot(frameSlot);
         return m_dx12Resources.scratchCpuBase +
@@ -218,11 +235,16 @@ public:
     static constexpr uint32_t kVkFormatD32SfloatS8Uint = 130u;
 
     [[nodiscard]] static constexpr uint32_t GetBarrierDepthAspect(uint32_t format, uint32_t aspectMask) noexcept {
-        if (format == kVkFormatD16UnormS8Uint || format == kVkFormatD24UnormS8Uint ||
-            format == kVkFormatD32SfloatS8Uint || (aspectMask & 4u) != 0u) {
-            return 6u; // VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
-        }
-        return (aspectMask & 2u) ? 2u : aspectMask;
+        // Defect #78: the STENCIL aspect bit may only be set for formats that
+        // actually have stencil; an empty aspectMask defaults to DEPTH.
+        const bool hasStencil = (format == kVkFormatD16UnormS8Uint || format == kVkFormatD24UnormS8Uint ||
+                                 format == kVkFormatD32SfloatS8Uint);
+        if (format == 127u) return 4u; // VK_FORMAT_S8_UINT: stencil-only
+        uint32_t result = aspectMask & 6u; // DEPTH|STENCIL bits requested
+        if (result == 0u) result = 2u;     // legacy callers pass 0 expecting depth
+        if (hasStencil) result |= 4u;      // S8 formats always barrier depth+stencil together
+        else result &= ~4u;                // Defect #78: never set STENCIL on stencil-less formats
+        return result;
     }
 
     void SetPreferredVulkanDepthFormat(uint32_t format) {
@@ -266,6 +288,7 @@ private:
 
     mutable std::shared_mutex m_mutex;
     mutable std::unordered_map<void*, std::unordered_map<void*, uint32_t>> m_layoutByCmdBuffer;
+    std::deque<void*> m_layoutCbOrder; // Defect #77: FIFO eviction order for m_layoutByCmdBuffer (under m_mutex)
     TargetDimensions          m_dims;
     VulkanRenderTargetSet     m_vkResources{};
     void*                     m_vkDevice{ nullptr };

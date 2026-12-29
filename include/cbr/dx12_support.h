@@ -128,6 +128,14 @@ inline uint32_t DxgiTypedFormatForTypeless(uint32_t fmt) noexcept {
             return dxgi_format::kR16Float;
         case dxgi_format::kR32Typeless:
             return dxgi_format::kR32Float;
+        case dxgi_format::kR32G8X24Typeless:
+        case dxgi_format::kR24G8Typeless:
+        case dxgi_format::kR32FloatX8X24Typeless:
+        case dxgi_format::kR24UnormX8Typeless:
+            // Depth-typeless/X8 formats are never valid color/velocity SRV
+            // formats here (depth reads go through DxgiSrvFormatForDepth):
+            // fail closed instead of passing the typeless value through.
+            return 0;
         default:
             return fmt;
     }

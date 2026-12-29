@@ -41,14 +41,16 @@ public:
     [[nodiscard]] std::pair<float, float> ComputeProjectionOffset(const JitterOffset& jitter, bool isVulkan) const;
 
     // Computes subpixel jitter offset for a 4x4 projection matrix (non-accumulating & idempotent per frame/matrix)
-    void ApplyJitterToProjection(float* projMatrix4x4, bool isVulkan) const;
+    void ApplyJitterToProjection(float* projMatrix4x4, bool isVulkan,
+                                 uint32_t frameIndex = 0xFFFFFFFFu) const;
     void RemoveJitterFromProjection(float* projMatrix4x4, bool isVulkan) const;
     [[nodiscard]] bool IsProjectionJitterApplied(const float* projMatrix4x4, uint32_t frameIndex, bool isVulkan) const;
 
     // Idempotent: sets jitter on outMatrix4x4 relative to inUnjitteredMatrix4x4 without accumulating.
     // IMPORTANT: inUnjitteredMatrix4x4 must really be the unjittered source. Passing the same pointer
     // for both and calling twice re-applies the offset (use a separate output buffer).
-    void SetProjectionJitter(float* outMatrix4x4, const float* inUnjitteredMatrix4x4, bool isVulkan) const;
+    void SetProjectionJitter(float* outMatrix4x4, const float* inUnjitteredMatrix4x4, bool isVulkan,
+                             uint32_t frameIndex = 0xFFFFFFFFu) const;
 
 private:
     JitterManager() = default;
@@ -67,6 +69,7 @@ private:
     std::pair<float, float> m_cachedProjectionOffsetVk[2]{};
     std::pair<float, float> m_cachedProjectionOffsetDx[2]{};
     mutable float                   m_lastProj0{ 0.0f };
+    mutable const float*            m_lastProj0Matrix{ nullptr }; // Defect #41: FOV baseline owner
     mutable const float*            m_trackedProjMatrix{ nullptr };
     mutable std::pair<float, float> m_baseProjOffset{ 0.0f, 0.0f };
     mutable std::pair<float, float> m_expectedJitteredProj{ 0.0f, 0.0f };
