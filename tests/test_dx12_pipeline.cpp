@@ -929,6 +929,7 @@ void TestClearPattern(Fixture& fx) {
         h.ptr += static_cast<UINT64>(i) * inc;
         return h;
     };
+    std::printf("  [clear] heaps ok\n");
     auto hist = fx.CreateTex(64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT, 1,
                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -939,6 +940,7 @@ void TestClearPattern(Fixture& fx) {
     uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     uav.Texture2D.MipSlice = 0;
+    std::printf("  [clear] textures ok hist=%p dummy=%p\n", (void*)hist.Get(), (void*)dummy.Get());
     fx.device->CreateUnorderedAccessView(hist.Get(), nullptr, &uav, cpuAt(0));
     if (dummy) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC du{};
@@ -952,6 +954,7 @@ void TestClearPattern(Fixture& fx) {
         std::vector<float> ones(1, 12345.0f);
         fx.UploadPixels(dummy.Get(), DXGI_FORMAT_R32_FLOAT, 1, 1, ones.data(), 4);
     }
+    std::printf("  [clear] UAVs created + dummy dirtied\n");
     const float zero4[4] = { 0.f, 0.f, 0.f, 0.f };
     // ClearUnorderedAccessViewFloat requires its heap bound on the list.
     ID3D12DescriptorHeap* clearHeaps[] = { clearHeap.Get() };
@@ -963,8 +966,10 @@ void TestClearPattern(Fixture& fx) {
         fx.cmdList->ClearUnorderedAccessViewFloat(gpuAt(1), cpuAt(1), dummy.Get(), zero4, 0, nullptr);
         fx.Transition(dummy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
+    std::printf("  [clear] clears recorded\n");
     fx.Transition(hist.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     fx.ExecuteAndWait();
+    std::printf("  [clear] executed\n");
 
     const auto histBytes = fx.Readback(hist.Get(), 64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT, 8);
     CHECK(!histBytes.empty(), "clear-pattern history readback must succeed");
