@@ -44,6 +44,8 @@ bool HookManager::InstallDX12Hooks() { return false; }
 void HookManager::UninstallVulkanHooks() {}
 void HookManager::UninstallDX12Hooks() {}
 bool LookupTrackedVulkanImageMetadata(const void*, uint32_t&, uint32_t&, uint32_t&) { return false; }
+void RestoreDX12GameCommandListState(void*) {}
+void RemoveFsr2Hooks() {}
 } // namespace cbr
 
 using Microsoft::WRL::ComPtr;
