@@ -6216,7 +6216,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     void** cmdVmt = *reinterpret_cast<void***>(d3d12CommandList);
     if (!devVmt || !devVmt[18] || !devVmt[19] || !cmdVmt ||
         !cmdVmt[14] || !cmdVmt[16] || !cmdVmt[19] || !cmdVmt[25] || !cmdVmt[26] ||
-        !cmdVmt[28] || !cmdVmt[29] || !cmdVmt[31] || !cmdVmt[35]) {
+        !cmdVmt[28] || !cmdVmt[29] || !cmdVmt[31] || !cmdVmt[35] || !cmdVmt[50]) {
         return false;
     }
 
@@ -6361,8 +6361,11 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     {
         const bool needClear = rtm.GetDX12Resources().historyNeedsClear || reset;
         typedef void (__stdcall *PFN_ClearUAVFloat)(void*, MinimalD3D12GpuDescriptorHandle, MinimalD3D12CpuDescriptorHandle, void*, const float*, uint32_t, const void*);
-        auto pfnClearUAV = (cmdVmt[8] != nullptr)
-            ? reinterpret_cast<PFN_ClearUAVFloat>(cmdVmt[8]) : nullptr;
+        // ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat = vtbl[50]
+        // (OMSetRenderTargets=46, ClearDepthStencilView=47, ClearRenderTargetView=48,
+        //  ClearUnorderedAccessViewUint=49). Slot 8 is GetDevice -- never call it.
+        auto pfnClearUAV = (cmdVmt[50] != nullptr)
+            ? reinterpret_cast<PFN_ClearUAVFloat>(cmdVmt[50]) : nullptr;
         if (needClear && pfnClearUAV && dx12.clearHeap) {
             // ClearUnorderedAccessViewFloat requires its heap bound on the list.
             void* clearHeapsArr[1] = { dx12.clearHeap };
