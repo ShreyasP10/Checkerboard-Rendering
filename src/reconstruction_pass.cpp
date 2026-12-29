@@ -680,7 +680,7 @@ struct MinimalD3D12RasterizerDesc2 {
 };
 static_assert(sizeof(MinimalD3D12RasterizerDesc2) == 44, "D3D12_RASTERIZER_DESC size mismatch");
 
-struct MinimalD3D12StencilOpDesc {
+struct MinimalD3D12StencilOpDesc
     uint32_t StencilFailOp;
     uint32_t StencilDepthFailOp;
     uint32_t StencilPassOp;
@@ -6275,6 +6275,13 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         }
         if (!blitToMsaa && copyDstDxgiFormat != dx12.historyColor[0].format) {
             return false; // copy path still needs an exact format match
+        }
+        {
+            DX12ResourceMeta copyDstMeta{};
+            if (rtm.LookupDX12ResourceMetadata(copyDstResource, copyDstMeta) &&
+                copyDstMeta.samples > 1u) {
+                return false; // 1x history -> MSAA copy is illegal; fail open
+            }
         }
         if (temporal && colorResource == copyDstResource) {
             return false; // in-place FSR 2 aliasing unsupported on DX12 path
