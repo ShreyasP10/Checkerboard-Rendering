@@ -922,13 +922,22 @@ void TestClearPattern(Fixture& fx) {
     uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     uav.Texture2D.MipSlice = 0;
     std::printf("  [clear] textures ok hist=%p dummy=%p\n", (void*)hist.Get(), (void*)dummy.Get());
+    // Views must exist in BOTH heaps: GPU handles read the shader-visible heap,
+    // CPU handles read the non-visible heap (mirrors production RTM wiring).
+    auto gpuCpuAt = [&](uint32_t i) {
+        auto h = clearHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(i) * inc;
+        return h;
+    };
     fx.device->CreateUnorderedAccessView(hist.Get(), nullptr, &uav, cpuAt(0));
+    fx.device->CreateUnorderedAccessView(hist.Get(), nullptr, &uav, gpuCpuAt(0));
     if (dummy) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC du{};
         du.Format = DXGI_FORMAT_R32_FLOAT;
         du.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         du.Texture2D.MipSlice = 0;
         fx.device->CreateUnorderedAccessView(dummy.Get(), nullptr, &du, cpuAt(1));
+        fx.device->CreateUnorderedAccessView(dummy.Get(), nullptr, &du, gpuCpuAt(1));
     }
     // Dirty both textures first so the zero check is meaningful.
     if (dummy) {
