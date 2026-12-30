@@ -56,6 +56,7 @@ void HookManager::UninstallVulkanHooks() { m_vulkanHooked.store(false); }
 void HookManager::UninstallDX12Hooks()   { m_dx12Hooked.store(false); }
 bool InstallFsr2Hooks()                  { return true; }
 void RemoveFsr2Hooks()                   {}
+void RestoreDX12GameCommandListState(void*) {}
 } // namespace cbr
 
 static int g_a = 0, g_b = 0; // distinct addresses used as fake present targets

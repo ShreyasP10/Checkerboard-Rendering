@@ -1,4 +1,5 @@
 #include "cbr/config.h"
+#include "cbr/hooks.h"
 #include "cbr/jitter_manager.h"
 #include "cbr/logger.h"
 #include "cbr/reconstruction_pass.h"
@@ -26,6 +27,12 @@
 #else
 #include <dlfcn.h>
 #endif
+
+// reconstruction_pass.cpp (in CBR_TEST_CORE_SOURCES) calls this hooks_dx12
+// entry point; stub it for the headless test like other hook symbols.
+namespace cbr {
+void RestoreDX12GameCommandListState(void*) {}
+} // namespace cbr
 
 namespace {
 
