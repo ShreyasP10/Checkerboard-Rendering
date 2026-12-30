@@ -1294,7 +1294,12 @@ int main() {
     step("TestShippedConfig");           TestShippedConfig();
     step("done");
 
-    fs::remove_all(dir);
+    // Close the logger file handle inside dir first: several subtests leave
+    // the singleton logger initialized on dir/cbr.log, and Windows refuses
+    // to delete open files (throwing remove_all then terminates silently).
+    Logger::Get().Shutdown();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
     if (g_failures == 0) {
         std::cout << "All tests passed.\n";
         return 0;

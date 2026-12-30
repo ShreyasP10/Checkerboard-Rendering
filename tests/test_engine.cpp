@@ -9,6 +9,7 @@
 #include "cbr/config.h"
 #include "cbr/hooks.h"
 #include "cbr/hooks_fsr2.h"
+#include "cbr/logger.h"
 #include "cbr/reconstruction_pass.h"
 #include "cbr/render_target_manager.h"
 #include "cbr/ui_overlay.h"
@@ -413,7 +414,11 @@ int main(int argc, char** argv) {
     if (autoMode) RunAutoTests(); else if (dx12Mode) RunDx12Tests(); else RunVulkanTests();
     step("done");
 
-    fs::remove_all(dir);
+    // Close the logger file handle inside dir first (Windows refuses to
+    // delete open files; throwing remove_all would terminate silently).
+    Logger::Get().Shutdown();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
     if (g_failures == 0) {
         std::cout << (autoMode ? "Engine (auto) tests passed.\n" : (dx12Mode ? "Engine (dx12) tests passed.\n" : "Engine tests passed.\n"));
         return 0;
