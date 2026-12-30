@@ -681,7 +681,7 @@ struct MinimalD3D12RasterizerDesc2 {
 };
 static_assert(sizeof(MinimalD3D12RasterizerDesc2) == 44, "D3D12_RASTERIZER_DESC size mismatch");
 
-struct MinimalD3D12StencilOpDesc
+struct MinimalD3D12StencilOpDesc {
     uint32_t StencilFailOp;
     uint32_t StencilDepthFailOp;
     uint32_t StencilPassOp;

@@ -1,6 +1,7 @@
 #include "cbr/checkerboard_mapping.h"
 #include "cbr/config.h"
 #include "cbr/crash_handler.h"
+#include "cbr/hooks.h"
 #include "cbr/depth_convention.h"
 #include "cbr/jitter_manager.h"
 #include "cbr/logger.h"
@@ -9,6 +10,7 @@
 #include "cbr/render_target_manager.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,6 +21,12 @@
 
 namespace fs = std::filesystem;
 using namespace cbr;
+
+// reconstruction_pass.cpp (in CBR_TEST_CORE_SOURCES) calls this hooks_dx12
+// entry point; stub it for the portable core test like other hook symbols.
+namespace cbr {
+void RestoreDX12GameCommandListState(void*) {}
+} // namespace cbr
 
 static int g_failures = 0;
 
@@ -1094,11 +1102,18 @@ static void TestPatternScanner() {
     const uint8_t* foundPrefixReject = PatternScanner::FindIdaPattern(largeMemory, sizeof(largeMemory), "48 8B 05 ? ? ? ? 48 8B 48 08");
     CHECK(foundPrefixReject == largeMemory + 73);
 
-    // 4. RIP-relative resolution: instruction address + instruction length + displacement
-    // Instruction starts at mockMemory + 3, length is 7 bytes (48 8B 05 12 34 00 00), displacement is 0x00003412
-    const uint8_t* ripTarget = PatternScanner::ResolveRipRelative(mockMemory + 3, 7, 3);
-    const int32_t expectedDisplacement = 0x00003412;
-    const uintptr_t expectedAddr = reinterpret_cast<uintptr_t>(mockMemory) + 3u + 7u + static_cast<uintptr_t>(expectedDisplacement);
+    // 4. RIP-relative resolution: instruction address + instruction length + displacement.
+    // ResolveRipRelative requires BOTH instruction and target inside a loaded
+    // module (GetModuleHandleExA containment), so use static storage inside this
+    // test module with a small in-image displacement (+8) instead of stack memory.
+    static const uint8_t ripBlock[32] = {
+        0x48, 0x8B, 0x05, 0x08, 0x00, 0x00, 0x00, 0xC3,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+    const uint8_t* ripTarget = PatternScanner::ResolveRipRelative(ripBlock, 7, 3);
+    const uintptr_t expectedAddr = reinterpret_cast<uintptr_t>(ripBlock) + 7u + 8u;
     CHECK(reinterpret_cast<uintptr_t>(ripTarget) == expectedAddr);
 
     // 5. Malformed/empty patterns, buffer-too-short bounds, and wildcard-leading pattern fallback
@@ -1257,25 +1272,34 @@ int main() {
     const fs::path dir = fs::temp_directory_path() / ("cbr_tests_" + runSuffix);
     fs::create_directories(dir);
 
-    TestConfigHardening(dir);
-    TestConfigMissingFileAndRoundTrip(dir);
-    TestLoggerBufferingAndLevel(dir);
-    TestLoggerFlushAndTruncation(dir);
-    TestConfigClampWarnings(dir);
-    TestJitter();
-    TestCheckerboardGeometry();
-    TestDepthConvention();
-    TestPushConstantBuilder();
-    TestRenderTargets();
-    TestPushConstantLayout();
-    TestProjectionJitterSign();
-    TestReconstructionPass(dir);
-    TestPatternScanner();
-    TestCrashHandler(dir);
-    TestDx12Support();
-    TestShippedConfig();
+    // Unbuffered step markers: if the process dies silently in CI, the last
+    // marker printed identifies the crashing subtest.
+    const auto step = [](const char* name) { std::fprintf(stderr, "[core] %s\n", name); };
+    step("TestConfigHardening");         TestConfigHardening(dir);
+    step("TestConfigMissingFile");       TestConfigMissingFileAndRoundTrip(dir);
+    step("TestLoggerBufferingAndLevel"); TestLoggerBufferingAndLevel(dir);
+    step("TestLoggerFlushAndTruncation"); TestLoggerFlushAndTruncation(dir);
+    step("TestConfigClampWarnings");     TestConfigClampWarnings(dir);
+    step("TestJitter");                  TestJitter();
+    step("TestCheckerboardGeometry");    TestCheckerboardGeometry();
+    step("TestDepthConvention");         TestDepthConvention();
+    step("TestPushConstantBuilder");     TestPushConstantBuilder();
+    step("TestRenderTargets");           TestRenderTargets();
+    step("TestPushConstantLayout");      TestPushConstantLayout();
+    step("TestProjectionJitterSign");    TestProjectionJitterSign();
+    step("TestReconstructionPass");      TestReconstructionPass(dir);
+    step("TestPatternScanner");          TestPatternScanner();
+    step("TestCrashHandler");            TestCrashHandler(dir);
+    step("TestDx12Support");             TestDx12Support();
+    step("TestShippedConfig");           TestShippedConfig();
+    step("done");
 
-    fs::remove_all(dir);
+    // Close the logger file handle inside dir first: several subtests leave
+    // the singleton logger initialized on dir/cbr.log, and Windows refuses
+    // to delete open files (throwing remove_all then terminates silently).
+    Logger::Get().Shutdown();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
     if (g_failures == 0) {
         std::cout << "All tests passed.\n";
         return 0;

@@ -9,6 +9,7 @@
 #include "cbr/config.h"
 #include "cbr/hooks.h"
 #include "cbr/hooks_fsr2.h"
+#include "cbr/logger.h"
 #include "cbr/reconstruction_pass.h"
 #include "cbr/render_target_manager.h"
 #include "cbr/ui_overlay.h"
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <cmath>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -56,6 +58,7 @@ void HookManager::UninstallVulkanHooks() { m_vulkanHooked.store(false); }
 void HookManager::UninstallDX12Hooks()   { m_dx12Hooked.store(false); }
 bool InstallFsr2Hooks()                  { return true; }
 void RemoveFsr2Hooks()                   {}
+void RestoreDX12GameCommandListState(void*) {}
 } // namespace cbr
 
 static int g_a = 0, g_b = 0; // distinct addresses used as fake present targets
@@ -64,7 +67,9 @@ static void RunVulkanTests() {
     auto& e = CBREngine::Get();
     auto& rt = RenderTargetManager::Get();
 
+    std::fprintf(stderr, "[engine] vulkan: before Initialize\n");
     CHECK(e.Initialize());
+    std::fprintf(stderr, "[engine] vulkan: after Initialize\n");
     CHECK(!e.CheckAntiCheatModules());
     CHECK(e.GetActiveApi() == GraphicsApi::Vulkan);
     CHECK(g_vulkanAttempts.load() == 0);                  // Initialize() must not install hooks itself
@@ -79,6 +84,7 @@ static void RunVulkanTests() {
     CHECK(e.TryInstallHooks());
     CHECK(g_vulkanAttempts.load() == 4);                  // already hooked: no further attempts
     CHECK(g_dx12Attempts.load() == 0);
+    std::fprintf(stderr, "[engine] vulkan: after hook retries\n");
 
     // Reconstruction claim happens at most once per frame; failed/null dispatch must NOT swap history (M-NEW-06 / M-NEW-07)
     CHECK(e.GetCurrentFrameIndex() == 0);
@@ -154,6 +160,7 @@ static void RunVulkanTests() {
     e.OnSwapchainRecreated(3840, 2160);
     CHECK(rt.GetDimensions().fullWidth == 3840 && rt.GetDimensions().fullHeight == 2160);
 
+    std::fprintf(stderr, "[engine] vulkan: before UI overlay\n");
     // UIOverlay state and telemetry verification
     auto& ui = UIOverlay::Get();
     CHECK(ui.IsInitialized());
@@ -401,9 +408,17 @@ int main(int argc, char** argv) {
     }
     CBREngine::Get().SetModuleDirectory(dir);
 
+    // Unbuffered step markers: localize silent CI deaths to a subtest.
+    const auto step = [](const char* name) { std::fprintf(stderr, "[engine] %s\n", name); };
+    step(autoMode ? "auto" : (dx12Mode ? "dx12" : "vulkan"));
     if (autoMode) RunAutoTests(); else if (dx12Mode) RunDx12Tests(); else RunVulkanTests();
+    step("done");
 
-    fs::remove_all(dir);
+    // Close the logger file handle inside dir first (Windows refuses to
+    // delete open files; throwing remove_all would terminate silently).
+    Logger::Get().Shutdown();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
     if (g_failures == 0) {
         std::cout << (autoMode ? "Engine (auto) tests passed.\n" : (dx12Mode ? "Engine (dx12) tests passed.\n" : "Engine tests passed.\n"));
         return 0;
