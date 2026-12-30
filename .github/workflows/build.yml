@@ -11,6 +11,10 @@ on:
       - 'v*'
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Nightly full-matrix run (all jobs) to catch runner/toolchain drift
+    # that per-push runs on quiet days would miss. Artifacts kept 30 days.
+    - cron: '17 3 * * *'
 
 jobs:
   tests-and-shaders:
@@ -21,7 +25,22 @@ jobs:
       # Pinned by SHA = v4.2.2 (verified against the repository tags); review changelogs when updating.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++ glslang-tools libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+        # Runner pinned to ubuntu-24.04 (not -latest) so the distro Vulkan
+        # headers/driver versions stay consistent across runs (defect #4).
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++ glslang-tools libvulkan1 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers vulkan-tools
+      - name: Install dxc (pinned v1.10.2611)
+        # Production HLSL compiler for Linux-side DXIL verification. Pinned
+        # release asset; update the version+asset date together.
+        run: |
+          mkdir -p "$RUNNER_TEMP/dxc"
+          curl -fsSL -o "$RUNNER_TEMP/dxc.tar.gz" "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz"
+          tar -xzf "$RUNNER_TEMP/dxc.tar.gz" -C "$RUNNER_TEMP/dxc"
+          DXC_BIN="$(find "$RUNNER_TEMP/dxc" -name dxc -type f -perm -u+x | head -n1)"
+          test -n "$DXC_BIN"
+          echo "dxc at $DXC_BIN"
+          echo "$(dirname "$DXC_BIN")" >> "$GITHUB_PATH"
+      - name: Report Vulkan SDK
+        run: vulkaninfo --summary 2>/dev/null | head -n 20 || true
       - name: Validate shaders
         run: |
           mkdir -p shaders/spv
@@ -47,19 +66,19 @@ jobs:
           glslangValidator -D -e CSMain -S comp -V shaders/cbr_temporal_1x.hlsl -o shaders/spv/cbr_temporal_1x_hlsl.spv
           glslangValidator -D -DCBR_USE_FP16=1 -e CSMain -S comp -V shaders/cbr_reconstruct.hlsl -o shaders/spv/cbr_reconstruct_fp16_hlsl.spv
           glslangValidator -D -DCBR_NO_LDS=1 -e CSMain -S comp -V shaders/cbr_temporal_1x.hlsl -o shaders/spv/cbr_temporal_1x_nolds_hlsl.spv
-          # The production HLSL compiler (dxc) is used when installed. Never swallow its failures.
-          if command -v dxc >/dev/null 2>&1; then
-            dxc -T cs_6_0 -E CSMain shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct.dxil
-            dxc -T cs_6_0 -E CSMain -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct_1x.dxil
-            dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct_fp16.dxil
-            dxc -T cs_6_0 -E CSMain shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x.dxil
-            dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_fp16.dxil
-            dxc -T cs_6_0 -E CSMain -DCBR_NO_LDS=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_nolds.dxil
-            dxc -T vs_6_0 -E VSMain shaders/cbr_blit.hlsl -Fo shaders/spv/cbr_blit_vs.dxil
-            dxc -T ps_6_0 -E PSMain shaders/cbr_blit.hlsl -Fo shaders/spv/cbr_blit_ps.dxil
-          else
-            echo "::warning::dxc not installed on this runner; HLSL verified with the glslang front-end only"
-          fi
+          # Production HLSL compiler (dxc, pinned install above) is REQUIRED:
+          # every DXIL variant must compile here, not only on the Windows job,
+          # so HLSL breakage fails fast on every run. Never swallow failures.
+          command -v dxc >/dev/null 2>&1 || { echo "::error::dxc missing after pinned install"; exit 1; }
+          dxc -T cs_6_0 -E CSMain shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct.dxil
+          dxc -T cs_6_0 -E CSMain -DCBR_SINGLE_SAMPLE=1 shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct_1x.dxil
+          dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 shaders/cbr_reconstruct.hlsl -Fo shaders/spv/cbr_reconstruct_fp16.dxil
+          dxc -T cs_6_0 -E CSMain shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x.dxil
+          dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_fp16.dxil
+          dxc -T cs_6_0 -E CSMain -DCBR_NO_LDS=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_nolds.dxil
+          dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 -DCBR_NO_LDS=1 shaders/cbr_temporal_1x_nolds.dxil -Fo shaders/spv/cbr_temporal_1x_nolds_fp16.dxil
+          dxc -T vs_6_0 -E VSMain shaders/cbr_blit.hlsl -Fo shaders/spv/cbr_blit_vs.dxil
+          dxc -T ps_6_0 -E PSMain shaders/cbr_blit.hlsl -Fo shaders/spv/cbr_blit_ps.dxil
       - name: Unit tests & headless Vulkan Lavapipe compute test
         env:
           VK_LOADER_DEBUG: error
@@ -73,6 +92,7 @@ jobs:
         with:
           name: compiled-spirv
           path: shaders/spv/
+          retention-days: ${{ github.event_name == 'schedule' && 30 || 7 }}
       - name: Verify shader mapping equivalence
         run: |
           python3 tests/check_shader_mapping.py
@@ -232,6 +252,7 @@ jobs:
             build/bin/Release/cbr.asi
             build/bin/Release/cbr.ini
             build/bin/Release/SHA256SUMS.txt
+          retention-days: ${{ github.event_name == 'schedule' && 30 || 7 }}
       
       - name: Attest build provenance
         # Fork-PR workflows never receive an OIDC ID token, even with
