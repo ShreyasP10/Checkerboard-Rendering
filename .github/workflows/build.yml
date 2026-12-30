@@ -234,6 +234,9 @@ jobs:
             build/bin/Release/SHA256SUMS.txt
       
       - name: Attest build provenance
+        # Fork-PR workflows never receive an OIDC ID token, even with
+        # id-token: write granted; attest only on push/tag/dispatch events.
+        if: github.event_name != 'pull_request'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
