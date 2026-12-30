@@ -87,6 +87,7 @@ constexpr uint32_t kVkSubpassContentsInline = 0;
 
 constexpr uint32_t kVkStructureTypeDebugUtilsMessengerCreateInfoEXT = 1000128004u;
 constexpr uint32_t kVkDebugUtilsMessageSeverityErrorBitEXT = 0x00001000u;
+constexpr uint32_t kVkDebugUtilsMessageSeverityWarningBitEXT = 0x00000100u;
 constexpr uint32_t kVkDebugUtilsMessageTypeGeneralBitEXT = 0x00000001u;
 constexpr uint32_t kVkDebugUtilsMessageTypeValidationBitEXT = 0x00000002u;
 
@@ -391,18 +392,30 @@ struct VkDebugUtilsMessengerCreateInfoEXTMin {
     void*                              pUserData;
 };
 
+// Defect #12: errors and warnings counted separately. Errors always fail
+// the test; warnings fail only in strict mode (CBR_STRICT_HEADLESS=1, CI),
+// so local runs keep warning visibility without false CI failures on
+// driver noise that upstream later decides to allowlist explicitly.
+struct ValidationCounters {
+    std::atomic<uint32_t> errors{ 0 };
+    std::atomic<uint32_t> warnings{ 0 };
+};
+
 static uint32_t CBR_VK_CALL HeadlessDebugUtilsCallback(
     uint32_t messageSeverity,
     uint32_t /*messageTypes*/,
     const VkDebugUtilsMessengerCallbackDataEXTMin* pCallbackData,
     void* pUserData) {
-    if ((messageSeverity & kVkDebugUtilsMessageSeverityErrorBitEXT) != 0u) {
-        if (pUserData) {
-            reinterpret_cast<std::atomic<uint32_t>*>(pUserData)->fetch_add(1u, std::memory_order_relaxed);
+    auto* counters = reinterpret_cast<ValidationCounters*>(pUserData);
+    const bool isError = (messageSeverity & kVkDebugUtilsMessageSeverityErrorBitEXT) != 0u;
+    const bool isWarning = !isError && (messageSeverity & kVkDebugUtilsMessageSeverityWarningBitEXT) != 0u;
+    if (isError || isWarning) {
+        if (counters) {
+            (isError ? counters->errors : counters->warnings).fetch_add(1u, std::memory_order_relaxed);
         }
         const char* id = (pCallbackData && pCallbackData->pMessageIdName) ? pCallbackData->pMessageIdName : "UNKNOWN";
         const char* msg = (pCallbackData && pCallbackData->pMessage) ? pCallbackData->pMessage : "";
-        std::cerr << "[VULKAN VALIDATION ERROR] " << id << ": " << msg << "\n";
+        std::cerr << (isError ? "[VULKAN VALIDATION ERROR] " : "[VULKAN VALIDATION WARNING] ") << id << ": " << msg << "\n";
     }
     return 0u;
 }
@@ -650,7 +663,7 @@ int main() {
         return p ? p : vk.GetSym(name);
     };
 
-    std::atomic<uint32_t> validationErrorCount{ 0 };
+    ValidationCounters validationCounters;
     void* debugMessenger = nullptr;
     auto pfnCreateDbgMsg = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
         hasDebugUtilsExt ? instSym("vkCreateDebugUtilsMessengerEXT") : nullptr);
@@ -659,10 +672,10 @@ int main() {
     if (pfnCreateDbgMsg) {
         VkDebugUtilsMessengerCreateInfoEXTMin dbgCreate{};
         dbgCreate.sType = kVkStructureTypeDebugUtilsMessengerCreateInfoEXT;
-        dbgCreate.messageSeverity = kVkDebugUtilsMessageSeverityErrorBitEXT;
+        dbgCreate.messageSeverity = kVkDebugUtilsMessageSeverityErrorBitEXT | kVkDebugUtilsMessageSeverityWarningBitEXT;
         dbgCreate.messageType = kVkDebugUtilsMessageTypeGeneralBitEXT | kVkDebugUtilsMessageTypeValidationBitEXT;
         dbgCreate.pfnUserCallback = &HeadlessDebugUtilsCallback;
-        dbgCreate.pUserData = &validationErrorCount;
+        dbgCreate.pUserData = &validationCounters;
         if (pfnCreateDbgMsg(instance, &dbgCreate, nullptr, &debugMessenger) == 0 && debugMessenger) {
             std::cout << "[INFO] VK_EXT_debug_utils validation messenger attached.\n";
         }
@@ -684,6 +697,15 @@ int main() {
     auto pfnGetPhysMemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(instSym("vkGetPhysicalDeviceMemoryProperties"));
     auto pfnGetQueueProps = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(instSym("vkGetPhysicalDeviceQueueFamilyProperties"));
     auto pfnCreateDevice = reinterpret_cast<PFN_vkCreateDevice>(instSym("vkCreateDevice"));
+
+    // Defect #11: queue-family and memory-property PFNs are used
+    // unconditionally below; a missing symbol is a clean failure/skip.
+    if (!pfnGetQueueProps || !pfnGetPhysMemProps) {
+        if (StrictHeadless()) { std::cerr << "[FAIL] vkGetPhysicalDeviceQueueFamilyProperties/vkGetPhysicalDeviceMemoryProperties unresolved in strict mode.\n"; if (pfnDestroyInstance) pfnDestroyInstance(instance, nullptr); return 1; }
+        std::cout << "[SKIP] Required physical-device PFNs unresolved on host.\n";
+        if (pfnDestroyInstance) pfnDestroyInstance(instance, nullptr);
+        return 0;
+    }
 
     uint32_t physCount = 0;
     if (!pfnEnumPhys || pfnEnumPhys(instance, &physCount, nullptr) != 0 || physCount == 0) {
@@ -785,14 +807,18 @@ int main() {
     auto pfnUnmapMem = reinterpret_cast<PFN_vkUnmapMemory>(vk.GetSym("vkUnmapMemory"));
 
     // Defect #11: aggregate null check for device PFNs used unconditionally
-    // below; a missing symbol is a clean failure, not a segfault.
+    // below (incl. reset/render-pass/framebuffer/clear PFNs the subtests
+    // call directly); a missing symbol is a clean failure, not a segfault.
     if (!pfnGetDeviceQueue || !pfnDestroyDevice || !pfnDeviceWaitIdle || !pfnQueueSubmit || !pfnQueueWaitIdle ||
         !pfnCreateCommandPool || !pfnDestroyCommandPool || !pfnAllocCmdBufs || !pfnBeginCmdBuf || !pfnEndCmdBuf ||
+        !pfnResetCmdBuf || !pfnCreateRenderPass || !pfnDestroyRenderPass || !pfnCreateFramebuffer ||
+        !pfnDestroyFramebuffer || !pfnCmdBeginRenderPass || !pfnCmdEndRenderPass || !pfnCmdClearAttachments ||
+        !pfnCmdClearColorImage || !pfnCmdClearDepthStencilImage ||
         !pfnCreateBuffer || !pfnDestroyBuffer || !pfnGetBufMemReqs || !pfnAllocMem || !pfnFreeMem ||
         !pfnBindBufMem || !pfnMapMem || !pfnUnmapMem || !pfnCmdCopyImageToBuffer) {
         std::cerr << "[FAIL] One or more required Vulkan device PFNs unresolved.\n";
-        pfnDestroyDevice(device, nullptr);
-        pfnDestroyInstance(instance, nullptr);
+        if (pfnDestroyDevice) pfnDestroyDevice(device, nullptr);
+        if (pfnDestroyInstance) pfnDestroyInstance(instance, nullptr);
         return 1;
     }
 
@@ -2705,9 +2731,17 @@ int main() {
     }
     if (pfnDestroyInstance) pfnDestroyInstance(instance, nullptr);
 
-    if (validationErrorCount.load(std::memory_order_relaxed) > 0u) {
-        std::cerr << "[FAIL] Headless Vulkan test hit " << validationErrorCount.load() << " validation error(s).\n";
+    if (validationCounters.errors.load(std::memory_order_relaxed) > 0u) {
+        std::cerr << "[FAIL] Headless Vulkan test hit " << validationCounters.errors.load() << " validation error(s).\n";
         return 1;
+    }
+    // Defect #12: warnings fail only in strict mode (CI); local runs report.
+    if (validationCounters.warnings.load(std::memory_order_relaxed) > 0u) {
+        if (StrictHeadless()) {
+            std::cerr << "[FAIL] Headless Vulkan test hit " << validationCounters.warnings.load() << " validation warning(s) in strict mode.\n";
+            return 1;
+        }
+        std::cerr << "[WARN] Headless Vulkan test hit " << validationCounters.warnings.load() << " validation warning(s) (non-strict: not failing).\n";
     }
     if (failed) return 1;
     std::cout << "Headless Vulkan compute reconstruction test passed (Frames 0, 1, 2, Stage 2, Skybox, NaN/Inf velocity, 1x APU).\n";
