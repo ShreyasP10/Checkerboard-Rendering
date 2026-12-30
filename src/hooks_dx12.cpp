@@ -392,18 +392,24 @@ long __stdcall Hooked_D3D12ResizeBuffers(void* swapChain, unsigned int bufferCou
     }
 
     CBR_LOG_INFO("DXGI SwapChain ResizeBuffers intercepted (%ux%u).", width, height);
-    if (RenderTargetManager::Get().AreDX12ResourcesCreated()) {
-        try {
-            // Drain our fence before releasing DX12 resources the GPU may
-            // still reference (bounded wait; see ReconstructionPass).
-            ReconstructionPass::Get().WaitForDX12Idle(2000u);
-        } catch (...) {
+    {
+        // Exclusive render lock across drain+destroy: dispatch callbacks
+        // hold the shared lock while recording, so this closes the window
+        // where a new dispatch could record against resources being freed.
+        auto renderLock = CBREngine::Get().LockRenderExclusive();
+        if (RenderTargetManager::Get().AreDX12ResourcesCreated()) {
+            try {
+                // Drain our fence before releasing DX12 resources the GPU may
+                // still reference (bounded wait; see ReconstructionPass).
+                ReconstructionPass::Get().WaitForDX12Idle(2000u);
+            } catch (...) {
+            }
+            RenderTargetManager::Get().DestroyDX12Resources();
         }
-        RenderTargetManager::Get().DestroyDX12Resources();
-    }
 #if defined(_WIN32)
-    ClearCapturedAttachments();
+        ClearCapturedAttachments();
 #endif
+    }
 
     long result = g_Original_D3D12ResizeBuffers(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
 
@@ -441,16 +447,20 @@ long __stdcall Hooked_D3D12ResizeBuffers1(void* swapChain, unsigned int bufferCo
     }
 
     CBR_LOG_INFO("DXGI SwapChain ResizeBuffers1 intercepted (%ux%u).", width, height);
-    if (RenderTargetManager::Get().AreDX12ResourcesCreated()) {
-        try {
-            ReconstructionPass::Get().WaitForDX12Idle(2000u);
-        } catch (...) {
+    {
+        // Exclusive render lock across drain+destroy (see ResizeBuffers).
+        auto renderLock = CBREngine::Get().LockRenderExclusive();
+        if (RenderTargetManager::Get().AreDX12ResourcesCreated()) {
+            try {
+                ReconstructionPass::Get().WaitForDX12Idle(2000u);
+            } catch (...) {
+            }
+            RenderTargetManager::Get().DestroyDX12Resources();
         }
-        RenderTargetManager::Get().DestroyDX12Resources();
-    }
 #if defined(_WIN32)
-    ClearCapturedAttachments();
+        ClearCapturedAttachments();
 #endif
+    }
 
     long result = g_Original_D3D12ResizeBuffers1(swapChain, bufferCount, width, height, newFormat, swapChainFlags, pColorSpace, pCreationFlags);
 
