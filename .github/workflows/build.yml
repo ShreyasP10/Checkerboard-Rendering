@@ -76,7 +76,7 @@ jobs:
           dxc -T cs_6_0 -E CSMain shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x.dxil
           dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_fp16.dxil
           dxc -T cs_6_0 -E CSMain -DCBR_NO_LDS=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_nolds.dxil
-          dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 -DCBR_NO_LDS=1 shaders/cbr_temporal_1x_nolds.dxil -Fo shaders/spv/cbr_temporal_1x_nolds_fp16.dxil
+          dxc -T cs_6_2 -E CSMain -enable-16bit-types -DCBR_USE_FP16=1 -DCBR_NO_LDS=1 shaders/cbr_temporal_1x.hlsl -Fo shaders/spv/cbr_temporal_1x_nolds_fp16.dxil
           dxc -T vs_6_0 -E VSMain shaders/cbr_blit.hlsl -Fo shaders/spv/cbr_blit_vs.dxil
           dxc -T ps_6_0 -E PSMain shaders/cbr_blit.hlsl -Fo shaders/spv/cbr_blit_ps.dxil
       - name: Unit tests & headless Vulkan Lavapipe compute test
