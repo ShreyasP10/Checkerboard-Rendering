@@ -10,6 +10,7 @@
 #include "cbr/render_target_manager.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1271,23 +1272,27 @@ int main() {
     const fs::path dir = fs::temp_directory_path() / ("cbr_tests_" + runSuffix);
     fs::create_directories(dir);
 
-    TestConfigHardening(dir);
-    TestConfigMissingFileAndRoundTrip(dir);
-    TestLoggerBufferingAndLevel(dir);
-    TestLoggerFlushAndTruncation(dir);
-    TestConfigClampWarnings(dir);
-    TestJitter();
-    TestCheckerboardGeometry();
-    TestDepthConvention();
-    TestPushConstantBuilder();
-    TestRenderTargets();
-    TestPushConstantLayout();
-    TestProjectionJitterSign();
-    TestReconstructionPass(dir);
-    TestPatternScanner();
-    TestCrashHandler(dir);
-    TestDx12Support();
-    TestShippedConfig();
+    // Unbuffered step markers: if the process dies silently in CI, the last
+    // marker printed identifies the crashing subtest.
+    const auto step = [](const char* name) { std::fprintf(stderr, "[core] %s\n", name); };
+    step("TestConfigHardening");         TestConfigHardening(dir);
+    step("TestConfigMissingFile");       TestConfigMissingFileAndRoundTrip(dir);
+    step("TestLoggerBufferingAndLevel"); TestLoggerBufferingAndLevel(dir);
+    step("TestLoggerFlushAndTruncation"); TestLoggerFlushAndTruncation(dir);
+    step("TestConfigClampWarnings");     TestConfigClampWarnings(dir);
+    step("TestJitter");                  TestJitter();
+    step("TestCheckerboardGeometry");    TestCheckerboardGeometry();
+    step("TestDepthConvention");         TestDepthConvention();
+    step("TestPushConstantBuilder");     TestPushConstantBuilder();
+    step("TestRenderTargets");           TestRenderTargets();
+    step("TestPushConstantLayout");      TestPushConstantLayout();
+    step("TestProjectionJitterSign");    TestProjectionJitterSign();
+    step("TestReconstructionPass");      TestReconstructionPass(dir);
+    step("TestPatternScanner");          TestPatternScanner();
+    step("TestCrashHandler");            TestCrashHandler(dir);
+    step("TestDx12Support");             TestDx12Support();
+    step("TestShippedConfig");           TestShippedConfig();
+    step("done");
 
     fs::remove_all(dir);
     if (g_failures == 0) {
