@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cmath>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -65,7 +66,9 @@ static void RunVulkanTests() {
     auto& e = CBREngine::Get();
     auto& rt = RenderTargetManager::Get();
 
+    std::fprintf(stderr, "[engine] vulkan: before Initialize\n");
     CHECK(e.Initialize());
+    std::fprintf(stderr, "[engine] vulkan: after Initialize\n");
     CHECK(!e.CheckAntiCheatModules());
     CHECK(e.GetActiveApi() == GraphicsApi::Vulkan);
     CHECK(g_vulkanAttempts.load() == 0);                  // Initialize() must not install hooks itself
@@ -80,6 +83,7 @@ static void RunVulkanTests() {
     CHECK(e.TryInstallHooks());
     CHECK(g_vulkanAttempts.load() == 4);                  // already hooked: no further attempts
     CHECK(g_dx12Attempts.load() == 0);
+    std::fprintf(stderr, "[engine] vulkan: after hook retries\n");
 
     // Reconstruction claim happens at most once per frame; failed/null dispatch must NOT swap history (M-NEW-06 / M-NEW-07)
     CHECK(e.GetCurrentFrameIndex() == 0);
@@ -155,6 +159,7 @@ static void RunVulkanTests() {
     e.OnSwapchainRecreated(3840, 2160);
     CHECK(rt.GetDimensions().fullWidth == 3840 && rt.GetDimensions().fullHeight == 2160);
 
+    std::fprintf(stderr, "[engine] vulkan: before UI overlay\n");
     // UIOverlay state and telemetry verification
     auto& ui = UIOverlay::Get();
     CHECK(ui.IsInitialized());
@@ -402,7 +407,11 @@ int main(int argc, char** argv) {
     }
     CBREngine::Get().SetModuleDirectory(dir);
 
+    // Unbuffered step markers: localize silent CI deaths to a subtest.
+    const auto step = [](const char* name) { std::fprintf(stderr, "[engine] %s\n", name); };
+    step(autoMode ? "auto" : (dx12Mode ? "dx12" : "vulkan"));
     if (autoMode) RunAutoTests(); else if (dx12Mode) RunDx12Tests(); else RunVulkanTests();
+    step("done");
 
     fs::remove_all(dir);
     if (g_failures == 0) {
