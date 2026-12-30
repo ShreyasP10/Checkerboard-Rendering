@@ -526,10 +526,13 @@ bool CBREngine::HasDisallowedCommandLineArgs(const wchar_t* commandLine) {
         lower.push_back(ch);
     }
 
+    // Cover the spellings launchers/users actually write: -rdo, --rdo and
+    // the Windows-style /rdo. Boundary checks below keep substrings inside
+    // longer tokens (paths, words) from false-positiving.
     static constexpr const wchar_t* kOnlineFlags[] = {
-        L"-rdo",
-        L"-sconlineonly",
-        L"-multiplayer"
+        L"-rdo", L"--rdo", L"/rdo",
+        L"-sconlineonly", L"--sconlineonly", L"/sconlineonly",
+        L"-multiplayer", L"--multiplayer", L"/multiplayer"
     };
 
     auto isArgBoundaryLeft = [&](size_t pos) -> bool {
@@ -565,6 +568,35 @@ bool CBREngine::CheckAntiCheatModules() const {
         return true;
     }
 
+    // Security: RDR2 also reads <exe-dir>/commandline.txt. Scan it (bounded)
+    // with the same matcher so online flags cannot bypass via that file.
+    {
+        std::filesystem::path exeDir;
+        wchar_t exePathW[MAX_PATH]{};
+        const DWORD exeLen = GetModuleFileNameW(nullptr, exePathW, MAX_PATH);
+        if (exeLen > 0 && exeLen < MAX_PATH) {
+            exeDir = std::filesystem::path(exePathW).parent_path();
+        }
+        const std::filesystem::path candidates[2] = {
+            exeDir / L"commandline.txt",
+            m_moduleDirectory / L"commandline.txt"
+        };
+        for (const auto& candidate : candidates) {
+            if (candidate.empty()) continue;
+            std::ifstream in(candidate, std::ios::binary);
+            if (!in.is_open()) continue;
+            std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (bytes.size() > 65536u) bytes.resize(65536u);
+            std::wstring wide;
+            wide.reserve(bytes.size());
+            for (unsigned char c : bytes) wide.push_back(static_cast<wchar_t>(c));
+            if (HasDisallowedCommandLineArgs(wide.c_str())) {
+                CBR_LOG_ERROR("CRITICAL: Detected online / multiplayer launch argument in commandline.txt! Aborting CBREngine initialization.");
+                return true;
+            }
+        }
+    }
+
     static const char* const kKnownAntiCheatModules[] = {
         "BEClient_x64.dll",
         "BEClient.dll",
@@ -574,6 +606,7 @@ bool CBREngine::CheckAntiCheatModules() const {
         "eac_server64.dll",
         "eac_server.dll",
         "EOSOVH-Win64-Shipping.dll",
+        "EOSSDK-Win64-Shipping.dll",
         "vanguard.dll",
         "Denuvo.dll"
     };

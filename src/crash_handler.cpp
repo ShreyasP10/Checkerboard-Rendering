@@ -474,26 +474,45 @@ void CrashHandler::Install(const std::filesystem::path& logDirectory) {
     m_logDirectory = logDirectory;
     g_crashLogDirectory = logDirectory;
 
-    // Pre-open handles to cbr_crash.log and cbr.log for zero-allocation, deadlock-free crash writing
+    // Pre-open handles to cbr_crash.log and cbr.log for zero-allocation, deadlock-free crash writing.
+    // Security: never follow a symlink at these paths (mirror of the Logger
+    // symlink refusal) — a planted link would redirect crash writes (and the
+    // dump probe below) into an arbitrary file.
+    std::error_code fsEc;
     const std::filesystem::path crashLog = logDirectory / "cbr_crash.log";
-    g_hCrashLogFile.store(CreateFileW(crashLog.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                      nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr), std::memory_order_release);
-    if (g_hCrashLogFile.load(std::memory_order_acquire) == INVALID_HANDLE_VALUE) {
-        CBR_LOG_WARN("CrashHandler: could not pre-open cbr_crash.log in %s (err=%lu).",
-                     PathToLogString(logDirectory).c_str(), GetLastError());
+    if (std::filesystem::is_symlink(crashLog, fsEc)) {
+        CBR_LOG_WARN("CrashHandler: refusing to pre-open symlinked crash log '%s'.", PathToLogString(crashLog).c_str());
+        g_hCrashLogFile.store(INVALID_HANDLE_VALUE, std::memory_order_release);
+    } else {
+        g_hCrashLogFile.store(CreateFileW(crashLog.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                          nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr), std::memory_order_release);
+        if (g_hCrashLogFile.load(std::memory_order_acquire) == INVALID_HANDLE_VALUE) {
+            CBR_LOG_WARN("CrashHandler: could not pre-open cbr_crash.log in %s (err=%lu).",
+                         PathToLogString(logDirectory).c_str(), GetLastError());
+        }
     }
 
     const std::filesystem::path mainLog = logDirectory / "cbr.log";
-    g_hMainLogFile = CreateFileW(mainLog.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (g_hMainLogFile == INVALID_HANDLE_VALUE) {
-        CBR_LOG_WARN("CrashHandler: could not pre-open cbr.log mirror handle (err=%lu).", GetLastError());
+    if (std::filesystem::is_symlink(mainLog, fsEc)) {
+        CBR_LOG_WARN("CrashHandler: refusing to pre-open symlinked main log mirror '%s'.", PathToLogString(mainLog).c_str());
+        g_hMainLogFile = INVALID_HANDLE_VALUE;
+    } else {
+        g_hMainLogFile = CreateFileW(mainLog.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (g_hMainLogFile == INVALID_HANDLE_VALUE) {
+            CBR_LOG_WARN("CrashHandler: could not pre-open cbr.log mirror handle (err=%lu).", GetLastError());
+        }
     }
 
     std::filesystem::path dumpPath = logDirectory / "cbr_crash.dmp";
     const std::filesystem::path probePath = logDirectory / ".cbr_dump_probe";
-    HANDLE hProbe = CreateFileW(probePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    HANDLE hProbe = INVALID_HANDLE_VALUE;
+    if (std::filesystem::is_symlink(probePath, fsEc) || std::filesystem::is_symlink(dumpPath, fsEc)) {
+        CBR_LOG_WARN("CrashHandler: symlinked dump/probe path in log directory; falling back to temp dir for minidumps.");
+    } else {
+        hProbe = CreateFileW(probePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    }
     if (hProbe == INVALID_HANDLE_VALUE) {
         wchar_t tempDirW[MAX_PATH]{};
         const DWORD tempLen = GetTempPathW(MAX_PATH, tempDirW);

@@ -231,6 +231,13 @@ static void RunVulkanTests() {
     CHECK(CBREngine::HasDisallowedCommandLineArgs(L"\"C:\\Program Files\\RDR2\\RDR2.exe\" -rdo"));
     CHECK(CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe -scOnlineOnly"));
     CHECK(CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe \"-multiplayer\""));
+    // Slash/double-dash spellings (commandline.txt style bypasses)
+    CHECK(CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe /rdo"));
+    CHECK(CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe --sconlineonly"));
+    CHECK(CBREngine::HasDisallowedCommandLineArgs(L"-scOnlineOnly\n-vulkan"));
+    // Substrings inside paths/words must not false-positive
+    CHECK(!CBREngine::HasDisallowedCommandLineArgs(L"\"C:\\my-rdo-game\\RDR2.exe\" -vulkan"));
+    CHECK(!CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe -rdosomething"));
 
     // Single-dispatch TryClaimFrameDispatch & idle-frame duration reset verification
     e.OnSwapchainRecreated(3840, 2160);
