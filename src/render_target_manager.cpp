@@ -1067,11 +1067,16 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
     };
 
     const uint32_t quarterSamples = (dims.msaaSamples == 1u) ? 1u : 2u;
+    // Multisampled resources may only be created in (and sampled from via
+    // resolve) the COMMON state; NON_PIXEL_SHADER_RESOURCE is invalid for
+    // MSAA textures and CreateCommittedResource fails with E_INVALIDARG.
+    const uint32_t quarterState = (quarterSamples > 1u) ? kD3D12ResourceStateCommon
+                                                        : kD3D12ResourceStateNonPixelSRV;
     if (!createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR16G16B16A16Float,
-                   quarterSamples, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
+                   quarterSamples, kD3D12ResourceFlagNone, quarterState,
                    m_dx12Resources.quarterColor) ||
         !createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR32Float,
-                   quarterSamples, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
+                   quarterSamples, kD3D12ResourceFlagNone, quarterState,
                    m_dx12Resources.quarterDepth) ||
         !createTex(dims.quarterWidth, dims.quarterHeight, kDxgiFormatR16G16Float,
                    1, kD3D12ResourceFlagNone, kD3D12ResourceStateNonPixelSRV,
