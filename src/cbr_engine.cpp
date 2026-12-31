@@ -158,9 +158,26 @@ bool CBREngine::Initialize() {
         [&]() {
         // 1. Load configuration first. Messages logged while loading are buffered by the
         //    Logger and flushed (or discarded) once the log destination is known.
-        const std::filesystem::path baseDir = m_moduleDirectory; // empty => current directory
+        std::filesystem::path baseDir = m_moduleDirectory; // empty => recover below
         if (baseDir.empty()) {
-            CBR_LOG_WARN("CBREngine: module directory unknown; resolving cbr.ini/cbr.log against the process CWD (Defect #30).");
+            // Defect #30 residual: DllMain records the module dir, but if
+            // that failed (pin failure path / late SetModuleDirectory race),
+            // recover the host EXE directory (the game dir, where the ASI
+            // and cbr.ini live) instead of silently using the process CWD,
+            // which may be anywhere. CWD remains the last-resort fallback.
+#if defined(_WIN32)
+            wchar_t exePathW[MAX_PATH]{};
+            const DWORD exeLen = GetModuleFileNameW(nullptr, exePathW, MAX_PATH);
+            if (exeLen > 0u && exeLen < MAX_PATH) {
+                baseDir = std::filesystem::path(exePathW).parent_path();
+                if (!baseDir.empty()) {
+                    CBR_LOG_WARN("CBREngine: module directory unknown; recovered host exe directory '%s' for cbr.ini/cbr.log (Defect #30).", PathToLogString(baseDir).c_str());
+                }
+            }
+#endif
+            if (baseDir.empty()) {
+                CBR_LOG_WARN("CBREngine: module directory unknown; resolving cbr.ini/cbr.log against the process CWD (Defect #30 fallback).");
+            }
         }
         ConfigManager::Get().Load(baseDir / "cbr.ini");
         const auto config = ConfigManager::Get().GetConfig();

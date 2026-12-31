@@ -1031,6 +1031,12 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
         return false;
     }
 
+    // Defect #62: publish under the writer lock for the whole field-assign
+    // sequence below so snapshot readers (GetDX12Resources) never observe a
+    // half-built set. Dims were fetched above (GetDimensions takes the
+    // shared lock); nothing below re-acquires m_mutex.
+    std::unique_lock<std::shared_mutex> publishLock(m_mutex);
+
     auto createTex = [&](uint32_t width, uint32_t height, uint32_t format,
                          uint32_t samples, uint32_t flags, uint32_t initialState,
                          DX12TextureResource& outTex) -> bool {
@@ -1326,9 +1332,12 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
 }
 
 void RenderTargetManager::DestroyDX12Resources() {
-    // Remember own-resource pointers so the tracker entries survive neither
-    // resize nor shutdown (game-resource entries are intentionally kept:
-    // they outlive our allocations and remain valid StateBefore sources).
+    // Defect #62: capture + publish the empty set under the writer lock
+    // FIRST, then release COM pointers from locals. Snapshot readers can
+    // therefore never copy a pointer that is being released underneath
+    // them. (Tracker entries for own resources are erased after publish;
+    // game-resource entries intentionally survive — they outlive our
+    // allocations and remain valid StateBefore sources.)
     void* ownResources[] = {
         m_dx12Resources.quarterColor.resource,
         m_dx12Resources.quarterDepth.resource,
@@ -1342,29 +1351,29 @@ void RenderTargetManager::DestroyDX12Resources() {
         m_dx12Resources.dummyFloat.resource,
         m_dx12Resources.dummyFloat2.resource
     };
-#if defined(_WIN32)
-    ReleaseD3D12Com(m_dx12Resources.quarterColor.resource);
-    ReleaseD3D12Com(m_dx12Resources.quarterDepth.resource);
-    ReleaseD3D12Com(m_dx12Resources.velocity.resource);
-    ReleaseD3D12Com(m_dx12Resources.historyColor[0].resource);
-    ReleaseD3D12Com(m_dx12Resources.historyColor[1].resource);
-    ReleaseD3D12Com(m_dx12Resources.historyDepth[0].resource);
-    ReleaseD3D12Com(m_dx12Resources.historyDepth[1].resource);
-    ReleaseD3D12Com(m_dx12Resources.outputColor.resource);
-    ReleaseD3D12Com(m_dx12Resources.outputDepth.resource);
-    ReleaseD3D12Com(m_dx12Resources.dummyFloat.resource);
-    ReleaseD3D12Com(m_dx12Resources.dummyFloat2.resource);
-    ReleaseD3D12Com(m_dx12Resources.srvUavHeap);
-    ReleaseD3D12Com(m_dx12Resources.samplerHeap);
-    ReleaseD3D12Com(m_dx12Resources.scratchHeap);
-    ReleaseD3D12Com(m_dx12Resources.rtvHeap);
-#endif
+    void* heapPtrs[] = {
+        m_dx12Resources.srvUavHeap,
+        m_dx12Resources.samplerHeap,
+        m_dx12Resources.scratchHeap,
+        m_dx12Resources.rtvHeap
+    };
+    {
+        std::unique_lock<std::shared_mutex> lock(m_mutex);
+        m_dx12Resources = {};
+        m_dx12ResourcesCreated.store(false);
+        m_dx12Device = nullptr;
+    }
     for (void* res : ownResources) {
         if (res) m_dx12StateTracker.Erase(res);
     }
-    m_dx12Resources = {};
-    m_dx12ResourcesCreated.store(false);
-    m_dx12Device = nullptr;
+#if defined(_WIN32)
+    for (void*& res : ownResources) {
+        ReleaseD3D12Com(res);
+    }
+    for (void*& heap : heapPtrs) {
+        ReleaseD3D12Com(heap);
+    }
+#endif
 }
 
 void RenderTargetManager::SetDX12ResourceState(void* d3d12Resource, uint32_t newState) {
