@@ -1234,7 +1234,9 @@ void TestProductionDx12Dispatch(Fixture& fx) {
         c.debugView = 1; // checkerboard mask for exact-pattern assertions
         c.enabled = true;
     });
+    std::printf("[prod] before rtm.Initialize\n");
     rtm.Initialize(outW, outH);
+    std::printf("[prod] before CreateDX12Resources\n");
     if (!rtm.CreateDX12Resources(fx.device.Get())) {
         // Some WARP runners reject 2x MSAA texture creation (see the
         // standalone MSAA subtest NOTE); skip production dispatch there
@@ -1242,8 +1244,10 @@ void TestProductionDx12Dispatch(Fixture& fx) {
         std::printf("  NOTE: production RTM DX12 resources unavailable on this device; skipping production dispatch subtest\n");
         return;
     }
+    std::printf("[prod] resources created; before InitializeDX12\n");
     pass.SetShaderDirectory(CBR_DEFAULT_SHADER_DIR);
     CHECK(pass.InitializeDX12(fx.device.Get()), "production DX12 pipelines on WARP");
+    std::printf("[prod] InitializeDX12 done\n");
     CHECK(pass.IsDX12TemporalReady(), "production DX12 temporal pipeline ready on WARP");
     if (!rtm.AreDX12ResourcesCreated()) return;
 
