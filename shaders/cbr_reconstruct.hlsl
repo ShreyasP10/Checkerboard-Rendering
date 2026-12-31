@@ -718,6 +718,8 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : 
         }
         finalColor = sanitized;
     }
+    // Finite-but-huge values still overflow fp16 storage (>65504 -> +Inf).
+    finalColor = clamp(finalColor, float3(0.0f, 0.0f, 0.0f), float3(65000.0f, 65000.0f, 65000.0f));
 
     // Write final reconstructed pixel to output storage image (alpha = 1.0 for valid history)
     g_OutputImage[pixelCoord] = float4(finalColor, 1.0f);
