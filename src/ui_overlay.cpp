@@ -93,6 +93,10 @@ void UIOverlay::Shutdown() {
 }
 
 void UIOverlay::SetVisible(bool visible) {
+    // Serialize flip+persist: unlocked, a concurrent toggle could persist
+    // its value after this call's Save while this call's store lands last,
+    // diverging atomic vs persisted state.
+    std::lock_guard<std::mutex> lock(m_visibilityMutex);
     m_visible.store(visible, std::memory_order_release);
     ConfigManager::Get().Modify([visible](CBRConfig& c) {
         c.showOverlay = visible;
@@ -101,13 +105,16 @@ void UIOverlay::SetVisible(bool visible) {
 }
 
 void UIOverlay::ToggleVisibility() {
-    // Defect #53: CAS loop so concurrent toggles cannot lose an update or
-    // leave the atomic and persisted config in opposite states.
-    bool cur = m_visible.load(std::memory_order_acquire);
-    while (!m_visible.compare_exchange_weak(cur, !cur, std::memory_order_acq_rel, std::memory_order_acquire)) {
-        // cur refreshed by failed CAS; retry with the new value.
-    }
-    SetVisible(!cur);
+    // Defect #53 (residual): the old CAS-then-SetVisible still raced —
+    // two toggles could CAS in one order and Save in the other. One mutex
+    // around flip+Modify+Save makes atomic and persisted state agree.
+    std::lock_guard<std::mutex> lock(m_visibilityMutex);
+    const bool next = !m_visible.load(std::memory_order_acquire);
+    m_visible.store(next, std::memory_order_release);
+    ConfigManager::Get().Modify([next](CBRConfig& c) {
+        c.showOverlay = next;
+    });
+    ConfigManager::Get().Save();
 }
 
 void UIOverlay::CheckHotkeys() {

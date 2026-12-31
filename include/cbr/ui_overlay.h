@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include "cbr/config.h"
 
@@ -77,6 +78,9 @@ private:
     UIOverlay() = default;
     ~UIOverlay() = default;
 
+    // Serializes atomic flip + config persist so concurrent toggles can
+    // never leave m_visible and the persisted showOverlay diverged.
+    std::mutex                     m_visibilityMutex;
     std::atomic<bool>              m_visible{ false };
     std::atomic<bool>              m_initialized{ false };
     std::atomic<bool>              m_lastHotkeyDown{ false };
