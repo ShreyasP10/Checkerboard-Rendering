@@ -168,24 +168,30 @@ bool IsNearer(float a, float b)
 
 float3 SafeColor(float3 c)
 {
-    return (any(isnan(c)) || any(isinf(c))) ? float3(0.0f, 0.0f, 0.0f) : max(c, float3(0.0f, 0.0f, 0.0f));
+    // Also clamp above: >65504 overflows fp16 storage to +Inf on store.
+    return (any(isnan(c)) || any(isinf(c))) ? float3(0.0f, 0.0f, 0.0f)
+                                            : clamp(c, float3(0.0f, 0.0f, 0.0f), float3(65000.0f, 65000.0f, 65000.0f));
 }
 
-float KarisLuma(float3 rgb)
+// Perceptual scale uses the MAX component, not luma: a saturated highlight
+// (e.g. pure blue, luma ~0.07*value) would otherwise escape compression and
+// spike history. Max is still degree-1 homogeneous, so the pair stays
+// exactly reversible: expand(compress(x)) == x for x >= 0.
+float KarisScale(float3 rgb)
 {
-    return max(dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f);
+    return max(max(rgb.r, rgb.g), rgb.b);
 }
 
 float3 KarisCompress(float3 c)
 {
     float3 s = SafeColor(c);
-    return s / (1.0f + KarisLuma(s));
+    return s / (1.0f + KarisScale(s));
 }
 
 float3 KarisExpand(float3 c)
 {
     float3 s = clamp(SafeColor(c), float3(0.0f, 0.0f, 0.0f), float3(0.9999f, 0.9999f, 0.9999f));
-    return SafeColor(s / max(1.0f - KarisLuma(s), 1e-4f));
+    return SafeColor(s / max(1.0f - KarisScale(s), 1e-4f));
 }
 
 // 5-tap bilinear-hardware Catmull-Rom history filter (skips the 4 outer corner taps).

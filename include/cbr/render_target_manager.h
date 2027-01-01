@@ -177,7 +177,14 @@ public:
     // DirectX 12 GPU resource & descriptor heap management (Item H-02)
     bool CreateDX12Resources(void* d3d12Device);
     void DestroyDX12Resources();
-    [[nodiscard]] const DX12RenderTargetSet& GetDX12Resources() const { return m_dx12Resources; }
+    // Defect #62 (DX12 mirror of the Vulkan snapshot above): copy out under
+    // the shared lock so readers never observe a torn set while
+    // creation/destruction publishes. Writers serialize via the engine
+    // render lock + the publish lock in Create/DestroyDX12Resources.
+    [[nodiscard]] DX12RenderTargetSet GetDX12Resources() const {
+        std::shared_lock<std::shared_mutex> lock(m_mutex);
+        return m_dx12Resources;
+    }
     [[nodiscard]] DX12RenderTargetSet& GetDX12ResourcesMutable() { return m_dx12Resources; }
     [[nodiscard]] bool AreDX12ResourcesCreated() const { return m_dx12ResourcesCreated.load(); }
     void SetDX12ResourceState(void* d3d12Resource, uint32_t newState);

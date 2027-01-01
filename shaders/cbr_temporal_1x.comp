@@ -157,21 +157,27 @@ bool IsNearer(float a, float b) {
 }
 
 vec3 SafeColor(vec3 c) {
-    return (any(isnan(c)) || any(isinf(c))) ? vec3(0.0) : max(c, vec3(0.0));
+    // Also clamp above: >65504 overflows fp16 storage to +Inf on store.
+    return (any(isnan(c)) || any(isinf(c))) ? vec3(0.0)
+                                            : clamp(c, vec3(0.0), vec3(65000.0));
 }
 
-float KarisLuma(vec3 rgb) {
-    return max(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+// Perceptual scale uses the MAX component, not luma: a saturated highlight
+// (e.g. pure blue, luma ~0.07*value) would otherwise escape compression and
+// spike history. Max is still degree-1 homogeneous, so the pair stays
+// exactly reversible: expand(compress(x)) == x for x >= 0.
+float KarisScale(vec3 rgb) {
+    return max(max(rgb.r, rgb.g), rgb.b);
 }
 
 vec3 KarisCompress(vec3 c) {
     vec3 s = SafeColor(c);
-    return s / (1.0 + KarisLuma(s));
+    return s / (1.0 + KarisScale(s));
 }
 
 vec3 KarisExpand(vec3 c) {
     vec3 s = clamp(SafeColor(c), vec3(0.0), vec3(0.9999));
-    return SafeColor(s / max(1.0 - KarisLuma(s), 1e-4));
+    return SafeColor(s / max(1.0 - KarisScale(s), 1e-4));
 }
 
 // 5-tap bilinear-hardware Catmull-Rom history filter (skips the 4 outer corner taps).

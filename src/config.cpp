@@ -11,6 +11,19 @@
 #include <system_error>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace cbr {
 
 namespace {
@@ -525,6 +538,36 @@ bool ConfigManager::Save(const std::filesystem::path& configPath) {
         return false;
     }
     file.close();
+    // Flush to physical media before the rename so a power loss cannot
+    // leave an empty/partial live config behind the success return.
+    {
+        bool flushed = true;
+#if defined(_WIN32)
+        HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            flushed = false;
+        } else {
+            flushed = FlushFileBuffers(h) != FALSE;
+            CloseHandle(h);
+        }
+#elif defined(__unix__) || defined(__APPLE__)
+        const int fd = ::open(tmpPath.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            flushed = ::fsync(fd) == 0;
+            ::close(fd);
+        } else {
+            flushed = false;
+        }
+#endif
+        if (!flushed) {
+            CBR_LOG_ERROR("Failed to flush %s to disk; live config left untouched.",
+                PathToLogString(tmpPath.filename()).c_str());
+            std::error_code ec;
+            std::filesystem::remove(tmpPath, ec);
+            return false;
+        }
+    }
     {
         std::error_code ec;
         std::filesystem::rename(tmpPath, configPath, ec);

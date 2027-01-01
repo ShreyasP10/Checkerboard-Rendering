@@ -45,6 +45,13 @@ public:
     // Call when the game (re)creates its swapchain: resets frame parity, history, and updates dimensions if provided
     void OnSwapchainRecreated(uint32_t width = 0, uint32_t height = 0);
 
+    // Exclusive render lock for the DX12 resize path: held across the
+    // fence drain + RTM resource destroy so no dispatch can record against
+    // resources being released (render callbacks hold the shared lock).
+    std::unique_lock<std::shared_mutex> LockRenderExclusive() {
+        return std::unique_lock<std::shared_mutex>(m_renderMutex);
+    }
+
     // Candidate scene pass tracking to prevent premature dispatch on shadow/SSAO passes
     void MarkCandidatePassActive(void* cmdBuffer) { m_activeCandidateCmdBuffer.store(cmdBuffer); }
     bool ConsumeCandidatePassActive(void* cmdBuffer);

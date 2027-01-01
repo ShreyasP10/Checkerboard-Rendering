@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 
 using namespace cbr;
 namespace fs = std::filesystem;
@@ -231,6 +232,13 @@ static void RunVulkanTests() {
     CHECK(CBREngine::HasDisallowedCommandLineArgs(L"\"C:\\Program Files\\RDR2\\RDR2.exe\" -rdo"));
     CHECK(CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe -scOnlineOnly"));
     CHECK(CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe \"-multiplayer\""));
+    // Slash/double-dash spellings (commandline.txt style bypasses)
+    CHECK(CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe /rdo"));
+    CHECK(CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe --sconlineonly"));
+    CHECK(CBREngine::HasDisallowedCommandLineArgs(L"-scOnlineOnly\n-vulkan"));
+    // Substrings inside paths/words must not false-positive
+    CHECK(!CBREngine::HasDisallowedCommandLineArgs(L"\"C:\\my-rdo-game\\RDR2.exe\" -vulkan"));
+    CHECK(!CBREngine::HasDisallowedCommandLineArgs(L"RDR2.exe -rdosomething"));
 
     // Single-dispatch TryClaimFrameDispatch & idle-frame duration reset verification
     e.OnSwapchainRecreated(3840, 2160);
@@ -318,6 +326,39 @@ static void RunVulkanTests() {
     CHECK(ConfigManager::Get().GetConfig().historyWeight == 0.0f);
     CHECK(ConfigManager::Get().GetConfig().depthTolerance == 1e-5f);
     CHECK(ConfigManager::Get().GetConfig().mipLodBias == -4.0f);
+
+    // Defect #52 fuzz-lite: NaN/Inf inputs must leave config untouched
+    // (std::clamp propagates NaN); high-side clamps saturate at the bound.
+    ui.SetHistoryWeight(0.5f);
+    ui.SetDepthTolerance(0.05f);
+    ui.SetMipLodBias(1.0f);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    ui.SetHistoryWeight(nan);
+    ui.SetDepthTolerance(inf);
+    ui.SetMipLodBias(-inf);
+    CHECK(ConfigManager::Get().GetConfig().historyWeight == 0.5f);
+    CHECK(ConfigManager::Get().GetConfig().depthTolerance == 0.05f);
+    CHECK(ConfigManager::Get().GetConfig().mipLodBias == 1.0f);
+    ui.SetHistoryWeight(99.0f);
+    ui.SetDepthTolerance(99.0f);
+    ui.SetMipLodBias(99.0f);
+    CHECK(ConfigManager::Get().GetConfig().historyWeight == 1.0f);
+    CHECK(ConfigManager::Get().GetConfig().depthTolerance == 1.0f);
+    CHECK(ConfigManager::Get().GetConfig().mipLodBias == 4.0f);
+    // Arbitrary DebugView casts clamp into 0..7 instead of propagating.
+    ui.SetDebugView(static_cast<DebugViewMode>(99u));
+    CHECK(ConfigManager::Get().GetConfig().debugView == 7u);
+    ui.SetDebugView(DebugViewMode::Normal);
+
+    // Visibility flip+persist agree after toggles (serialized path).
+    const bool visBefore = ui.IsVisible();
+    ui.ToggleVisibility();
+    CHECK(ui.IsVisible() == !visBefore);
+    CHECK(ConfigManager::Get().GetConfig().showOverlay == ui.IsVisible());
+    ui.ToggleVisibility();
+    CHECK(ui.IsVisible() == visBefore);
+    CHECK(ConfigManager::Get().GetConfig().showOverlay == ui.IsVisible());
 
     OverlayMetrics bypassM = activeM;
     bypassM.cbrEnabled = false;

@@ -158,9 +158,26 @@ bool CBREngine::Initialize() {
         [&]() {
         // 1. Load configuration first. Messages logged while loading are buffered by the
         //    Logger and flushed (or discarded) once the log destination is known.
-        const std::filesystem::path baseDir = m_moduleDirectory; // empty => current directory
+        std::filesystem::path baseDir = m_moduleDirectory; // empty => recover below
         if (baseDir.empty()) {
-            CBR_LOG_WARN("CBREngine: module directory unknown; resolving cbr.ini/cbr.log against the process CWD (Defect #30).");
+            // Defect #30 residual: DllMain records the module dir, but if
+            // that failed (pin failure path / late SetModuleDirectory race),
+            // recover the host EXE directory (the game dir, where the ASI
+            // and cbr.ini live) instead of silently using the process CWD,
+            // which may be anywhere. CWD remains the last-resort fallback.
+#if defined(_WIN32)
+            wchar_t exePathW[MAX_PATH]{};
+            const DWORD exeLen = GetModuleFileNameW(nullptr, exePathW, MAX_PATH);
+            if (exeLen > 0u && exeLen < MAX_PATH) {
+                baseDir = std::filesystem::path(exePathW).parent_path();
+                if (!baseDir.empty()) {
+                    CBR_LOG_WARN("CBREngine: module directory unknown; recovered host exe directory '%s' for cbr.ini/cbr.log (Defect #30).", PathToLogString(baseDir).c_str());
+                }
+            }
+#endif
+            if (baseDir.empty()) {
+                CBR_LOG_WARN("CBREngine: module directory unknown; resolving cbr.ini/cbr.log against the process CWD (Defect #30 fallback).");
+            }
         }
         ConfigManager::Get().Load(baseDir / "cbr.ini");
         const auto config = ConfigManager::Get().GetConfig();
@@ -526,10 +543,13 @@ bool CBREngine::HasDisallowedCommandLineArgs(const wchar_t* commandLine) {
         lower.push_back(ch);
     }
 
+    // Cover the spellings launchers/users actually write: -rdo, --rdo and
+    // the Windows-style /rdo. Boundary checks below keep substrings inside
+    // longer tokens (paths, words) from false-positiving.
     static constexpr const wchar_t* kOnlineFlags[] = {
-        L"-rdo",
-        L"-sconlineonly",
-        L"-multiplayer"
+        L"-rdo", L"--rdo", L"/rdo",
+        L"-sconlineonly", L"--sconlineonly", L"/sconlineonly",
+        L"-multiplayer", L"--multiplayer", L"/multiplayer"
     };
 
     auto isArgBoundaryLeft = [&](size_t pos) -> bool {
@@ -565,6 +585,35 @@ bool CBREngine::CheckAntiCheatModules() const {
         return true;
     }
 
+    // Security: RDR2 also reads <exe-dir>/commandline.txt. Scan it (bounded)
+    // with the same matcher so online flags cannot bypass via that file.
+    {
+        std::filesystem::path exeDir;
+        wchar_t exePathW[MAX_PATH]{};
+        const DWORD exeLen = GetModuleFileNameW(nullptr, exePathW, MAX_PATH);
+        if (exeLen > 0 && exeLen < MAX_PATH) {
+            exeDir = std::filesystem::path(exePathW).parent_path();
+        }
+        const std::filesystem::path candidates[2] = {
+            exeDir / L"commandline.txt",
+            m_moduleDirectory / L"commandline.txt"
+        };
+        for (const auto& candidate : candidates) {
+            if (candidate.empty()) continue;
+            std::ifstream in(candidate, std::ios::binary);
+            if (!in.is_open()) continue;
+            std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (bytes.size() > 65536u) bytes.resize(65536u);
+            std::wstring wide;
+            wide.reserve(bytes.size());
+            for (unsigned char c : bytes) wide.push_back(static_cast<wchar_t>(c));
+            if (HasDisallowedCommandLineArgs(wide.c_str())) {
+                CBR_LOG_ERROR("CRITICAL: Detected online / multiplayer launch argument in commandline.txt! Aborting CBREngine initialization.");
+                return true;
+            }
+        }
+    }
+
     static const char* const kKnownAntiCheatModules[] = {
         "BEClient_x64.dll",
         "BEClient.dll",
@@ -574,6 +623,7 @@ bool CBREngine::CheckAntiCheatModules() const {
         "eac_server64.dll",
         "eac_server.dll",
         "EOSOVH-Win64-Shipping.dll",
+        "EOSSDK-Win64-Shipping.dll",
         "vanguard.dll",
         "Denuvo.dll"
     };

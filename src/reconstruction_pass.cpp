@@ -2476,8 +2476,17 @@ bool ReconstructionPass::CreateDX12Pipeline() {
     // Create upload-heap CBV ring for CBRCameraData (register(b1)): one
     // 256-byte slot per frame in flight so dispatch never overwrites a CBV
     // the GPU may still be reading (Phase 1 ring; stride matches the Vulkan
-    // kUboSlotStride alignment).
-    if (devVmt[27]) {
+    // kUboSlotStride alignment). Failure here must fail pipeline creation:
+    // silently continuing would dispatch with an unbound (zero) b1 CBV.
+    if (!devVmt[27]) {
+        CBR_LOG_ERROR("CreateDX12Pipeline: ID3D12Device CreateCommittedResource (vmt[27]) unavailable; cannot create camera CBV ring.");
+        ReleaseBlobOrCom(pso);
+        ReleaseBlobOrCom(rootSig);
+        m_d3d12RootSignature = nullptr;
+        m_d3d12PipelineState = nullptr;
+        return false;
+    }
+    {
         typedef long (__stdcall *PFN_CreateCommittedResource)(void*, const MinimalD3D12HeapProperties*, uint32_t,
                                                               const MinimalD3D12BufferDesc*, uint32_t, const void*,
                                                               const GUID*, void**);
@@ -2507,6 +2516,7 @@ bool ReconstructionPass::CreateDX12Pipeline() {
             void** resVmt = *reinterpret_cast<void***>(cbvRes);
             typedef long (__stdcall *PFN_Map)(void*, uint32_t, const void*, void**);
             typedef uint64_t (__stdcall *PFN_GetGpuVa)(void*);
+            bool cbvOk = false;
             if (resVmt && resVmt[8] && resVmt[11]) {
                 void* mapped = nullptr;
                 if (reinterpret_cast<PFN_Map>(resVmt[8])(cbvRes, 0, nullptr, &mapped) >= 0 && mapped) {
@@ -2517,12 +2527,28 @@ bool ReconstructionPass::CreateDX12Pipeline() {
                     m_d3d12CameraCbvResource = cbvRes;
                     m_d3d12CameraCbvMapped = mapped;
                     m_d3d12CameraCbvGpuVa = reinterpret_cast<PFN_GetGpuVa>(resVmt[11])(cbvRes);
-                } else {
-                    ReleaseBlobOrCom(cbvRes);
+                    cbvOk = m_d3d12CameraCbvGpuVa != 0;
                 }
-            } else {
-                ReleaseBlobOrCom(cbvRes);
             }
+            if (!cbvOk) {
+                CBR_LOG_ERROR("CreateDX12Pipeline: camera CBV ring Map/GetGPUVirtualAddress failed; refusing pipeline (would dispatch with zero b1).");
+                ReleaseBlobOrCom(cbvRes);
+                ReleaseBlobOrCom(pso);
+                ReleaseBlobOrCom(rootSig);
+                m_d3d12RootSignature = nullptr;
+                m_d3d12PipelineState = nullptr;
+                m_d3d12CameraCbvResource = nullptr;
+                m_d3d12CameraCbvMapped = nullptr;
+                m_d3d12CameraCbvGpuVa = 0;
+                return false;
+            }
+        } else {
+            CBR_LOG_ERROR("CreateDX12Pipeline: camera CBV ring CreateCommittedResource failed (0x%08lX); refusing pipeline.", static_cast<unsigned long>(hrCbv));
+            ReleaseBlobOrCom(pso);
+            ReleaseBlobOrCom(rootSig);
+            m_d3d12RootSignature = nullptr;
+            m_d3d12PipelineState = nullptr;
+            return false;
         }
     }
 
@@ -6210,6 +6236,11 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     if (!IsDX12SlotRetired(frameIndex)) {
         return false;
     }
+    // Never dispatch with an unbound camera CBV (zero b1): pipeline creation
+    // now fails in that case, but guard here too in case of partial teardown.
+    if (!m_d3d12CameraCbvGpuVa) {
+        return false;
+    }
     const bool polledGpuTiming = PollDX12Timestamps();
 
     void** devVmt = *reinterpret_cast<void***>(m_d3d12Device);
@@ -6235,16 +6266,27 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     void* velocityBindResource = nullptr;
     uint32_t velocitySrvFmt = 0;
     uint32_t velocityBindSamples = 1u; // sample count of the BOUND resource (for SRV dimension)
-    const bool velocityNeedsResolve = (velocityResource != nullptr && velocitySamples > 1u);
+    bool velocityNeedsResolve = (velocityResource != nullptr && velocitySamples > 1u);
+    uint32_t velocityResolveFmt = 0;
     if (velocityNeedsResolve) {
         if (!dx12.velocity.resource) {
             return false;
         }
+        // ResolveSubresource requires src/dst formats to match exactly. If
+        // the game's velocity format cannot resolve into our single-sample
+        // target, fall back to the zero dummy (no resolve, no MSAA SRV bind)
+        // instead of recording an invalid resolve.
+        velocityResolveFmt = DxgiTypedFormatForTypeless(velocityDxgiFormat);
+        if (velocityResolveFmt == 0u || velocityResolveFmt != dx12.velocity.format) {
+            velocityNeedsResolve = false;
+        }
+    }
+    if (velocityNeedsResolve) {
         velocitySrvFmt = DxgiTypedFormatForTypeless(dx12.velocity.format);
         if (velocitySrvFmt == 0u) return false;
         velocityBindResource = dx12.velocity.resource;
         velocityBindSamples = dx12.velocity.samples; // own resolve target is single-sample
-    } else if (velocityResource != nullptr) {
+    } else if (velocityResource != nullptr && velocitySamples <= 1u) {
         velocitySrvFmt = DxgiTypedFormatForTypeless(velocityDxgiFormat);
         if (velocitySrvFmt == 0u) return false;
         velocityBindResource = velocityResource;
@@ -6412,11 +6454,23 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     struct BarrierStep { void* res; uint32_t before; uint32_t after; bool own; };
     auto emitBarriers = [&](const BarrierStep* steps, uint32_t count) {
         if (count == 0u) return;
+        // Dedupe by resource within the batch: aliased inputs (e.g. the same
+        // game texture bound as velocity and reactive) must transition once;
+        // a second before/after pair for the same resource in one call is
+        // invalid (StateBefore no longer matches after the first transition).
         MinimalD3D12ResourceBarrier barriers[12]{};
         uint32_t n = 0;
+        void* emitted[12]{};
         for (uint32_t i = 0; i < count && n < 12u; ++i) {
             if (!steps[i].res || steps[i].before == steps[i].after) continue;
-            MinimalD3D12ResourceBarrier& b = barriers[n++];
+            bool dup = false;
+            for (uint32_t j = 0; j < n; ++j) {
+                if (emitted[j] == steps[i].res) { dup = true; break; }
+            }
+            if (dup) continue;
+            MinimalD3D12ResourceBarrier& b = barriers[n];
+            emitted[n] = steps[i].res;
+            ++n;
             b.Type = 0; // TRANSITION
             b.Flags = 0;
             b.Transition.pResource = steps[i].res;
@@ -6426,12 +6480,20 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         }
         if (n > 0u) {
             pfnBarrier(d3d12CommandList, n, barriers);
-            for (uint32_t i = 0; i < count; ++i) {
-                if (!steps[i].res || steps[i].before == steps[i].after) continue;
-                if (steps[i].own) {
-                    rtm.SetDX12ResourceState(steps[i].res, steps[i].after);
+            for (uint32_t i = 0; i < n; ++i) {
+                // Tracker follows the emitted (deduped) barriers in order.
+                bool own = false;
+                for (uint32_t j = 0; j < count; ++j) {
+                    if (steps[j].res == emitted[i] && steps[j].before != steps[j].after) {
+                        own = steps[j].own;
+                        break;
+                    }
+                }
+                const uint32_t after = barriers[i].Transition.StateAfter;
+                if (own) {
+                    rtm.SetDX12ResourceState(emitted[i], after);
                 } else {
-                    rtm.RecordDX12ResourceBarrier(steps[i].res, kDx12AllSubresources, steps[i].after, kDx12BarrierFlagNone);
+                    rtm.RecordDX12ResourceBarrier(emitted[i], kDx12AllSubresources, after, kDx12BarrierFlagNone);
                 }
             }
         }
@@ -6446,7 +6508,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
         };
         emitBarriers(toResolve, 2u);
         pfnResolve(d3d12CommandList, dx12.velocity.resource, 0, velocityResource, 0,
-                   DxgiTypedFormatForTypeless(velocityDxgiFormat));
+                   velocityResolveFmt);
         const BarrierStep fromResolve[] = {
             { velocityResource, dx12_state::kResolveSource, prevVelocity, false },
             { dx12.velocity.resource, dx12_state::kResolveDest, dx12_state::kNonPixelSrv, true },
@@ -6467,7 +6529,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     };
     addStep(preSteps, preCount, colorResource, prevColor, dx12_state::kNonPixelSrv, false);
     addStep(preSteps, preCount, depthResource, prevDepth, dx12_state::kNonPixelSrv, false);
-    if (!velocityNeedsResolve && velocityResource) {
+    if (!velocityNeedsResolve && velocityResource && velocityBindResource == velocityResource) {
         addStep(preSteps, preCount, velocityResource, prevVelocity, dx12_state::kNonPixelSrv, false);
     } else if (velocityBindResource == dx12.velocity.resource && !velocityNeedsResolve) {
         addStep(preSteps, preCount, velocityBindResource, curVelocityBind, dx12_state::kNonPixelSrv, true);
@@ -6618,7 +6680,7 @@ bool ReconstructionPass::DispatchDX12Internal(void* d3d12CommandList, uint32_t f
     if (transparencyResource) {
         addStep(postSteps, postCount, transparencyResource, dx12_state::kNonPixelSrv, prevTransparency, false);
     }
-    if (!velocityNeedsResolve && velocityResource) {
+    if (!velocityNeedsResolve && velocityResource && velocityBindResource == velocityResource) {
         addStep(postSteps, postCount, velocityResource, dx12_state::kNonPixelSrv, prevVelocity, false);
     }
     if (colorIsCopyDst && doCopy) {

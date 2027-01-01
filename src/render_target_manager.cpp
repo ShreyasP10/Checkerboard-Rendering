@@ -1031,6 +1031,12 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
         return false;
     }
 
+    // Defect #62: publish under the writer lock for the whole field-assign
+    // sequence below so snapshot readers (GetDX12Resources) never observe a
+    // half-built set. Dims were fetched above (GetDimensions takes the
+    // shared lock); nothing below re-acquires m_mutex.
+    std::unique_lock<std::shared_mutex> publishLock(m_mutex);
+
     auto createTex = [&](uint32_t width, uint32_t height, uint32_t format,
                          uint32_t samples, uint32_t flags, uint32_t initialState,
                          DX12TextureResource& outTex) -> bool {
@@ -1101,6 +1107,7 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
                    m_dx12Resources.dummyFloat2)) {
         // Item M-06: Auxiliary output storage color and depth omitted; direct ping-pong to history saves ~95 MiB at 4K.
         CBR_LOG_ERROR("CreateDX12Resources: failed to allocate one or more D3D12 textures.");
+        publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
         DestroyDX12Resources();
         return false;
     }
@@ -1114,6 +1121,7 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
     if (pfnCreateHeap(d3d12Device, &srvHeapDesc, &kIID_ID3D12DescriptorHeap, &m_dx12Resources.srvUavHeap) < 0 ||
         !m_dx12Resources.srvUavHeap) {
         CBR_LOG_ERROR("CreateDX12Resources: failed to create CBV_SRV_UAV descriptor heap.");
+        publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
         DestroyDX12Resources();
         return false;
     }
@@ -1127,6 +1135,7 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
     if (pfnCreateHeap(d3d12Device, &samplerHeapDesc, &kIID_ID3D12DescriptorHeap, &m_dx12Resources.samplerHeap) < 0 ||
         !m_dx12Resources.samplerHeap) {
         CBR_LOG_ERROR("CreateDX12Resources: failed to create SAMPLER descriptor heap.");
+        publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
         DestroyDX12Resources();
         return false;
     }
@@ -1139,12 +1148,14 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
     if (pfnCreateHeap(d3d12Device, &rtvHeapDesc, &kIID_ID3D12DescriptorHeap, &m_dx12Resources.rtvHeap) < 0 ||
         !m_dx12Resources.rtvHeap) {
         CBR_LOG_ERROR("CreateDX12Resources: failed to create RTV descriptor heap.");
+        publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
         DestroyDX12Resources();
         return false;
     }
     {
         void** rtvHeapVmt = *reinterpret_cast<void***>(m_dx12Resources.rtvHeap);
         if (!rtvHeapVmt || !rtvHeapVmt[9]) {
+            publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
             DestroyDX12Resources();
             return false;
         }
@@ -1166,6 +1177,7 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
     if (pfnCreateHeap(d3d12Device, &scratchHeapDesc, &kIID_ID3D12DescriptorHeap, &m_dx12Resources.scratchHeap) < 0 ||
         !m_dx12Resources.scratchHeap) {
         CBR_LOG_ERROR("CreateDX12Resources: failed to create scratch CBV/SRV/UAV descriptor heap.");
+        publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
         DestroyDX12Resources();
         return false;
     }
@@ -1177,6 +1189,7 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
     void** srvHeapVmt = *reinterpret_cast<void***>(m_dx12Resources.srvUavHeap);
     void** sampHeapVmt = *reinterpret_cast<void***>(m_dx12Resources.samplerHeap);
     if (!srvHeapVmt || !sampHeapVmt || !srvHeapVmt[9] || !srvHeapVmt[10] || !sampHeapVmt[9] || !sampHeapVmt[10]) {
+        publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
         DestroyDX12Resources();
         return false;
     }
@@ -1193,6 +1206,7 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
 
     void** scratchHeapVmt = *reinterpret_cast<void***>(m_dx12Resources.scratchHeap);
     if (!scratchHeapVmt || !scratchHeapVmt[9] || !scratchHeapVmt[10]) {
+        publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
         DestroyDX12Resources();
         return false;
     }
@@ -1256,11 +1270,13 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
         if (pfnCreateHeap(d3d12Device, &clearHeapDesc, &kIID_ID3D12DescriptorHeap, &m_dx12Resources.clearHeap) < 0 ||
             !m_dx12Resources.clearHeap) {
             CBR_LOG_ERROR("CreateDX12Resources: failed to create clear UAV heap.");
+            publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
             DestroyDX12Resources();
             return false;
         }
         void** clearHeapVmt = *reinterpret_cast<void***>(m_dx12Resources.clearHeap);
         if (!clearHeapVmt || !clearHeapVmt[9]) {
+            publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
             DestroyDX12Resources();
             return false;
         }
@@ -1291,11 +1307,13 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
             if (pfnCreateHeap(d3d12Device, &cpuHeapDesc, &kIID_ID3D12DescriptorHeap, &m_dx12Resources.clearCpuHeap) < 0 ||
                 !m_dx12Resources.clearCpuHeap) {
                 CBR_LOG_ERROR("CreateDX12Resources: failed to create clear CPU UAV heap.");
+                publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
                 DestroyDX12Resources();
                 return false;
             }
             void** cpuHeapVmt = *reinterpret_cast<void***>(m_dx12Resources.clearCpuHeap);
             if (!cpuHeapVmt || !cpuHeapVmt[9]) {
+                publishLock.unlock(); // DestroyDX12Resources re-acquires m_mutex to publish
                 DestroyDX12Resources();
                 return false;
             }
@@ -1326,9 +1344,12 @@ bool RenderTargetManager::CreateDX12Resources(void* d3d12Device) {
 }
 
 void RenderTargetManager::DestroyDX12Resources() {
-    // Remember own-resource pointers so the tracker entries survive neither
-    // resize nor shutdown (game-resource entries are intentionally kept:
-    // they outlive our allocations and remain valid StateBefore sources).
+    // Defect #62: capture + publish the empty set under the writer lock
+    // FIRST, then release COM pointers from locals. Snapshot readers can
+    // therefore never copy a pointer that is being released underneath
+    // them. (Tracker entries for own resources are erased after publish;
+    // game-resource entries intentionally survive — they outlive our
+    // allocations and remain valid StateBefore sources.)
     void* ownResources[] = {
         m_dx12Resources.quarterColor.resource,
         m_dx12Resources.quarterDepth.resource,
@@ -1342,29 +1363,29 @@ void RenderTargetManager::DestroyDX12Resources() {
         m_dx12Resources.dummyFloat.resource,
         m_dx12Resources.dummyFloat2.resource
     };
-#if defined(_WIN32)
-    ReleaseD3D12Com(m_dx12Resources.quarterColor.resource);
-    ReleaseD3D12Com(m_dx12Resources.quarterDepth.resource);
-    ReleaseD3D12Com(m_dx12Resources.velocity.resource);
-    ReleaseD3D12Com(m_dx12Resources.historyColor[0].resource);
-    ReleaseD3D12Com(m_dx12Resources.historyColor[1].resource);
-    ReleaseD3D12Com(m_dx12Resources.historyDepth[0].resource);
-    ReleaseD3D12Com(m_dx12Resources.historyDepth[1].resource);
-    ReleaseD3D12Com(m_dx12Resources.outputColor.resource);
-    ReleaseD3D12Com(m_dx12Resources.outputDepth.resource);
-    ReleaseD3D12Com(m_dx12Resources.dummyFloat.resource);
-    ReleaseD3D12Com(m_dx12Resources.dummyFloat2.resource);
-    ReleaseD3D12Com(m_dx12Resources.srvUavHeap);
-    ReleaseD3D12Com(m_dx12Resources.samplerHeap);
-    ReleaseD3D12Com(m_dx12Resources.scratchHeap);
-    ReleaseD3D12Com(m_dx12Resources.rtvHeap);
-#endif
+    void* heapPtrs[] = {
+        m_dx12Resources.srvUavHeap,
+        m_dx12Resources.samplerHeap,
+        m_dx12Resources.scratchHeap,
+        m_dx12Resources.rtvHeap
+    };
+    {
+        std::unique_lock<std::shared_mutex> lock(m_mutex);
+        m_dx12Resources = {};
+        m_dx12ResourcesCreated.store(false);
+        m_dx12Device = nullptr;
+    }
     for (void* res : ownResources) {
         if (res) m_dx12StateTracker.Erase(res);
     }
-    m_dx12Resources = {};
-    m_dx12ResourcesCreated.store(false);
-    m_dx12Device = nullptr;
+#if defined(_WIN32)
+    for (void*& res : ownResources) {
+        ReleaseD3D12Com(res);
+    }
+    for (void*& heap : heapPtrs) {
+        ReleaseD3D12Com(heap);
+    }
+#endif
 }
 
 void RenderTargetManager::SetDX12ResourceState(void* d3d12Resource, uint32_t newState) {

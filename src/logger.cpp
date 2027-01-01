@@ -245,10 +245,19 @@ void Logger::Log(LogLevel level, const std::string& message) {
                   timeInfo.tm_hour, timeInfo.tm_min, timeInfo.tm_sec,
                   static_cast<int>(ms.count()), levelStr);
 
+    // Log-injection defense: embedded CR/LF (e.g. from config values, file
+    // paths, or module names) must not forge additional log lines. One
+    // Log() call = one physical line; the trailing '\n' below is ours.
+    std::string clean;
+    clean.reserve(message.size());
+    for (char c : message) {
+        clean.push_back((c == '\r' || c == '\n') ? ' ' : c);
+    }
+
     std::string formatted;
-    formatted.reserve(std::strlen(timeBuffer) + message.size() + 2);
+    formatted.reserve(std::strlen(timeBuffer) + clean.size() + 2);
     formatted.append(timeBuffer);
-    formatted.append(message);
+    formatted.append(clean);
     formatted.push_back('\n');
 
     std::lock_guard<std::mutex> lock(state.mutex);

@@ -262,6 +262,15 @@ static void TestLoggerBufferingAndLevel(const fs::path& dir) {
     CHECK(text.find("early info 1") != std::string::npos);   // buffered before init
     CHECK(text.find("late warning 2") != std::string::npos);
     CHECK(text.find("filtered info") == std::string::npos);  // below min level
+
+    // Security: embedded CR/LF in a message must not forge extra log lines.
+    Logger::Get().SetMinLevel(LogLevel::Info);
+    Logger::Get().Initialize(log);
+    CBR_LOG_INFO("inject attempt\n[fake] forged line\r\nsecond");
+    Logger::Get().Shutdown();
+    const std::string text2 = ReadFile(log);
+    CHECK(text2.find("inject attempt [fake] forged line  second") != std::string::npos);
+    CHECK(text2.find("\n[fake] forged line") == std::string::npos);
 }
 
 static void TestLoggerFlushAndTruncation(const fs::path& dir) {

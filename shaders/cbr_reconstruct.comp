@@ -883,6 +883,8 @@ void main() {
         }
         finalColor = sanitized;
     }
+    // Finite-but-huge values still overflow fp16 storage (>65504 -> +Inf).
+    finalColor = clamp(finalColor, vec3(0.0), vec3(65000.0));
 
     // Write final reconstructed pixel to output storage image (alpha = 1.0 for valid history)
     imageStore(u_OutputImage, pixelCoord, vec4(finalColor, 1.0));
